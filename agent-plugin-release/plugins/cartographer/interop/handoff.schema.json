@@ -1,0 +1,48 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:hidden-canopy.plugin-handoff.v1",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema",
+    "producer",
+    "consumer",
+    "operation",
+    "input"
+  ],
+  "properties": {
+    "schema": {
+      "const": "hidden-canopy.plugin-handoff.v1"
+    },
+    "producer": {
+      "enum": [
+        "foundry",
+        "elucidary",
+        "dasre",
+        "cartographer",
+        "vanta-public-core"
+      ]
+    },
+    "consumer": {
+      "enum": [
+        "foundry",
+        "elucidary",
+        "dasre",
+        "cartographer",
+        "vanta-public-core"
+      ]
+    },
+    "operation": {
+      "type": "string",
+      "pattern": "^[a-z][a-z0-9]*(\\.[a-z][a-z0-9]*)+$",
+      "maxLength": 64
+    },
+    "input": {
+      "type": "object"
+    },
+    "correlation_id": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$"
+    }
+  }
+}
