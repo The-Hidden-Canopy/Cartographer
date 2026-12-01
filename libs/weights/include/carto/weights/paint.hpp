@@ -135,6 +135,8 @@ struct PaintStrokeOutput {
     kinematic::SkinBinding binding;
     // One receipt per stamp, in stroke order.
     std::vector<PaintReceipt> receipts;
+
+    [[nodiscard]] core::Result<std::vector<assets::Sha256Digest>> receipt_digests() const;
 };
 
 // Applies one stamp to `binding` against `mesh`. `mask` and `locks` may be
@@ -156,6 +158,25 @@ struct PaintStrokeOutput {
     kinematic::JointId joint,
     const WeightMask* mask,
     const WeightLocks* locks);
+
+// A native gesture records authored vertex identities in visit order. Resolve
+// the centers from canonical source geometry before evaluating the brush.
+struct SourceVertexPaintStroke {
+    static constexpr std::size_t kMaxCenters = 32U;
+    static constexpr std::size_t kMaxVertexSamples = 4U * 1024U * 1024U;
+
+    std::vector<geometry::VertexId> centers;
+    kinematic::JointId joint;
+    double radius = 0.0;
+    double strength = 0.0;
+    BrushFalloff falloff = BrushFalloff::spherical;
+    PaintOp op = PaintOp::add;
+};
+
+[[nodiscard]] core::Result<PaintStrokeOutput> apply_source_vertex_paint_stroke(
+    const kinematic::SkinBinding& binding,
+    const geometry::CompiledMesh& mesh,
+    const SourceVertexPaintStroke& request);
 
 // Whole-region weight commands (Chapter 08 "flood, prune, mirror"). Like the
 // brush they are pure: each returns a new binding plus a digest-bound receipt

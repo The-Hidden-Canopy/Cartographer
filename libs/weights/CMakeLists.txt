@@ -3,6 +3,8 @@ add_library(carto_weights STATIC
     src/inverse.cpp
     src/lowering.cpp
     src/paint.cpp
+    src/paint_record.cpp
+    src/pose_preview.cpp
     src/transfer.cpp
     src/transfer_record.cpp
 )
@@ -19,6 +21,7 @@ target_link_libraries(carto_weights
         carto_geometry
         carto_kinematic
         carto_character
+        carto_pose
 )
 carto_target(carto_weights)
 

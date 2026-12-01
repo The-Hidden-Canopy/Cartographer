@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <cmath>
 #include <iomanip>
+#include <locale>
 #include <sstream>
 #include <string>
 #include <utility>
@@ -123,6 +124,7 @@ core::Result<void> WeightCorrespondence::validate() const {
 
 std::string WeightCorrespondence::serialize() const {
     std::ostringstream output;
+    output.imbue(std::locale::classic());
     output << kCorrespondenceMagic << " 1\n";
     output << std::setprecision(17);
     output << "VERTICES " << entries_.size() << '\n';
@@ -144,6 +146,7 @@ core::Result<WeightCorrespondence> WeightCorrespondence::deserialize(
             "weight correspondence text is empty or exceeds its byte bound"));
     }
     std::istringstream input{std::string(text)};
+    input.imbue(std::locale::classic());
     std::string magic;
     std::uint32_t version = 0U;
     if (!(input >> magic) || magic != kCorrespondenceMagic ||
@@ -265,6 +268,7 @@ core::Result<void> JointTransferMap::validate() const {
 
 std::string JointTransferMap::serialize() const {
     std::ostringstream output;
+    output.imbue(std::locale::classic());
     output << kJointTransferMagic << " 1\n";
     output << "ENTRIES " << map_.size() << '\n';
     for (const auto& [source, target] : map_) {
@@ -327,6 +331,7 @@ core::Result<void> WeightTransferReceipt::validate() const {
 
 std::string WeightTransferReceipt::serialize() const {
     std::ostringstream output;
+    output.imbue(std::locale::classic());
     output << kReceiptMagic << ' ' << kSchemaVersion << '\n';
     output << "CORRESPONDENCE " << correspondence_digest.hex() << '\n';
     output << "JOINT_MAP " << joint_map_digest.hex() << '\n';
@@ -347,6 +352,7 @@ core::Result<WeightTransferReceipt> WeightTransferReceipt::deserialize(
             "weight transfer receipt text is empty or exceeds its byte bound"));
     }
     std::istringstream input{std::string(text)};
+    input.imbue(std::locale::classic());
     std::string magic;
     std::uint32_t version = 0U;
     if (!(input >> magic) || magic != kReceiptMagic ||
