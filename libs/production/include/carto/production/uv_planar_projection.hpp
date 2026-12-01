@@ -20,11 +20,10 @@ struct UvPlanarProjection {
 
 // Creates a new, inactive corner UV set on a copy. Every occurrence of a vertex
 // gets the same projection: ((plane_coordinate - origin) * scale) + offset.
-// Triangles only; projected doubled triangle area must exceed 1e-14. Existing
-// UVs and seams are untouched; the new projection has no authored seam marks.
-// Noncoplanar geometry is flattened and may fold or overlap. This does not
-// detect overlap or create separate charts, pack, commit a project
-// transaction, or bind an asynchronous result to a later source revision.
+// Compiled surface triangles must have absolute doubled area above 1e-14
+// and consistent winding within each projected face. Separate faces can
+// overlap. Existing UVs and seams are untouched. The new projection has no
+// authored seam marks and the caller owns the project transaction.
 [[nodiscard]] core::Result<geometry::EditableMesh>
 project_uv_planar(const geometry::EditableMesh &source, const UvPlanarProjection &settings);
 

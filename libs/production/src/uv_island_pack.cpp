@@ -302,6 +302,10 @@ core::Result<void> UvIslandPackRecipe::validate() const {
         return core::Result<void>::failure(invalid(
             "UV island recipe requires distinct source and output UV identities"));
     }
+    if (output_layer_id.starts_with("cartographer.uv_seam.")) {
+        return core::Result<void>::failure(invalid(
+            "UV coordinates cannot use a reserved UV seam layer identity"));
+    }
     if (resolution < 16U || resolution > kMaxBakeTextureExtent ||
         padding_texels == 0U || padding_texels > resolution / 8U ||
         static_cast<std::uint64_t>(padding_texels) * 2ULL >= resolution ||
@@ -376,7 +380,9 @@ core::Result<void> UvIslandPackArtifact::refresh_digests() {
             texels_per_world_unit != pixels_per_uv_unit) ||
         (recipe.density_policy == UvIslandDensityPolicy::preserve_source_uv &&
             texels_per_world_unit != 0.0) ||
-        corners.empty() || corners.size() > kMaxUvIslandPackCorners) {
+        corners.empty() || corners.size() > kMaxUvIslandPackCorners ||
+        explicit_seam_mark_count > corners.size() ||
+        (source_seam_digest.is_zero() && explicit_seam_mark_count != 0U)) {
         return core::Result<void>::failure(validation(
             "UV island pack artifact identity or output size is invalid"));
     }
@@ -489,6 +495,11 @@ core::Result<void> UvIslandPackArtifact::refresh_digests() {
         append_u64(artifact, tile.corner_count);
         append_digest(artifact, tile.output_digest);
     }
+    if (!source_seam_digest.is_zero()) {
+        append_text(artifact, "carto.uv.island-pack.explicit-seams.v1");
+        append_digest(artifact, source_seam_digest);
+        append_u64(artifact, explicit_seam_mark_count);
+    }
     artifact_digest = assets::sha256(artifact);
     return core::Result<void>::success();
 }
@@ -504,7 +515,9 @@ core::Result<void> UvIslandPackArtifact::validate(
         artifact_digest != canonical.artifact_digest || byte_size != canonical.byte_size ||
         pixels_per_uv_unit != canonical.pixels_per_uv_unit ||
         texels_per_world_unit != canonical.texels_per_world_unit ||
-        corners != canonical.corners || tiles != canonical.tiles) {
+        corners != canonical.corners || tiles != canonical.tiles ||
+        source_seam_digest != canonical.source_seam_digest ||
+        explicit_seam_mark_count != canonical.explicit_seam_mark_count) {
         return core::Result<void>::failure(validation(
             "UV island pack artifact differs from deterministic source recompilation"));
     }
@@ -541,9 +554,10 @@ core::Result<UvIslandPackRecipe> make_uv_island_pack_recipe(
         return core::Result<UvIslandPackRecipe>::failure(result.error());
     }
     if (mesh->second.uv_sets().find(output_uv_set) != nullptr ||
-        mesh->second.attributes().find(recipe.output_layer_id) != nullptr) {
+        mesh->second.attributes().find(recipe.output_layer_id) != nullptr ||
+        mesh->second.attributes().find(attributes::uv_seam_attribute_id(output_uv_set)) != nullptr) {
         return core::Result<UvIslandPackRecipe>::failure(validation(
-            "UV island pack output UV set or layer already exists"));
+            "UV island pack output set, UV layer or seam layer already exists"));
     }
     return core::Result<UvIslandPackRecipe>::success(std::move(recipe));
 }
@@ -570,9 +584,10 @@ core::Result<UvIslandPackArtifact> compile_canonical(
             "UV island pack source UV or mesh content digest is stale"));
     }
     if (source.uv_sets().find(recipe.output_uv_set) != nullptr ||
-        source.attributes().find(recipe.output_layer_id) != nullptr) {
+        source.attributes().find(recipe.output_layer_id) != nullptr ||
+        source.attributes().find(attributes::uv_seam_attribute_id(recipe.output_uv_set)) != nullptr) {
         return core::Result<UvIslandPackArtifact>::failure(validation(
-            "UV island pack output UV set or layer already exists"));
+            "UV island pack output set, UV layer or seam layer already exists"));
     }
     const attributes::UvSetDescriptor* source_set = source.uv_sets().find(recipe.source_uv_set);
     const attributes::AttributeLayer* source_layer = source_set == nullptr
@@ -597,6 +612,8 @@ core::Result<UvIslandPackArtifact> compile_canonical(
         attributes::uv_seam_attribute_id(recipe.source_uv_set);
     const attributes::AttributeLayer* seam_layer =
         source.attributes().find(seam_layer_id);
+    assets::Sha256Digest source_seam_digest{};
+    std::uint64_t explicit_seam_mark_count = 0U;
     if (seam_layer != nullptr &&
         (seam_layer->descriptor.domain != attributes::AttributeDomain::edge ||
          seam_layer->descriptor.type != attributes::AttributeType::boolean ||
@@ -609,6 +626,9 @@ core::Result<UvIslandPackArtifact> compile_canonical(
             return core::Result<UvIslandPackArtifact>::failure(
                 valid.error().with_context("UV island seam marker layer"));
         }
+        std::vector<std::uint8_t> seam_bytes;
+        append_text(seam_bytes, "carto.uv.explicit-seam-layer.v1");
+        append_u64(seam_bytes, topology.value().edges.size());
         for (std::size_t index = 0U; index < topology.value().edges.size(); ++index) {
             const auto* marked = std::get_if<bool>(&seam_layer->values[index]);
             if (marked == nullptr) {
@@ -616,10 +636,14 @@ core::Result<UvIslandPackArtifact> compile_canonical(
                     "UV island seam marker layer contains a non-boolean value"));
             }
             const geometry::EdgeRecord& edge = topology.value().edges[index];
+            append_u64(seam_bytes, edge.id.value);
+            seam_bytes.push_back(static_cast<std::uint8_t>(*marked));
+            if (*marked) ++explicit_seam_mark_count;
             if (*marked && edge.second_half_edge.has_value()) {
                 explicitly_marked_seams.insert(EdgeKey{edge.first, edge.second});
             }
         }
+        source_seam_digest = assets::sha256(seam_bytes);
     }
 
     std::map<std::pair<geometry::FaceId, geometry::VertexId>, geometry::CornerId>
@@ -945,6 +969,8 @@ core::Result<UvIslandPackArtifact> compile_canonical(
 
     UvIslandPackArtifact artifact;
     artifact.recipe = recipe;
+    artifact.source_seam_digest = source_seam_digest;
+    artifact.explicit_seam_mark_count = explicit_seam_mark_count;
     artifact.pixels_per_uv_unit = low;
     artifact.texels_per_world_unit =
         recipe.density_policy == UvIslandDensityPolicy::uniform_world_area
@@ -1015,6 +1041,13 @@ core::Result<geometry::EditableMesh> build_uv_island_packed_mesh(
             std::move(values)}); !added) {
         return Result::failure(added.error());
     }
+    if (const auto* source_seams = source.attributes().find(attributes::uv_seam_attribute_id(
+            artifact.recipe.source_uv_set))) {
+        auto output_seams = *source_seams;
+        output_seams.descriptor.id = attributes::uv_seam_attribute_id(artifact.recipe.output_uv_set);
+        if (auto added = attribute_set.add_layer(std::move(output_seams)); !added)
+            return Result::failure(added.error());
+    }
     attributes::UvSetTable uv_sets = source.uv_sets();
     if (auto added = uv_sets.add(attributes::UvSetDescriptor{
             artifact.recipe.output_uv_set,
@@ -1057,6 +1090,10 @@ core::Result<void> apply_uv_island_pack(
 
 std::string uv_island_pack_transaction_operation(const UvIslandPackArtifact& artifact) {
     if (artifact.settings_digest.is_zero() || artifact.output_digest.is_zero()) return {};
+    if (!artifact.source_seam_digest.is_zero()) {
+        if (artifact.artifact_digest.is_zero()) return {};
+        return "uvp3." + base64url(artifact.artifact_digest);
+    }
     return "uvp2." + base64url(artifact.settings_digest) + "." +
         base64url(artifact.output_digest);
 }

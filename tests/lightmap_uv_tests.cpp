@@ -173,6 +173,31 @@ void generated_uv_is_deterministic_unique_and_transactional() {
     }();
     REQUIRE(!tampered.validate(source));
 
+    const auto first_face = first.value().corners.front().face;
+    auto inverted = first.value();
+    const auto second_corner = std::find_if(inverted.corners.begin() + 1, inverted.corners.end(),
+        [first_face](const auto& corner) { return corner.face == first_face; });
+    REQUIRE(second_corner != inverted.corners.end());
+    std::swap(inverted.corners.front().uv, second_corner->uv);
+    REQUIRE(inverted.refresh_digests());
+    REQUIRE(!production::with_unique_lightmap_uv(source, inverted));
+
+    auto overlapping = first.value();
+    std::vector<core::Vec2d> first_chart;
+    for (const auto& corner : overlapping.corners) {
+        if (corner.face == first_face) first_chart.push_back(corner.uv);
+    }
+    std::size_t coincident = 0U;
+    for (auto& corner : overlapping.corners) {
+        if (corner.face == first_face) continue;
+        REQUIRE(coincident < first_chart.size());
+        corner.uv = first_chart[coincident++];
+    }
+    REQUIRE(coincident == first_chart.size());
+    REQUIRE(overlapping.refresh_digests());
+    REQUIRE(!production::with_unique_lightmap_uv(source, overlapping));
+    REQUIRE(source.revision() == source_revision && source.uv_sets().find(8U) == nullptr);
+
     const auto topology = source.topology();
     REQUIRE(topology);
     std::map<geometry::CornerId, core::Vec2d> coordinates;

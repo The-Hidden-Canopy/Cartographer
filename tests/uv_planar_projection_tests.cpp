@@ -179,7 +179,12 @@ int main() {
                                {{geometry::FaceId{1},
                                  {geometry::VertexId{1}, geometry::VertexId{2},
                                   geometry::VertexId{3}, geometry::VertexId{4}}}}));
-        CHECK(!production::project_uv_planar(quad, settings(production::UvProjectionPlane::xy)));
+        const auto projected_quad = production::project_uv_planar(quad, settings(production::UvProjectionPlane::xy));
+        CHECK(projected_quad);
+        const auto *quad_uv = projected_quad.value().attributes().find("uv.projected");
+        CHECK(quad_uv && quad_uv->values.size() == 4);
+        CHECK(!quad.uv_sets().find(8));
+        CHECK(!production::project_uv_planar(quad, settings(production::UvProjectionPlane::yz)));
         std::cout << "UV planar projection tests passed\n";
         return 0;
     } catch (const std::exception &error) {
