@@ -2,6 +2,7 @@
 
 #include "weights_internal.hpp"
 
+#include <locale>
 #include <sstream>
 #include <utility>
 
@@ -19,6 +20,7 @@ bool read_component(std::string_view text, std::size_t& offset,
     const auto end = text.find('\n', offset);
     if (end == std::string_view::npos) return false;
     std::istringstream header{std::string(text.substr(offset, end - offset))};
+    header.imbue(std::locale::classic());
     std::string token, trailing;
     std::size_t size = 0;
     if (!(header >> token) || token != name ||
@@ -89,6 +91,7 @@ std::string TransferredWeightRecord::serialize() const {
     const auto receipt = output.receipt.serialize();
     const assets::Sha256Digest zero{};
     std::ostringstream stream;
+    stream.imbue(std::locale::classic());
     stream << kMagic << '\n'
            << "LAYER " << layer.layer_id.value << ' '
            << layer.mesh_topology_digest.hex() << ' ' << layer.joint_graph_digest.hex() << ' '
@@ -111,6 +114,7 @@ core::Result<TransferredWeightRecord> TransferredWeightRecord::deserialize(std::
     const auto second = text.find('\n', first + 1);
     if (second == std::string_view::npos) return fail();
     std::istringstream line{std::string(text.substr(first + 1, second - first - 1))};
+    line.imbue(std::locale::classic());
     TransferredWeightRecord record;
     auto& layer = record.output.layer;
     assets::Sha256Digest locks, masks;

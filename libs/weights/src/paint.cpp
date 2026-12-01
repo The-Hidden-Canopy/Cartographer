@@ -9,6 +9,7 @@
 #include <cmath>
 #include <iomanip>
 #include <limits>
+#include <locale>
 #include <map>
 #include <optional>
 #include <set>
@@ -106,7 +107,7 @@ core::Result<PaintOutput> apply_stamp_impl(
             const auto found = find_joint(joint);
             if (found != working.end()) {
                 if (!is_locked(joint)) found->weight += effect;
-            } else {
+            } else if (!is_locked(joint)) {
                 working.push_back(kinematic::JointInfluence{joint, effect});
             }
             break;
@@ -115,7 +116,7 @@ core::Result<PaintOutput> apply_stamp_impl(
             const auto found = find_joint(joint);
             if (found != working.end()) {
                 if (!is_locked(joint)) found->weight = effect;
-            } else {
+            } else if (!is_locked(joint)) {
                 working.push_back(kinematic::JointInfluence{joint, effect});
             }
             break;
@@ -234,6 +235,10 @@ std::string_view paint_op_name(PaintOp op) noexcept {
 }
 
 core::Result<void> BrushStamp::validate() const {
+    if ((falloff != BrushFalloff::spherical && falloff != BrushFalloff::vertex) ||
+        (op != PaintOp::add && op != PaintOp::set && op != PaintOp::smooth)) {
+        return core::Result<void>::failure(detail::invalid("brush stamp mode or falloff is invalid"));
+    }
     if (!center.finite()) {
         return core::Result<void>::failure(detail::invalid(
             "brush stamp center must be finite"));
@@ -384,6 +389,10 @@ core::Result<void> PaintStroke::validate() const {
 }
 
 core::Result<void> PaintReceipt::validate() const {
+    if ((falloff != BrushFalloff::spherical && falloff != BrushFalloff::vertex) ||
+        (op != PaintOp::add && op != PaintOp::set && op != PaintOp::smooth)) {
+        return core::Result<void>::failure(detail::invalid("paint receipt mode or falloff is invalid"));
+    }
     if (!center.finite()) {
         return core::Result<void>::failure(detail::invalid(
             "paint receipt center must be finite"));
@@ -409,6 +418,7 @@ core::Result<void> PaintReceipt::validate() const {
 
 std::string PaintReceipt::serialize() const {
     std::ostringstream output;
+    output.imbue(std::locale::classic());
     output << kReceiptMagic << ' ' << kSchemaVersion << '\n';
     output << std::setprecision(17);
     output << "STAMP_INDEX " << stamp_index << '\n';
@@ -435,6 +445,7 @@ core::Result<PaintReceipt> PaintReceipt::deserialize(std::string_view text) {
             "paint receipt text is empty or exceeds its byte bound"));
     }
     std::istringstream input{std::string(text)};
+    input.imbue(std::locale::classic());
     std::string magic;
     std::uint32_t version = 0U;
     if (!(input >> magic) || magic != kReceiptMagic ||
@@ -511,6 +522,15 @@ core::Result<PaintOutput> apply_brush_stamp(
     kinematic::JointId joint,
     const WeightMask* mask,
     const WeightLocks* locks) {
+    if (mesh.indices.size() % 3U != 0U ||
+        mesh.positions.size() > static_cast<std::size_t>(kinematic::SkinBinding::kMaxVertexIndex) + 1U ||
+        std::any_of(mesh.indices.begin(), mesh.indices.end(), [&](std::uint32_t index) {
+            return index >= mesh.positions.size();
+        }) || std::any_of(mesh.positions.begin(), mesh.positions.end(), [](const auto& position) {
+            return !position.finite();
+        })) {
+        return core::Result<PaintOutput>::failure(detail::invalid("paint source geometry is invalid"));
+    }
     const auto& adjacency = detail::build_adjacency(
         mesh.positions.size(), mesh.indices);
     return apply_stamp_impl(
@@ -526,6 +546,15 @@ core::Result<PaintStrokeOutput> apply_paint_stroke(
     const WeightLocks* locks) {
     if (auto result = stroke.validate(); !result) {
         return core::Result<PaintStrokeOutput>::failure(result.error());
+    }
+    if (mesh.indices.size() % 3U != 0U ||
+        mesh.positions.size() > static_cast<std::size_t>(kinematic::SkinBinding::kMaxVertexIndex) + 1U ||
+        std::any_of(mesh.indices.begin(), mesh.indices.end(), [&](std::uint32_t index) {
+            return index >= mesh.positions.size();
+        }) || std::any_of(mesh.positions.begin(), mesh.positions.end(), [](const auto& position) {
+            return !position.finite();
+        })) {
+        return core::Result<PaintStrokeOutput>::failure(detail::invalid("paint source geometry is invalid"));
     }
     const auto& adjacency = detail::build_adjacency(
         mesh.positions.size(), mesh.indices);
@@ -544,6 +573,40 @@ core::Result<PaintStrokeOutput> apply_paint_stroke(
     }
     output.binding = std::move(current);
     return core::Result<PaintStrokeOutput>::success(std::move(output));
+}
+
+core::Result<std::vector<assets::Sha256Digest>> PaintStrokeOutput::receipt_digests() const {
+    using Result = core::Result<std::vector<assets::Sha256Digest>>;
+    std::vector<assets::Sha256Digest> result;
+    result.reserve(receipts.size());
+    for (const auto& receipt : receipts) {
+        const auto digest = receipt.canonical_digest();
+        if (!digest) return Result::failure(digest.error());
+        result.push_back(digest.value());
+    }
+    return Result::success(std::move(result));
+}
+
+core::Result<PaintStrokeOutput> apply_source_vertex_paint_stroke(
+    const kinematic::SkinBinding& binding, const geometry::CompiledMesh& mesh,
+    const SourceVertexPaintStroke& request) {
+    using Result = core::Result<PaintStrokeOutput>;
+    if (request.centers.empty() || request.centers.size() > SourceVertexPaintStroke::kMaxCenters ||
+        mesh.vertex_ids.size() != mesh.positions.size() ||
+        mesh.positions.size() > SourceVertexPaintStroke::kMaxVertexSamples / request.centers.size()) {
+        return Result::failure(detail::invalid("source weight stroke exceeds its mesh or sample budget"));
+    }
+    PaintStroke stroke;
+    stroke.stamps.reserve(request.centers.size());
+    for (const auto center : request.centers) {
+        const auto vertex = std::find(mesh.vertex_ids.begin(), mesh.vertex_ids.end(), center);
+        if (vertex == mesh.vertex_ids.end()) {
+            return Result::failure(core::Diagnostic(core::ErrorCode::stale_data, "weight stroke center is absent from the source mesh"));
+        }
+        const auto index = static_cast<std::size_t>(vertex - mesh.vertex_ids.begin());
+        stroke.stamps.push_back({mesh.positions[index], request.radius, request.strength, request.falloff, request.op});
+    }
+    return apply_paint_stroke(binding, mesh, stroke, request.joint, nullptr, nullptr);
 }
 
 // ---------------------------------------------------------------------------
