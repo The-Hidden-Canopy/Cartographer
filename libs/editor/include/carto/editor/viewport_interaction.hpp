@@ -12,6 +12,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <optional>
+#include <span>
 #include <vector>
 
 namespace carto::editor {
@@ -143,9 +144,20 @@ enum class ViewportTranslateAxis {
     world_x,
     world_z,
     world_y,
+    local_x,
+    local_y,
+    local_z,
 };
 
-// Revision-bound preview for projected native world-axis translation handles.
+[[nodiscard]] constexpr bool is_viewport_local_axis(ViewportTranslateAxis axis) noexcept {
+    return axis == ViewportTranslateAxis::local_x || axis == ViewportTranslateAxis::local_y ||
+        axis == ViewportTranslateAxis::local_z;
+}
+
+[[nodiscard]] std::optional<core::Vec3d> viewport_translation_direction(
+    ViewportTranslateAxis axis, core::Quaternion rotation) noexcept;
+
+// Revision-bound preview for projected world and object-local translation handles.
 // The preview transform is in world space; callers convert it back to local
 // space for parented objects before committing through the application path.
 class ViewportTransformSession final {
@@ -186,7 +198,7 @@ private:
         scene::ObjectId object;
         core::Transform source_transform;
         core::Revision source_revision;
-        ViewportTranslateAxis axis = ViewportTranslateAxis::world_x;
+        core::Vec3d direction;
         core::Vec2d pointer_start;
         core::Vec2d screen_axis_per_world_unit;
     };
@@ -194,9 +206,10 @@ private:
     std::optional<State> state_;
 };
 
-enum class ViewportNumericAxisLock : std::uint8_t { world_x, world_y, world_z };
+enum class ViewportNumericAxisLock : std::uint8_t { world_x, world_y, world_z, local_x, local_y, local_z, uniform };
+enum class ViewportNumericOperation : std::uint8_t { move, rotate, scale };
 
-// Revision-bound modal translation input. Preview is read-only; confirm emits
+// Revision-bound modal transform input. Preview is read-only; confirm emits
 // a transform for the caller to submit through the normal application command
 // path. It does not write project or scene state itself.
 class ViewportNumericTransformSession final {
@@ -205,10 +218,19 @@ public:
         scene::ObjectId object,
         core::Transform source_transform,
         core::Revision source_revision,
-        ViewportNumericAxisLock axis);
+        ViewportNumericAxisLock axis,
+        ViewportNumericOperation operation = ViewportNumericOperation::move);
     [[nodiscard]] core::Result<core::Transform> preview(
         std::string_view expression,
         core::Revision current_revision) const;
+    // World locks report the position component. Local locks report metres
+    // from the position captured when the modal opened.
+    [[nodiscard]] std::optional<double> axis_value(core::Vec3d world_position) const noexcept;
+    // Retarget only this uncommitted modal; the original transform and
+    // revision stay pinned. A stale source cannot change the axis.
+    [[nodiscard]] core::Result<void> set_axis(
+        ViewportNumericAxisLock axis,
+        core::Revision current_revision);
     [[nodiscard]] core::Result<core::Transform> confirm(
         std::string_view expression,
         core::Revision current_revision);
@@ -225,6 +247,7 @@ private:
         core::Transform source_transform;
         core::Revision source_revision;
         ViewportNumericAxisLock axis = ViewportNumericAxisLock::world_x;
+        ViewportNumericOperation operation = ViewportNumericOperation::move;
     };
 
     std::optional<State> state_;
@@ -246,7 +269,7 @@ struct ViewportTransformSnapResult final {
 // Plan X/Z ignores elevation; editor-camera views request spatial alignment
 // on both unchanged axes. Y translation always uses spatial alignment.
 // Ctrl/grid has precedence over Shift/geometry. Geometry targets are queried
-// from the compiled viewport scene and may exclude the object being moved.
+// from the compiled viewport scene and may exclude the moving hierarchy.
 // The perpendicular tolerance bounds cross-axis alignment error in world
 // meters; it must be finite and within [0, 0.5].
 // This is still preview state; the caller must submit the final transform
@@ -262,7 +285,9 @@ snap_viewport_transform_preview(
     SnapSession& session,
     std::optional<scene::ObjectId> excluded_object = std::nullopt,
     double perpendicular_tolerance = 0.05,
-    SnapHiddenAxis hidden_axis = SnapHiddenAxis::y);
+    SnapHiddenAxis hidden_axis = SnapHiddenAxis::y,
+    std::span<const scene::ObjectId> excluded_hierarchy = {},
+    std::optional<core::Vec3d> local_grid_origin = std::nullopt);
 
 // UI-only orthographic camera for Cartographer's current X/Z plan view. It
 // does not represent a scene camera and cannot mutate project state.

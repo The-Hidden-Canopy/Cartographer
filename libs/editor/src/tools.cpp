@@ -12,12 +12,128 @@ namespace {
 using core::Diagnostic;
 using core::ErrorCode;
 
+constexpr std::string_view kNormalLayerId = "cartographer.normal0";
+
 Diagnostic invalid(std::string message) {
     return Diagnostic(ErrorCode::invalid_argument, std::move(message));
 }
 
 bool same_vec3(core::Vec3d left, core::Vec3d right) noexcept {
     return left.x == right.x && left.y == right.y && left.z == right.z;
+}
+
+core::Result<void> discard_authored_tangents(
+    const attributes::AttributeSet& source, attributes::AttributeSet& result) {
+    // These layers describe a frame for the original normals. Keep the UV
+    // sets themselves and let rendering derive the replacement frame.
+    for (const auto& entry : source.layers()) {
+        const auto& id = entry.first;
+        if (id.starts_with("cartographer.tangent.") || id.starts_with("cartographer.tangent_uv.")) {
+            if (auto removed = result.remove_layer(id); !removed) return removed;
+        }
+    }
+    return core::Result<void>::success();
+}
+
+struct PreparedAttributeMesh {
+    scene::ObjectId owner;
+    std::uint64_t asset;
+    core::Revision expected_revision;
+    geometry::EditableMesh before;
+    geometry::EditableMesh after;
+};
+
+class SetProjectAttributeMeshBatchCommand final : public CheckpointableEditorCommand<SetProjectAttributeMeshBatchCommand> {
+public:
+    SetProjectAttributeMeshBatchCommand(ProjectCommandAdmission, project::ProjectDocument& document,
+                                        std::vector<PreparedAttributeMesh> edits, std::string label)
+        : document_(&document), expected_project_revision_(document.revision()), edits_(std::move(edits)),
+          label_(std::move(label)) {}
+
+    core::Result<void> execute() override { return transition(true); }
+    core::Result<void> undo() override { return transition(false); }
+    std::string label() const override { return label_; }
+
+private:
+    core::Result<void> transition(bool applying) {
+        if (applied_ == applying || (!initialized_ && document_->revision() != expected_project_revision_)) {
+            return core::Result<void>::failure(Diagnostic(
+                ErrorCode::stale_data, "mesh attribute batch no longer matches the project revision"));
+        }
+        std::map<std::uint64_t, std::size_t> mesh_uses;
+        for (const auto& object : document_->scene().objects_sorted()) {
+            if (object.mesh_asset) ++mesh_uses[*object.mesh_asset];
+        }
+        auto candidate = *document_;
+        std::vector<core::Revision> revisions;
+        revisions.reserve(edits_.size());
+        for (const auto& edit : edits_) {
+            const auto* owner = candidate.scene().find(edit.owner);
+            if (owner == nullptr || owner->mesh_asset != edit.asset || owner->locked || mesh_uses.at(edit.asset) != 1U) {
+                return core::Result<void>::failure(Diagnostic(
+                    ErrorCode::stale_data, "mesh attribute batch lost an unlocked, unshared mesh owner"));
+            }
+            const auto replaced = candidate.replace_mesh_if_revision(edit.asset, edit.expected_revision,
+                applying ? edit.after : edit.before);
+            if (!replaced) return core::Result<void>::failure(replaced.error());
+            revisions.push_back(replaced.value());
+        }
+        if (const auto valid = candidate.validate(); !valid) return valid;
+        document_->swap(candidate);
+        for (std::size_t index = 0U; index < edits_.size(); ++index) {
+            edits_[index].expected_revision = revisions[index];
+        }
+        initialized_ = true;
+        applied_ = applying;
+        return core::Result<void>::success();
+    }
+
+    project::ProjectDocument* document_;
+    core::Revision expected_project_revision_;
+    std::vector<PreparedAttributeMesh> edits_;
+    std::string label_;
+    bool initialized_ = false;
+    bool applied_ = false;
+};
+
+template<class ComponentCount, class Prepare>
+core::Result<std::vector<PreparedAttributeMesh>> prepare_attribute_batch(
+    const project::ProjectDocument& document, const SelectionState& selection,
+    const std::vector<ComponentSelectionGroup>& groups, std::size_t remaining,
+    ComponentCount component_count, Prepare prepare) {
+    using Result = core::Result<std::vector<PreparedAttributeMesh>>;
+    std::map<std::uint64_t, std::size_t> mesh_uses;
+    for (const auto& object : document.scene().objects_sorted()) {
+        if (object.mesh_asset) ++mesh_uses[*object.mesh_asset];
+    }
+    std::map<scene::ObjectId, const geometry::EditableMesh*> owner_meshes;
+    std::vector<PreparedAttributeMesh> edits;
+    edits.reserve(groups.size());
+    for (const auto& group : groups) {
+        const auto count = component_count(group);
+        if (count == 0U || count > remaining) {
+            return Result::failure(invalid("mesh attribute batch exceeds its selection limit or contains an empty group"));
+        }
+        remaining -= count;
+        const auto* owner = document.scene().find(group.object);
+        if (owner == nullptr || !owner->visible || owner->locked || !owner->mesh_asset ||
+            mesh_uses.at(*owner->mesh_asset) != 1U) {
+            return Result::failure(Diagnostic(ErrorCode::unsupported,
+                "mesh attribute batch requires visible, unlocked, unshared meshes"));
+        }
+        const auto mesh = document.meshes().find(*owner->mesh_asset);
+        if (mesh == document.meshes().end() || mesh->second.revision() != group.mesh_revision) {
+            return Result::failure(Diagnostic(ErrorCode::stale_data, "mesh attribute batch lost its selected mesh revision"));
+        }
+        owner_meshes.emplace(group.object, &mesh->second);
+        auto after = prepare(mesh->second, group);
+        if (!after) return Result::failure(after.error());
+        edits.push_back({group.object, *owner->mesh_asset, group.mesh_revision, mesh->second, std::move(after.value())});
+    }
+    if (const auto valid = selection.validate(document.scene(), owner_meshes); !valid) {
+        return Result::failure(valid.error());
+    }
+    return Result::success(std::move(edits));
 }
 
 } // namespace
@@ -27,8 +143,9 @@ public:
     LoopCutProjectSelectedEdgeCommand(
         ProjectCommandAdmission,
         project::ProjectDocument& document,
-        const SelectionState& selection)
-        : document_(&document), selection_(&selection) {}
+        const SelectionState& selection,
+        double factor)
+        : document_(&document), selection_(&selection), factor_(factor) {}
 
     core::Result<void> execute() override {
         if (!document_ || !selection_) {
@@ -110,7 +227,7 @@ public:
                     "selected loop-cut owner references a missing candidate mesh"));
             }
             geometry::EditableMesh before = mesh->second;
-            const geometry::LoopCutPatch patch{before.revision(), group.edges.front()};
+            const geometry::LoopCutPatch patch{before.revision(), group.edges.front(), factor_};
             auto replaced = candidate.apply_loop_cut_patch(asset, patch);
             if (!replaced) return core::Result<void>::failure(replaced.error());
             const auto& records = candidate.topology_receipts();
@@ -188,7 +305,7 @@ private:
                     core::ErrorCode::stale_data,
                     "project loop-cut redo no longer matches its source mesh"));
             }
-            const geometry::LoopCutPatch patch{edit.current_revision, edit.edge};
+            const geometry::LoopCutPatch patch{edit.current_revision, edit.edge, factor_};
             auto replaced = candidate.apply_loop_cut_patch(edit.asset, patch);
             if (!replaced) return core::Result<void>::failure(replaced.error());
             const auto& records = candidate.topology_receipts();
@@ -233,6 +350,7 @@ private:
 
     project::ProjectDocument* document_;
     const SelectionState* selection_;
+    double factor_;
     std::vector<AppliedEdit> edits_;
 };
 
@@ -242,8 +360,9 @@ public:
         ProjectCommandAdmission,
         project::ProjectDocument& document,
         const SelectionState& selection,
-        std::vector<core::Vec3d> path)
-        : document_(&document), selection_(&selection), path_(std::move(path)) {}
+        std::vector<core::Vec3d> path,
+        geometry::KnifeInteriorTransferPolicy interior_transfer)
+        : document_(&document), selection_(&selection), path_(std::move(path)), interior_transfer_(interior_transfer) {}
 
     core::Result<void> execute() override {
         if (!document_ || !selection_) {
@@ -303,7 +422,7 @@ public:
         project::ProjectDocument candidate = *document_;
         geometry::EditableMesh before = mesh->second;
         const geometry::KnifeCutPatch patch{
-            before.revision(), group.faces.front(), path_};
+            before.revision(), group.faces.front(), path_, interior_transfer_};
         auto replaced = candidate.apply_knife_cut_patch(asset, patch);
         if (!replaced) return core::Result<void>::failure(replaced.error());
         const auto& records = candidate.topology_receipts();
@@ -374,7 +493,7 @@ private:
                 "project knife-cut redo no longer matches its source mesh"));
         }
         const geometry::KnifeCutPatch patch{
-            staged.current_revision, staged.face, path_};
+            staged.current_revision, staged.face, path_, interior_transfer_};
         auto replaced = candidate.apply_knife_cut_patch(staged.asset, patch);
         if (!replaced) return core::Result<void>::failure(replaced.error());
         const auto& records = candidate.topology_receipts();
@@ -419,6 +538,7 @@ private:
     project::ProjectDocument* document_;
     const SelectionState* selection_;
     std::vector<core::Vec3d> path_;
+    geometry::KnifeInteriorTransferPolicy interior_transfer_;
     std::vector<AppliedEdit> edits_;
 };
 
@@ -429,23 +549,24 @@ ToolContext::ToolContext(
     : admission_(admission), document_(document), selection_(selection) {}
 
 core::Result<std::unique_ptr<EditorCommand>>
-ToolContext::make_extrude_selected_face_command(double distance) const {
+ToolContext::make_extrude_selected_face_command(double distance, geometry::ExtrusionAttributePolicy policy, double uv_scale) const {
     return core::Result<std::unique_ptr<EditorCommand>>::success(
         std::make_unique<ExtrudeProjectSelectedFaceCommand>(
             admission_,
             document_,
             selection_,
-            distance));
+            distance, policy, uv_scale));
 }
 
 core::Result<std::unique_ptr<EditorCommand>>
-ToolContext::make_inset_selected_face_command(double distance) const {
+ToolContext::make_inset_selected_face_command(double distance, geometry::InsetEdgeTransferPolicy edge_policy) const {
     return core::Result<std::unique_ptr<EditorCommand>>::success(
         std::make_unique<InsetProjectSelectedFaceCommand>(
             admission_,
             document_,
             selection_,
-            distance));
+            distance,
+            edge_policy));
 }
 
 core::Result<std::unique_ptr<EditorCommand>>
@@ -471,6 +592,15 @@ ToolContext::make_set_selected_face_normal_command(core::Vec3d normal) const {
             "custom face normals require face selection mode"));
     }
     const auto groups = selection_.component_groups();
+    if (!groups.empty() && (groups.size() > 1U || groups.front().faces.size() > 1U)) {
+        auto edits = prepare_attribute_batch(document_, selection_, groups, kMaxFaceNormalBatchFaces,
+            [](const auto& group) { return group.faces.size(); },
+            [normal](const auto& mesh, const auto& group) { return prepare_face_custom_normals(mesh, group.faces, normal); });
+        if (!edits) return core::Result<std::unique_ptr<EditorCommand>>::failure(edits.error());
+        return core::Result<std::unique_ptr<EditorCommand>>::success(
+            std::make_unique<SetProjectAttributeMeshBatchCommand>(admission_, document_, std::move(edits.value()),
+                "Set Face Custom Normals"));
+    }
     if (groups.size() != 1U || groups.front().faces.size() != 1U) {
         return core::Result<std::unique_ptr<EditorCommand>>::failure(core::Diagnostic(
             groups.empty() ? ErrorCode::invalid_argument : ErrorCode::unsupported,
@@ -515,35 +645,68 @@ ToolContext::make_set_selected_face_normal_command(core::Vec3d normal) const {
         }
     }
 
+    auto after = prepare_face_custom_normal(mesh, group.faces.front(), normal);
+    if (!after) return core::Result<std::unique_ptr<EditorCommand>>::failure(after.error());
+    return core::Result<std::unique_ptr<EditorCommand>>::success(
+        std::make_unique<SetProjectMeshCommand>(
+            admission_, document_, mesh_asset, document_.revision(), mesh.revision(),
+            std::move(after.value())));
+}
+
+core::Result<geometry::EditableMesh> prepare_face_custom_normal(
+    const geometry::EditableMesh& mesh, geometry::FaceId face, core::Vec3d normal) {
+    return prepare_face_custom_normals(mesh, {face}, normal);
+}
+
+core::Result<geometry::EditableMesh> prepare_face_custom_normals(
+    const geometry::EditableMesh& mesh, const std::vector<geometry::FaceId>& faces, core::Vec3d normal) {
+    const double length_squared = normal.length_squared();
+    if (faces.empty() || !normal.finite() ||
+        !std::isfinite(length_squared) || length_squared <= 1e-24) {
+        return core::Result<geometry::EditableMesh>::failure(invalid(
+            "custom normal requires selected faces and a finite, nonzero direction"));
+    }
+    std::set<geometry::FaceId> selected;
+    for (const auto face : faces) {
+        if (mesh.find_face(face) == nullptr || !selected.insert(face).second) {
+            return core::Result<geometry::EditableMesh>::failure(invalid(
+                "custom normals require distinct current faces"));
+        }
+    }
     const auto face_normal = normal.normalized();
     const auto topology = mesh.topology();
     if (!topology) {
-        return core::Result<std::unique_ptr<EditorCommand>>::failure(topology.error());
+        return core::Result<geometry::EditableMesh>::failure(topology.error());
     }
     const auto compiled = mesh.compile();
     if (!compiled) {
-        return core::Result<std::unique_ptr<EditorCommand>>::failure(compiled.error());
+        return core::Result<geometry::EditableMesh>::failure(compiled.error());
     }
     std::map<geometry::VertexId, core::Vec3d> derived_normals;
     for (std::size_t index = 0U; index < compiled.value().vertex_ids.size(); ++index) {
         const auto [entry, inserted] = derived_normals.emplace(
             compiled.value().vertex_ids[index], compiled.value().normals[index]);
         if (!inserted && !same_vec3(entry->second, compiled.value().normals[index])) {
-            return core::Result<std::unique_ptr<EditorCommand>>::failure(core::Diagnostic(
+            return core::Result<geometry::EditableMesh>::failure(core::Diagnostic(
                 ErrorCode::validation_failed,
                 "geometry-derived normals disagree for a source vertex"));
         }
     }
 
-    constexpr std::string_view kNormalLayerId = "cartographer.normal0";
     const auto* authored_layer = mesh.attributes().find(kNormalLayerId);
     if (authored_layer != nullptr &&
         (authored_layer->descriptor.domain != attributes::AttributeDomain::corner ||
          authored_layer->descriptor.type != attributes::AttributeType::vec3 ||
          authored_layer->values.size() != topology.value().corners.size())) {
-        return core::Result<std::unique_ptr<EditorCommand>>::failure(core::Diagnostic(
+        return core::Result<geometry::EditableMesh>::failure(core::Diagnostic(
             ErrorCode::validation_failed,
             "existing custom normal layer is not a complete corner-domain vec3 layer"));
+    }
+    std::map<std::pair<geometry::FaceId, geometry::VertexId>, core::Vec3d> sharp_normals;
+    if (authored_layer == nullptr) {
+        auto derived = mesh.derive_sharp_corner_normals();
+        if (!derived) return core::Result<geometry::EditableMesh>::failure(derived.error());
+        sharp_normals = std::move(derived.value());
     }
     std::vector<attributes::AttributeValue> normal_values;
     normal_values.reserve(topology.value().corners.size());
@@ -556,60 +719,113 @@ ToolContext::make_set_selected_face_normal_command(core::Vec3d normal) const {
             if (current == nullptr || !current->finite() ||
                 !std::isfinite(current->length_squared()) ||
                 current->length_squared() <= 1e-24) {
-                return core::Result<std::unique_ptr<EditorCommand>>::failure(core::Diagnostic(
+                return core::Result<geometry::EditableMesh>::failure(core::Diagnostic(
                     ErrorCode::validation_failed,
                     "existing custom normal layer contains invalid values"));
             }
             value = *current;
+        } else if (const auto derived = sharp_normals.find({corner.face, corner.vertex});
+                   derived != sharp_normals.end()) {
+            value = derived->second;
         } else {
-            const auto derived = derived_normals.find(corner.vertex);
-            if (derived == derived_normals.end() || !derived->second.finite() ||
-                derived->second.length_squared() <= 1e-24) {
-                return core::Result<std::unique_ptr<EditorCommand>>::failure(core::Diagnostic(
+            const auto vertex_normal = derived_normals.find(corner.vertex);
+            if (vertex_normal == derived_normals.end() || !vertex_normal->second.finite() ||
+                vertex_normal->second.length_squared() <= 1e-24) {
+                return core::Result<geometry::EditableMesh>::failure(core::Diagnostic(
                     ErrorCode::validation_failed,
                     "geometry-derived corner normal is unavailable"));
             }
-            value = derived->second;
+            value = vertex_normal->second;
         }
-        if (corner.face == group.faces.front()) {
+        if (selected.contains(corner.face)) {
             changed = changed || !same_vec3(value, face_normal);
             value = face_normal;
         }
         normal_values.emplace_back(value);
     }
     if (!changed) {
-        return core::Result<std::unique_ptr<EditorCommand>>::failure(invalid(
-            "selected face already has the requested custom normal"));
+        return core::Result<geometry::EditableMesh>::failure(invalid(
+            "selected faces already have the requested custom normal"));
     }
 
     attributes::AttributeSet attribute_payload = mesh.attributes();
     if (authored_layer != nullptr) {
         if (auto result = attribute_payload.remove_layer(kNormalLayerId); !result) {
-            return core::Result<std::unique_ptr<EditorCommand>>::failure(result.error());
+            return core::Result<geometry::EditableMesh>::failure(result.error());
         }
     }
     if (auto result = attribute_payload.set_domain_count(
             attributes::AttributeDomain::corner, topology.value().corners.size());
         !result) {
-        return core::Result<std::unique_ptr<EditorCommand>>::failure(result.error());
+        return core::Result<geometry::EditableMesh>::failure(result.error());
     }
     if (auto result = attribute_payload.add_layer({
             {std::string{kNormalLayerId}, attributes::AttributeDomain::corner,
              attributes::AttributeType::vec3},
             std::move(normal_values)});
         !result) {
-        return core::Result<std::unique_ptr<EditorCommand>>::failure(result.error());
+        return core::Result<geometry::EditableMesh>::failure(result.error());
+    }
+    if (auto result = discard_authored_tangents(mesh.attributes(), attribute_payload); !result) {
+        return core::Result<geometry::EditableMesh>::failure(result.error());
     }
     geometry::EditableMesh after = mesh;
     if (auto result = after.set_attribute_payload(
             std::move(attribute_payload), mesh.uv_sets());
         !result) {
+        return core::Result<geometry::EditableMesh>::failure(result.error());
+    }
+    return core::Result<geometry::EditableMesh>::success(std::move(after));
+}
+
+core::Result<std::unique_ptr<EditorCommand>>
+ToolContext::make_clear_selected_mesh_normals_command() const {
+    const auto selected = selection_.selected_objects();
+    if (selection_.mode() != SelectionMode::object || selected.size() != 1U) {
+        return core::Result<std::unique_ptr<EditorCommand>>::failure(invalid(
+            "clearing custom normals requires one selected object in object mode"));
+    }
+    const auto* object = document_.scene().find(selected.front());
+    if (object == nullptr || !object->mesh_asset.has_value()) {
+        return core::Result<std::unique_ptr<EditorCommand>>::failure(Diagnostic(
+            ErrorCode::stale_data, "selected object has no authored mesh"));
+    }
+    if (object->locked) {
+        return core::Result<std::unique_ptr<EditorCommand>>::failure(Diagnostic(
+            ErrorCode::unsupported, "clearing custom normals cannot edit a locked object"));
+    }
+    const std::uint64_t mesh_asset = *object->mesh_asset;
+    const auto mesh_iterator = document_.meshes().find(mesh_asset);
+    if (mesh_iterator == document_.meshes().end()) {
+        return core::Result<std::unique_ptr<EditorCommand>>::failure(Diagnostic(
+            ErrorCode::stale_data, "selected object references a missing mesh asset"));
+    }
+    for (const auto& candidate : document_.scene().objects_sorted()) {
+        if (candidate.id != object->id && candidate.mesh_asset == object->mesh_asset) {
+            return core::Result<std::unique_ptr<EditorCommand>>::failure(Diagnostic(
+                ErrorCode::unsupported, "clearing custom normals requires an unshared mesh"));
+        }
+    }
+
+    const auto& mesh = mesh_iterator->second;
+    if (mesh.attributes().find(kNormalLayerId) == nullptr) {
+        return core::Result<std::unique_ptr<EditorCommand>>::failure(invalid(
+            "selected mesh has no custom normals to clear"));
+    }
+    auto attribute_payload = mesh.attributes();
+    if (auto result = attribute_payload.remove_layer(kNormalLayerId); !result) {
+        return core::Result<std::unique_ptr<EditorCommand>>::failure(result.error());
+    }
+    if (auto result = discard_authored_tangents(mesh.attributes(), attribute_payload); !result) {
+        return core::Result<std::unique_ptr<EditorCommand>>::failure(result.error());
+    }
+    auto after = mesh;
+    if (auto result = after.set_attribute_payload(std::move(attribute_payload), mesh.uv_sets()); !result) {
         return core::Result<std::unique_ptr<EditorCommand>>::failure(result.error());
     }
     return core::Result<std::unique_ptr<EditorCommand>>::success(
         std::make_unique<SetProjectMeshCommand>(
-            admission_, document_, mesh_asset, document_.revision(), mesh.revision(),
-            std::move(after)));
+            admission_, document_, mesh_asset, document_.revision(), mesh.revision(), std::move(after)));
 }
 
 core::Result<std::unique_ptr<EditorCommand>>
@@ -619,6 +835,15 @@ ToolContext::make_set_selected_edge_sharp_command(bool sharp) const {
             "edge sharp marks require edge selection mode"));
     }
     const auto groups = selection_.component_groups();
+    if (groups.size() > 1U) {
+        auto edits = prepare_attribute_batch(document_, selection_, groups, kMaxEdgeSharpBatchEdges,
+            [](const auto& group) { return group.edges.size(); },
+            [sharp](const auto& mesh, const auto& group) { return prepare_edge_sharp_marks(mesh, group.edges, sharp); });
+        if (!edits) return core::Result<std::unique_ptr<EditorCommand>>::failure(edits.error());
+        return core::Result<std::unique_ptr<EditorCommand>>::success(
+            std::make_unique<SetProjectAttributeMeshBatchCommand>(admission_, document_, std::move(edits.value()),
+                "Set Edge Sharp Marks"));
+    }
     if (groups.size() != 1U || groups.front().edges.empty()) {
         return core::Result<std::unique_ptr<EditorCommand>>::failure(core::Diagnostic(
             groups.empty() || (groups.size() == 1U && groups.front().edges.empty())
@@ -664,17 +889,27 @@ ToolContext::make_set_selected_edge_sharp_command(bool sharp) const {
         }
     }
 
-    constexpr std::string_view kEdgeSharpLayerId = "cartographer.edge_sharp";
+    auto after = prepare_edge_sharp_marks(mesh, group.edges, sharp);
+    if (!after) return core::Result<std::unique_ptr<EditorCommand>>::failure(after.error());
+    return core::Result<std::unique_ptr<EditorCommand>>::success(
+        std::make_unique<SetProjectMeshCommand>(
+            admission_, document_, mesh_asset, document_.revision(), mesh.revision(),
+            std::move(after.value())));
+}
+
+core::Result<geometry::EditableMesh> prepare_edge_sharp_marks(
+    const geometry::EditableMesh& mesh, const std::vector<geometry::EdgeId>& edges, bool sharp) {
+    using geometry::kEdgeSharpLayerId;
     const auto topology = mesh.topology();
     if (!topology) {
-        return core::Result<std::unique_ptr<EditorCommand>>::failure(topology.error());
+        return core::Result<geometry::EditableMesh>::failure(topology.error());
     }
     const auto* authored_layer = mesh.attributes().find(kEdgeSharpLayerId);
     if (authored_layer != nullptr &&
         (authored_layer->descriptor.domain != attributes::AttributeDomain::edge ||
          authored_layer->descriptor.type != attributes::AttributeType::boolean ||
          authored_layer->values.size() != topology.value().edges.size())) {
-        return core::Result<std::unique_ptr<EditorCommand>>::failure(core::Diagnostic(
+        return core::Result<geometry::EditableMesh>::failure(core::Diagnostic(
             ErrorCode::validation_failed,
             "existing edge sharp layer is not a complete edge-domain boolean layer"));
     }
@@ -683,6 +918,7 @@ ToolContext::make_set_selected_edge_sharp_command(bool sharp) const {
     std::vector<attributes::AttributeValue> sharp_values;
     sharp_values.reserve(topology.value().edges.size());
     bool changed = false;
+    bool changed_interior = false;
     for (std::size_t index = 0U; index < topology.value().edges.size(); ++index) {
         const auto& edge = topology.value().edges[index];
         edge_indices.emplace(edge.id, index);
@@ -690,7 +926,7 @@ ToolContext::make_set_selected_edge_sharp_command(bool sharp) const {
         if (authored_layer != nullptr) {
             const auto* current = std::get_if<bool>(&authored_layer->values[index]);
             if (current == nullptr) {
-                return core::Result<std::unique_ptr<EditorCommand>>::failure(core::Diagnostic(
+                return core::Result<geometry::EditableMesh>::failure(core::Diagnostic(
                     ErrorCode::validation_failed,
                     "existing edge sharp layer contains non-boolean values"));
             }
@@ -698,50 +934,54 @@ ToolContext::make_set_selected_edge_sharp_command(bool sharp) const {
         }
         sharp_values.emplace_back(current_sharp);
     }
-    for (const geometry::EdgeId selected_edge : group.edges) {
+    for (const geometry::EdgeId selected_edge : edges) {
         const auto index = edge_indices.find(selected_edge);
         if (index == edge_indices.end()) {
-            return core::Result<std::unique_ptr<EditorCommand>>::failure(core::Diagnostic(
+            return core::Result<geometry::EditableMesh>::failure(core::Diagnostic(
                 ErrorCode::stale_data,
                 "selected edge is no longer present in the current mesh"));
         }
         bool& current_sharp = std::get<bool>(sharp_values[index->second]);
+        changed_interior = changed_interior || (current_sharp != sharp &&
+            topology.value().edges[index->second].second_half_edge.has_value());
         changed = changed || current_sharp != sharp;
         current_sharp = sharp;
     }
     if (!changed) {
-        return core::Result<std::unique_ptr<EditorCommand>>::failure(invalid(
+        return core::Result<geometry::EditableMesh>::failure(invalid(
             "selected edges already have the requested sharp-mark state"));
     }
 
     attributes::AttributeSet attribute_payload = mesh.attributes();
     if (authored_layer != nullptr) {
         if (auto result = attribute_payload.remove_layer(kEdgeSharpLayerId); !result) {
-            return core::Result<std::unique_ptr<EditorCommand>>::failure(result.error());
+            return core::Result<geometry::EditableMesh>::failure(result.error());
         }
     }
     if (auto result = attribute_payload.set_domain_count(
             attributes::AttributeDomain::edge, topology.value().edges.size());
         !result) {
-        return core::Result<std::unique_ptr<EditorCommand>>::failure(result.error());
+        return core::Result<geometry::EditableMesh>::failure(result.error());
     }
     if (auto result = attribute_payload.add_layer({
             {std::string{kEdgeSharpLayerId}, attributes::AttributeDomain::edge,
              attributes::AttributeType::boolean},
             std::move(sharp_values)});
         !result) {
-        return core::Result<std::unique_ptr<EditorCommand>>::failure(result.error());
+        return core::Result<geometry::EditableMesh>::failure(result.error());
+    }
+    if (changed_interior && mesh.attributes().find(kNormalLayerId) == nullptr) {
+        if (auto result = discard_authored_tangents(mesh.attributes(), attribute_payload); !result) {
+            return core::Result<geometry::EditableMesh>::failure(result.error());
+        }
     }
     geometry::EditableMesh after = mesh;
     if (auto result = after.set_attribute_payload(
             std::move(attribute_payload), mesh.uv_sets());
         !result) {
-        return core::Result<std::unique_ptr<EditorCommand>>::failure(result.error());
+        return core::Result<geometry::EditableMesh>::failure(result.error());
     }
-    return core::Result<std::unique_ptr<EditorCommand>>::success(
-        std::make_unique<SetProjectMeshCommand>(
-            admission_, document_, mesh_asset, document_.revision(), mesh.revision(),
-            std::move(after)));
+    return core::Result<geometry::EditableMesh>::success(std::move(after));
 }
 
 core::Result<std::unique_ptr<EditorCommand>>
@@ -758,13 +998,14 @@ ToolContext::make_slide_selected_vertex_command(
 }
 
 core::Result<std::unique_ptr<EditorCommand>>
-ToolContext::make_delete_selected_face_command(bool remove_orphaned_vertices) const {
+ToolContext::make_delete_selected_face_command(bool remove_orphaned_vertices,
+                                               bool preserve_surviving_attributes) const {
     return core::Result<std::unique_ptr<EditorCommand>>::success(
         std::make_unique<DeleteProjectSelectedFaceCommand>(
             admission_,
             document_,
             selection_,
-            remove_orphaned_vertices));
+            remove_orphaned_vertices, preserve_surviving_attributes));
 }
 
 core::Result<std::unique_ptr<EditorCommand>>
@@ -778,36 +1019,48 @@ ToolContext::make_split_selected_edge_command(double factor) const {
 }
 
 core::Result<std::unique_ptr<EditorCommand>>
-ToolContext::make_loop_cut_selected_edge_command() const {
+ToolContext::make_loop_cut_selected_edge_command(double factor) const {
     return core::Result<std::unique_ptr<EditorCommand>>::success(
         std::make_unique<LoopCutProjectSelectedEdgeCommand>(
-            admission_, document_, selection_));
+            admission_, document_, selection_, factor));
 }
 
 core::Result<std::unique_ptr<EditorCommand>>
 ToolContext::make_bevel_selected_edge_command(
     double width,
-    std::uint32_t segments) const {
+    std::uint32_t segments,
+    double profile,
+    bool close_ends,
+    std::optional<std::uint32_t> material_region,
+    bool isolate_strip_uv) const {
     return core::Result<std::unique_ptr<EditorCommand>>::success(
         std::make_unique<BevelProjectSelectedEdgeCommand>(
             admission_,
             document_,
             selection_,
             width,
-            segments));
+            segments,
+            profile,
+            close_ends,
+            material_region,
+            isolate_strip_uv));
 }
 
 core::Result<std::unique_ptr<EditorCommand>>
 ToolContext::make_bevel_selected_vertex_command(
     double width,
-    std::uint32_t segments) const {
+    std::uint32_t segments,
+    double profile,
+    bool fit_cap_plane) const {
     return core::Result<std::unique_ptr<EditorCommand>>::success(
         std::make_unique<BevelProjectSelectedVertexCommand>(
             admission_,
             document_,
             selection_,
             width,
-            segments));
+            segments,
+            profile,
+            fit_cap_plane));
 }
 
 core::Result<std::unique_ptr<EditorCommand>>
@@ -820,34 +1073,41 @@ ToolContext::make_dissolve_selected_edge_command() const {
 }
 
 core::Result<std::unique_ptr<EditorCommand>>
-ToolContext::make_tri_to_quad_selected_faces_command() const {
+ToolContext::make_tri_to_quad_selected_faces_command(
+    std::optional<geometry::FaceId> second_triangle) const {
     return core::Result<std::unique_ptr<EditorCommand>>::success(
         std::make_unique<TriToQuadProjectSelectedFacesCommand>(
             admission_,
             document_,
-            selection_));
+            selection_,
+            second_triangle));
 }
 
 core::Result<std::unique_ptr<EditorCommand>>
 ToolContext::make_merge_selected_vertices_command(
-    geometry::VertexMergeMode mode) const {
+    geometry::VertexMergeMode mode,
+    std::optional<geometry::VertexId> second_vertex) const {
     return core::Result<std::unique_ptr<EditorCommand>>::success(
         std::make_unique<MergeProjectSelectedVerticesCommand>(
             admission_,
             document_,
             selection_,
-            mode));
+            mode,
+            std::nullopt,
+            second_vertex));
 }
 
 core::Result<std::unique_ptr<EditorCommand>>
-ToolContext::make_merge_selected_vertices_by_distance_command(double distance) const {
+ToolContext::make_merge_selected_vertices_by_distance_command(
+    double distance, std::optional<geometry::VertexId> second_vertex) const {
     return core::Result<std::unique_ptr<EditorCommand>>::success(
         std::make_unique<MergeProjectSelectedVerticesCommand>(
             admission_,
             document_,
             selection_,
             geometry::VertexMergeMode::target,
-            distance));
+            distance,
+            second_vertex));
 }
 
 core::Result<std::unique_ptr<EditorCommand>>
@@ -860,10 +1120,11 @@ ToolContext::make_poke_selected_face_command() const {
 }
 
 core::Result<std::unique_ptr<EditorCommand>>
-ToolContext::make_knife_cut_selected_face_command(std::vector<core::Vec3d> path) const {
+ToolContext::make_knife_cut_selected_face_command(
+    std::vector<core::Vec3d> path, geometry::KnifeInteriorTransferPolicy interior_transfer) const {
     return core::Result<std::unique_ptr<EditorCommand>>::success(
         std::make_unique<KnifeCutProjectSelectedFaceCommand>(
-            admission_, document_, selection_, std::move(path)));
+            admission_, document_, selection_, std::move(path), interior_transfer));
 }
 
 core::Result<void> ToolRegistry::register_tool(
@@ -891,7 +1152,8 @@ core::Result<void> ToolRegistry::register_builtin_tools() {
          ToolKernelKind::editable_mesh_extrude_face},
         [](const ToolContext& context, const ToolArguments& arguments)
             -> core::Result<std::unique_ptr<EditorCommand>> {
-            return context.make_extrude_selected_face_command(arguments.distance);
+            return context.make_extrude_selected_face_command(arguments.distance, arguments.extrusion_attribute_policy,
+                                                             arguments.extrusion_uv_scale);
         });
         !result) {
         return result;
@@ -901,7 +1163,7 @@ core::Result<void> ToolRegistry::register_builtin_tools() {
          ToolKernelKind::editable_mesh_inset_face},
         [](const ToolContext& context, const ToolArguments& arguments)
             -> core::Result<std::unique_ptr<EditorCommand>> {
-            return context.make_inset_selected_face_command(arguments.distance);
+            return context.make_inset_selected_face_command(arguments.distance, arguments.inset_edge_policy);
         });
         !result) {
         return result;
@@ -922,7 +1184,7 @@ core::Result<void> ToolRegistry::register_builtin_tools() {
         [](const ToolContext& context, const ToolArguments& arguments)
             -> core::Result<std::unique_ptr<EditorCommand>> {
             return context.make_delete_selected_face_command(
-                arguments.remove_orphaned_vertices);
+                arguments.remove_orphaned_vertices, arguments.preserve_face_deletion_attributes);
         });
         !result) {
         return result;
@@ -939,7 +1201,7 @@ core::Result<void> ToolRegistry::register_builtin_tools() {
     }
     if (auto result = register_tool(
         {"mesh.set-face-normal", "Set selected face custom normal",
-         ToolKernelKind::unclassified},
+         ToolKernelKind::editable_mesh_set_face_normal},
         [](const ToolContext& context, const ToolArguments& arguments)
             -> core::Result<std::unique_ptr<EditorCommand>> {
             return context.make_set_selected_face_normal_command(arguments.normal);
@@ -948,8 +1210,17 @@ core::Result<void> ToolRegistry::register_builtin_tools() {
         return result;
     }
     if (auto result = register_tool(
+        {"mesh.clear-custom-normals", "Clear Custom Normals and Tangents"},
+        [](const ToolContext& context, const ToolArguments&)
+            -> core::Result<std::unique_ptr<EditorCommand>> {
+            return context.make_clear_selected_mesh_normals_command();
+        });
+        !result) {
+        return result;
+    }
+    if (auto result = register_tool(
         {"mesh.set-edge-sharp", "Set selected edge sharp mark",
-         ToolKernelKind::unclassified},
+         ToolKernelKind::editable_mesh_set_edge_sharp},
         [](const ToolContext& context, const ToolArguments& arguments)
             -> core::Result<std::unique_ptr<EditorCommand>> {
             if (!arguments.edge_sharp.has_value()) {
@@ -989,7 +1260,8 @@ core::Result<void> ToolRegistry::register_builtin_tools() {
         [](const ToolContext& context, const ToolArguments& arguments)
             -> core::Result<std::unique_ptr<EditorCommand>> {
             return context.make_bevel_selected_edge_command(
-                arguments.distance, arguments.segments);
+                arguments.distance, arguments.segments, arguments.bevel_profile, arguments.close_edge_bevel_ends,
+                arguments.bevel_material_region, arguments.isolate_bevel_strip_uv);
         });
         !result) {
         return result;
@@ -1000,7 +1272,7 @@ core::Result<void> ToolRegistry::register_builtin_tools() {
         [](const ToolContext& context, const ToolArguments& arguments)
             -> core::Result<std::unique_ptr<EditorCommand>> {
             return context.make_bevel_selected_vertex_command(
-                arguments.distance, arguments.segments);
+                arguments.distance, arguments.segments, arguments.bevel_profile, arguments.fit_vertex_bevel_cap);
         });
         !result) {
         return result;
@@ -1018,9 +1290,9 @@ core::Result<void> ToolRegistry::register_builtin_tools() {
     if (auto result = register_tool(
         {"mesh.tri-to-quad", "Convert selected triangles to quad",
          ToolKernelKind::editable_mesh_tri_to_quad},
-        [](const ToolContext& context, const ToolArguments&)
+        [](const ToolContext& context, const ToolArguments& arguments)
             -> core::Result<std::unique_ptr<EditorCommand>> {
-            return context.make_tri_to_quad_selected_faces_command();
+            return context.make_tri_to_quad_selected_faces_command(arguments.second_triangle);
         });
         !result) {
         return result;
@@ -1031,7 +1303,7 @@ core::Result<void> ToolRegistry::register_builtin_tools() {
         [](const ToolContext& context, const ToolArguments& arguments)
             -> core::Result<std::unique_ptr<EditorCommand>> {
             return context.make_merge_selected_vertices_by_distance_command(
-                arguments.distance);
+                arguments.distance, arguments.second_vertex);
         });
         !result) {
         return result;
@@ -1041,7 +1313,7 @@ core::Result<void> ToolRegistry::register_builtin_tools() {
          ToolKernelKind::editable_mesh_merge_vertices},
         [](const ToolContext& context, const ToolArguments& arguments)
             -> core::Result<std::unique_ptr<EditorCommand>> {
-            return context.make_merge_selected_vertices_command(arguments.merge_mode);
+            return context.make_merge_selected_vertices_command(arguments.merge_mode, arguments.second_vertex);
         });
         !result) {
         return result;
@@ -1051,7 +1323,7 @@ core::Result<void> ToolRegistry::register_builtin_tools() {
          ToolKernelKind::editable_mesh_knife_cut},
         [](const ToolContext& context, const ToolArguments& arguments)
             -> core::Result<std::unique_ptr<EditorCommand>> {
-            return context.make_knife_cut_selected_face_command(arguments.knife_path);
+            return context.make_knife_cut_selected_face_command(arguments.knife_path, arguments.knife_interior_transfer);
         });
         !result) {
         return result;
@@ -1059,9 +1331,9 @@ core::Result<void> ToolRegistry::register_builtin_tools() {
     return register_tool(
         {"mesh.loop-cut", "Loop cut from selected edge",
          ToolKernelKind::editable_mesh_loop_cut},
-        [](const ToolContext& context, const ToolArguments&)
+        [](const ToolContext& context, const ToolArguments& arguments)
             -> core::Result<std::unique_ptr<EditorCommand>> {
-            return context.make_loop_cut_selected_edge_command();
+            return context.make_loop_cut_selected_edge_command(arguments.factor);
         });
 }
 

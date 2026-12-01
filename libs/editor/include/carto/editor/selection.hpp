@@ -110,6 +110,11 @@ public:
         const geometry::EditableMesh& mesh,
         geometry::FaceId face,
         SelectionOperation operation = SelectionOperation::replace);
+    [[nodiscard]] core::Result<void> replace_faces(
+        const scene::Scene& scene,
+        scene::ObjectId object,
+        const geometry::EditableMesh& mesh,
+        const std::vector<geometry::FaceId>& faces);
     [[nodiscard]] core::Result<void> select_edge(
         const geometry::EditableMesh& mesh,
         geometry::EdgeId edge,
@@ -120,6 +125,11 @@ public:
         const geometry::EditableMesh& mesh,
         geometry::EdgeId edge,
         SelectionOperation operation = SelectionOperation::replace);
+    [[nodiscard]] core::Result<void> replace_edges(
+        const scene::Scene& scene,
+        scene::ObjectId object,
+        const geometry::EditableMesh& mesh,
+        const std::vector<geometry::EdgeId>& edges);
 
     [[nodiscard]] core::Result<void> validate(
         const scene::Scene& scene,

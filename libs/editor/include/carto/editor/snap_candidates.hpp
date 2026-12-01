@@ -78,13 +78,16 @@ enum class SnapHiddenAxis : unsigned char {
 // project revision and each compiled mesh revision, avoiding per-pointer-move
 // mesh recompilation in native transform interactions. Missing mesh-asset
 // identities are not eligible snap targets. Distance ignores the viewport's
-// hidden axis; Plan (the default) ignores elevation.
+// hidden axis; Plan (the default) ignores elevation. The optional moving
+// hierarchy is sorted by object ID and omitted before geometry is queried.
 [[nodiscard]] core::Result<std::vector<SnapCandidate>> find_snap_candidates(
     const render::RenderScene& scene,
     core::Vec3d origin,
     std::span<const SnapKind> kinds,
     core::Revision source_revision,
     double radius,
-    SnapHiddenAxis hidden_axis = SnapHiddenAxis::y);
+    SnapHiddenAxis hidden_axis = SnapHiddenAxis::y,
+    std::optional<scene::ObjectId> excluded_object = std::nullopt,
+    std::span<const scene::ObjectId> excluded_hierarchy = {});
 
 } // namespace carto::editor

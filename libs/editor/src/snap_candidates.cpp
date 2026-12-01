@@ -1,6 +1,7 @@
 #include <carto/editor/snap_candidates.hpp>
 #include <carto/project/project.hpp>
 
+#include <algorithm>
 #include <array>
 #include <cmath>
 #include <cstddef>
@@ -397,10 +398,15 @@ core::Result<std::vector<SnapCandidate>> find_snap_candidates(
     std::span<const SnapKind> kinds,
     core::Revision source_revision,
     double radius,
-    SnapHiddenAxis hidden_axis) {
-    if (!origin.finite() || !std::isfinite(radius) || radius < 0.0) {
+    SnapHiddenAxis hidden_axis,
+    std::optional<scene::ObjectId> excluded_object,
+    std::span<const scene::ObjectId> excluded_hierarchy) {
+    if (!origin.finite() || !std::isfinite(radius) || radius < 0.0 ||
+        (excluded_object && !*excluded_object) ||
+        !std::is_sorted(excluded_hierarchy.begin(), excluded_hierarchy.end()) ||
+        (!excluded_hierarchy.empty() && !excluded_hierarchy.front())) {
         return core::Result<std::vector<SnapCandidate>>::failure(invalid(
-            "compiled snap scene origin or radius is invalid"));
+            "compiled snap scene origin, radius, or excluded objects are invalid"));
     }
     if (kinds.empty()) {
         return core::Result<std::vector<SnapCandidate>>::success({});
@@ -431,7 +437,8 @@ core::Result<std::vector<SnapCandidate>> find_snap_candidates(
     }
     candidates.reserve(instances.size() * kinds.size());
     for (const auto& instance : instances) {
-        if (!instance.mesh_asset.has_value()) continue;
+        if (!instance.mesh_asset.has_value() || instance.object == excluded_object ||
+            std::binary_search(excluded_hierarchy.begin(), excluded_hierarchy.end(), instance.object)) continue;
         if (*instance.mesh_asset == 0U || instance.mesh == nullptr ||
             instance.source_revision != instance.mesh->source_revision) {
             return core::Result<std::vector<SnapCandidate>>::failure(core::Diagnostic(

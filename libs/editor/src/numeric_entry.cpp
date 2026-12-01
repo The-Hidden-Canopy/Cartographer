@@ -1,9 +1,11 @@
 #include <carto/editor/numeric_entry.hpp>
 
+#include <charconv>
 #include <cmath>
-#include <cstdlib>
 #include <cctype>
+#include <numbers>
 #include <string>
+#include <system_error>
 #include <utility>
 
 namespace carto::editor {
@@ -20,7 +22,18 @@ std::string_view trim(std::string_view text) noexcept {
     return text;
 }
 
-double unit_scale(std::string_view suffix) {
+double unit_scale(std::string_view suffix, NumericUnit unit) {
+    if (unit == NumericUnit::unitless) return suffix.empty() ? 1.0 : 0.0;
+    if (unit == NumericUnit::scale_factor) {
+        if (suffix.empty()) return 1.0;
+        return suffix == "%" ? 0.01 : 0.0;
+    }
+    if (unit == NumericUnit::angle_degrees) {
+        if (suffix.empty() || suffix == "deg") return 1.0;
+        if (suffix == "rad") return 180.0 / std::numbers::pi;
+        return 0.0;
+    }
+    if (unit != NumericUnit::length) return 0.0;
     if (suffix.empty() || suffix == "m" || suffix == "meter" || suffix == "meters") return 1.0;
     if (suffix == "cm") return 0.01;
     if (suffix == "mm") return 0.001;
@@ -31,7 +44,7 @@ double unit_scale(std::string_view suffix) {
 
 class ExpressionParser final {
 public:
-    explicit ExpressionParser(std::string_view text) : text_(text) {}
+    explicit ExpressionParser(std::string_view text, NumericUnit unit) : text_(text), unit_(unit) {}
 
     [[nodiscard]] core::Result<double> parse() {
         const auto value = parse_add_subtract(0U);
@@ -144,22 +157,37 @@ private:
             return value;
         }
 
-        const std::string token(text_.substr(position_));
-        char* end = nullptr;
-        const double parsed = std::strtod(token.c_str(), &end);
-        if (end == token.c_str() || !std::isfinite(parsed)) {
+        // from_chars is independent of the process locale. It does not accept
+        // a leading plus, so consume that one explicitly for signed scalars.
+        const char* const start = text_.data() + position_;
+        const char* const limit = text_.data() + text_.size();
+        const char* numeric_start = start;
+        if (numeric_start != limit && *numeric_start == '+') {
+            ++numeric_start;
+            if (numeric_start != limit && (*numeric_start == '+' || *numeric_start == '-')) {
+                return core::Result<double>::failure(invalid(
+                    "numeric entry expression contains an invalid scalar sign"));
+            }
+        }
+        double parsed = 0.0;
+        const auto conversion = std::from_chars(numeric_start, limit, parsed, std::chars_format::general);
+        if (numeric_start == limit || conversion.ec != std::errc{} ||
+            conversion.ptr == numeric_start || !std::isfinite(parsed)) {
             return core::Result<double>::failure(invalid(
                 "numeric entry expression contains a non-finite or invalid scalar"));
         }
-        const std::size_t consumed = static_cast<std::size_t>(end - token.c_str());
+        const std::size_t consumed = static_cast<std::size_t>(conversion.ptr - start);
         position_ += consumed;
         const std::size_t suffix_start = position_;
         while (position_ < text_.size() &&
                std::isalpha(static_cast<unsigned char>(text_[position_]))) {
             ++position_;
         }
+        if (position_ == suffix_start && position_ < text_.size() && text_[position_] == '%') {
+            ++position_;
+        }
         const std::string_view suffix = text_.substr(suffix_start, position_ - suffix_start);
-        const double scale = unit_scale(suffix);
+        const double scale = unit_scale(suffix, unit_);
         if (scale == 0.0) {
             return core::Result<double>::failure(invalid(
                 "numeric entry uses an unsupported unit suffix"));
@@ -173,13 +201,14 @@ private:
     }
 
     std::string_view text_;
+    NumericUnit unit_;
     std::size_t position_ = 0U;
     std::size_t operation_count_ = 0U;
 };
 
 } // namespace
 
-core::Result<NumericValue> parse_numeric_value(std::string_view text) {
+core::Result<NumericValue> parse_numeric_value(std::string_view text, NumericUnit unit) {
     constexpr std::size_t kMaxBytes = 256U;
     text = trim(text);
     if (text.empty() || text.size() > kMaxBytes || text.find('\0') != std::string_view::npos) {
@@ -203,7 +232,7 @@ core::Result<NumericValue> parse_numeric_value(std::string_view text) {
             "numeric entry has no scalar after its relative prefix"));
     }
 
-    const auto expression = ExpressionParser{text}.parse();
+    const auto expression = ExpressionParser{text, unit}.parse();
     if (!expression) {
         return core::Result<NumericValue>::failure(expression.error());
     }
@@ -215,12 +244,12 @@ core::Result<NumericValue> parse_numeric_value(std::string_view text) {
     return core::Result<NumericValue>::success(NumericValue{value, relative});
 }
 
-core::Result<double> resolve_numeric_value(std::string_view text, double base) {
+core::Result<double> resolve_numeric_value(std::string_view text, double base, NumericUnit unit) {
     if (!std::isfinite(base)) {
         return core::Result<double>::failure(invalid(
             "numeric entry base must be finite"));
     }
-    const auto parsed = parse_numeric_value(text);
+    const auto parsed = parse_numeric_value(text, unit);
     if (!parsed) return core::Result<double>::failure(parsed.error());
     const double resolved = parsed.value().relative
         ? base + parsed.value().value

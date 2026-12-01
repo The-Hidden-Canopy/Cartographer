@@ -64,6 +64,8 @@ struct SnapConstraint final {
     // Plan hides Y. Moving along the hidden axis itself checks both other
     // axes, because the view cannot show that motion's alignment.
     SnapHiddenAxis hidden_axis = SnapHiddenAxis::y;
+    // An object-local axis uses full 3D alignment and replaces the world-axis constraint.
+    std::optional<core::Vec3d> direction = std::nullopt;
 };
 
 // Applies a revision-bound priority/hysteresis policy to already compiled
