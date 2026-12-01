@@ -1,11 +1,13 @@
 #include <carto/geometry/sweep.hpp>
 
 #include <algorithm>
+#include <array>
 #include <charconv>
 #include <cmath>
 #include <iomanip>
 #include <limits>
 #include <locale>
+#include <span>
 #include <sstream>
 #include <string>
 #include <utility>
@@ -40,7 +42,11 @@ bool valid_identity(std::string_view identity) noexcept {
 
 bool valid_cap_policy(SweepCapPolicy policy) noexcept {
     return policy == SweepCapPolicy::open || policy == SweepCapPolicy::both ||
-        policy == SweepCapPolicy::start || policy == SweepCapPolicy::end;
+        policy == SweepCapPolicy::start || policy == SweepCapPolicy::end || policy == SweepCapPolicy::loop;
+}
+
+bool same_position(core::Vec3d a, core::Vec3d b) noexcept {
+    return a.x == b.x && a.y == b.y && a.z == b.z;
 }
 
 double cross2(core::Vec2d a, core::Vec2d b, core::Vec2d c) noexcept {
@@ -239,6 +245,8 @@ core::Result<void> SweepSource::validate() const {
     if (!valid_cap_policy(cap_policy)) {
         return core::Result<void>::failure(invalid("sweep cap policy is unknown"));
     }
+    if (cap_policy == SweepCapPolicy::loop && start_scale != end_scale)
+        return core::Result<void>::failure(validation("closed sweep requires one matching endpoint scale"));
     for (const auto point : profile) {
         if (!point.finite() || std::abs(point.x) > kMaxProfileCoordinate ||
             std::abs(point.y) > kMaxProfileCoordinate) {
@@ -426,9 +434,144 @@ core::Result<SweepSource> SweepSource::deserialize(std::string_view text) {
     return core::Result<SweepSource>::success(std::move(source));
 }
 
+std::string railing_member_identity(std::string_view railing, std::size_t index) {
+    if (index == 0U) return std::string(railing) + ".top";
+    if (index == 1U) return std::string(railing) + ".bottom";
+    return std::string(railing) + ".post-" + std::to_string(index - 1U);
+}
+
+core::Result<std::vector<core::Vec2d>> build_railing_member_profile(
+    double width, double depth, double corner_radius) {
+    using Result = core::Result<std::vector<core::Vec2d>>;
+    const double x = width * 0.5;
+    const double y = depth * 0.5;
+    if (!std::isfinite(width) || !std::isfinite(depth) || x <= 0.0 || y <= 0.0 ||
+        !std::isfinite(corner_radius) || corner_radius < 0.0 || corner_radius >= std::min(x, y))
+        return Result::failure(invalid("Railing corner radius must be zero or smaller than half both profile dimensions."));
+    if (corner_radius == 0.0) return Result::success({{-x, -y}, {x, -y}, {x, y}, {-x, y}});
+
+    constexpr std::array<core::Vec2d, 5U> quarter{{
+        {0.0, -1.0}, {0.3826834323650898, -0.9238795325112867}, {0.7071067811865476, -0.7071067811865476},
+        {0.9238795325112867, -0.3826834323650898}, {1.0, 0.0}}};
+    const double cx = x - corner_radius;
+    const double cy = y - corner_radius;
+    const std::array<core::Vec2d, 4U> centers{{{cx, -cy}, {cx, cy}, {-cx, cy}, {-cx, -cy}}};
+    auto arc = quarter;
+    std::vector<core::Vec2d> profile;
+    profile.reserve(arc.size() * centers.size());
+    for (const auto center : centers) {
+        for (auto direction : arc) profile.push_back(center + direction * corner_radius);
+        for (auto& direction : arc) direction = {-direction.y, direction.x};
+    }
+    return Result::success(std::move(profile));
+}
+
+core::Result<std::vector<RailingMemberSource>> build_railing_sources(
+    const CurvePath& base, const RailingParameters& parameters) {
+    using Result = core::Result<std::vector<RailingMemberSource>>;
+    if (!valid_identity(parameters.source_identity) ||
+        parameters.source_identity.size() > SweepSource::kMaxIdentityBytes - std::string_view(".post-65.path").size()) {
+        return Result::failure(invalid("Choose a valid railing identity with room for member names."));
+    }
+    const auto positive = [](double value) { return std::isfinite(value) && value > 0.0; };
+    if (!positive(parameters.top_height) || !positive(parameters.bottom_height) ||
+        !positive(parameters.rail_width) || !positive(parameters.rail_depth) ||
+        !positive(parameters.post_width) || !positive(parameters.max_post_spacing) ||
+        parameters.bottom_height < parameters.rail_depth * 0.5 ||
+        parameters.top_height - parameters.bottom_height <= parameters.rail_depth) {
+        return Result::failure(invalid("Railing dimensions must be finite with ground clearance and separated rails."));
+    }
+    if (parameters.rail_samples_per_segment == 0U ||
+        parameters.rail_samples_per_segment > CurvePath::kMaxSamplesPerSegment) {
+        return Result::failure(invalid("Rail samples per segment are outside the curve sampling bounds."));
+    }
+    const auto rails = build_railing_member_profile(parameters.rail_width, parameters.rail_depth,
+        parameters.rail_corner_radius);
+    if (!rails) return Result::failure(rails.error().with_context("rail profile"));
+    const auto posts = build_railing_member_profile(parameters.post_width, parameters.post_width,
+        parameters.post_corner_radius);
+    if (!posts) return Result::failure(posts.error().with_context("post profile"));
+    const auto stations = parameters.continuous_post_spacing
+        ? base.sample_continuous_arc_length(parameters.max_post_spacing, RailingParameters::kMaxPosts + 1U)
+        : base.sample_arc_length(parameters.max_post_spacing);
+    if (!stations) return Result::failure(stations.error().with_context("railing base curve"));
+    if (base.segments.empty() ||
+        parameters.rail_samples_per_segment > (SweepSource::kMaxStations - 1U) / base.segments.size()) {
+        return Result::failure(validation("Reduce rail samples per segment to fit the base curve's station budget."));
+    }
+    const auto& sampled = stations.value();
+    const bool closed = sampled.size() > 2U && same_position(sampled.front().position, sampled.back().position);
+    const std::span<const CurveSample> samples(sampled.data(), sampled.size() - (closed ? 1U : 0U));
+    if (samples.size() < 2U || samples.size() > RailingParameters::kMaxPosts) {
+        return Result::failure(validation("Railing needs two to 65 post stations at the declared spacing."));
+    }
+    for (std::size_t index = 0U; index < samples.size(); ++index) {
+        const auto& current = samples[index];
+        if (std::hypot(current.tangent.x, current.tangent.z) <= kFrameEpsilon) {
+            return Result::failure(validation("Railing base cannot run vertically at a post station."));
+        }
+        for (std::size_t prior = 0U; prior < index; ++prior) {
+            const auto separation = current.position - samples[prior].position;
+            if (std::abs(separation.x) < parameters.post_width &&
+                std::abs(separation.z) < parameters.post_width &&
+                std::abs(separation.y) < parameters.top_height) {
+                return Result::failure(validation("The base curve places overlapping post footprints."));
+            }
+        }
+    }
+
+    std::vector<RailingMemberSource> members;
+    members.reserve(samples.size() + 2U);
+    const auto add_member = [&](std::vector<CubicBezierSegment> segments,
+        const std::vector<core::Vec2d>& profile, core::Vec3d up, std::uint32_t subdivisions,
+        SweepCapPolicy caps) -> core::Result<void> {
+        RailingMemberSource member;
+        member.sweep.source_identity = railing_member_identity(parameters.source_identity, members.size());
+        member.sweep.source_revision = core::Revision{1U};
+        member.centerline.source_identity = member.sweep.source_identity + ".path";
+        member.centerline.source_revision = core::Revision{1U};
+        member.centerline.segments = std::move(segments);
+        member.sweep.centerline_identity = member.centerline.source_identity;
+        member.sweep.centerline_revision = member.centerline.source_revision;
+        member.sweep.samples_per_segment = subdivisions;
+        member.sweep.reference_up = up;
+        member.sweep.cap_policy = caps;
+        member.sweep.profile = profile;
+        if (auto valid = member.centerline.validate(); !valid) return valid;
+        if (auto valid = member.sweep.validate(); !valid) return valid;
+        members.push_back(std::move(member));
+        return core::Result<void>::success();
+    };
+    for (auto role : {std::string_view("top"), std::string_view("bottom")}) {
+        const core::Vec3d offset{0.0, role == "top" ? parameters.top_height : parameters.bottom_height, 0.0};
+        auto segments = base.segments;
+        for (auto& segment : segments) {
+            segment.p0 = segment.p0 + offset;
+            segment.p1 = segment.p1 + offset;
+            segment.p2 = segment.p2 + offset;
+            segment.p3 = segment.p3 + offset;
+        }
+        if (auto built = add_member(std::move(segments), rails.value(),
+                {0.0, 1.0, 0.0}, parameters.rail_samples_per_segment,
+                closed ? SweepCapPolicy::loop : SweepCapPolicy::both); !built) {
+            return Result::failure(built.error());
+        }
+    }
+    const core::Vec3d height{0.0, parameters.top_height, 0.0};
+    for (std::size_t index = 0U; index < samples.size(); ++index) {
+        const auto origin = samples[index].position;
+        if (auto built = add_member({{origin, origin + height * (1.0 / 3.0), origin + height * (2.0 / 3.0), origin + height}},
+                posts.value(), {0.0, 0.0, 1.0}, 1U, SweepCapPolicy::both); !built) {
+            return Result::failure(built.error());
+        }
+    }
+    return Result::success(std::move(members));
+}
+
 core::Result<SweptMeshProduct> build_sweep_mesh(
     const SweepSource& source,
-    const CurvePath& centerline) {
+    const CurvePath& centerline,
+    std::optional<attributes::UvSetId> uv_set) {
     if (auto result = source.validate(); !result) {
         return core::Result<SweptMeshProduct>::failure(result.error());
     }
@@ -442,6 +585,9 @@ core::Result<SweptMeshProduct> build_sweep_mesh(
             core::ErrorCode::stale_data,
             "sweep source does not match the exact centerline identity and revision"));
     }
+    if (uv_set && *uv_set == 0U) {
+        return core::Result<SweptMeshProduct>::failure(invalid("sweep UV identity must be nonzero"));
+    }
     const std::size_t segment_count = centerline.segments.size();
     if (source.samples_per_segment > (SweepSource::kMaxStations - 1U) / segment_count) {
         return core::Result<SweptMeshProduct>::failure(validation(
@@ -450,6 +596,7 @@ core::Result<SweptMeshProduct> build_sweep_mesh(
     const std::size_t station_budget =
         segment_count * static_cast<std::size_t>(source.samples_per_segment) + 1U;
     const bool hollow = source.inner_profile_scale > 0.0;
+    const bool closed = source.cap_policy == SweepCapPolicy::loop;
     const std::size_t shell_count = hollow ? 2U : 1U;
     const std::size_t generated_vertices = station_budget * source.profile.size() * shell_count;
     const std::size_t cap_ends = source.cap_policy == SweepCapPolicy::both ? 2U :
@@ -472,10 +619,7 @@ core::Result<SweptMeshProduct> build_sweep_mesh(
     std::vector<CurveSample> stations;
     stations.reserve(station_budget);
     for (const auto& sample : sampled.value()) {
-        if (!stations.empty() &&
-            sample.position.x == stations.back().position.x &&
-            sample.position.y == stations.back().position.y &&
-            sample.position.z == stations.back().position.z) {
+        if (!stations.empty() && same_position(sample.position, stations.back().position)) {
             if (core::dot(stations.back().tangent, sample.tangent) <
                 kJointTangentDotMinimum) {
                 return core::Result<SweptMeshProduct>::failure(validation(
@@ -496,7 +640,18 @@ core::Result<SweptMeshProduct> build_sweep_mesh(
         return core::Result<SweptMeshProduct>::failure(validation(
             "sweep station count is outside its supported bound"));
     }
-    const std::size_t station_vertices = stations.size() * source.profile.size() * shell_count;
+    if (closed && (stations.size() < 4U || !same_position(stations.front().position, stations.back().position) ||
+        core::dot(stations.front().tangent, stations.back().tangent) < kJointTangentDotMinimum)) {
+        return core::Result<SweptMeshProduct>::failure(validation(
+            "closed sweep requires an exact endpoint and a continuous seam tangent"));
+    }
+    if (closed) {
+        const auto tangent = (stations.front().tangent + stations.back().tangent).normalized();
+        stations.front().tangent = tangent;
+        stations.back().tangent = tangent;
+    }
+    const std::size_t ring_count = stations.size() - (closed ? 1U : 0U);
+    const std::size_t station_vertices = ring_count * source.profile.size() * shell_count;
     const std::size_t station_faces =
         (stations.size() - 1U) * source.profile.size() * shell_count + cap_faces;
     if (station_vertices > SweepSource::kMaxGeneratedElements ||
@@ -525,12 +680,37 @@ core::Result<SweptMeshProduct> build_sweep_mesh(
         frames.push_back(transported.value());
     }
 
+    std::vector<double> along;
+    if (uv_set || closed) {
+        along.resize(stations.size());
+        for (std::size_t index = 1U; index < stations.size(); ++index)
+            along[index] = along[index - 1U] + (stations[index].position - stations[index - 1U].position).length();
+        const double total = along.back();
+        if (!std::isfinite(total) || total <= 0.0)
+            return core::Result<SweptMeshProduct>::failure(validation("sweep path length is not representable"));
+        for (double& distance : along) distance /= total;
+    }
+    if (closed) {
+        // Close the transported frame by distributing its residual twist
+        // over the loop's measured station lengths.
+        const auto& first = frames.front();
+        const auto& last = frames.back();
+        const double twist = std::atan2(core::dot(first.tangent, core::cross(last.normal, first.normal)),
+                                        core::dot(last.normal, first.normal));
+        for (std::size_t index = 1U; index < ring_count; ++index) {
+            auto& frame = frames[index];
+            const double angle = twist * along[index];
+            frame.normal = rotate_about_axis(frame.normal, frame.tangent, std::sin(angle), std::cos(angle));
+            frame.binormal = core::cross(frame.tangent, frame.normal).normalized();
+        }
+    }
+
     EditableMesh mesh;
     std::vector<std::vector<VertexId>> rings;
-    rings.reserve(stations.size());
+    rings.reserve(ring_count);
     std::vector<std::vector<VertexId>> inner_rings;
-    if (hollow) inner_rings.reserve(stations.size());
-    for (std::size_t station_index = 0U; station_index < stations.size(); ++station_index) {
+    if (hollow) inner_rings.reserve(ring_count);
+    for (std::size_t station_index = 0U; station_index < ring_count; ++station_index) {
         const double t = static_cast<double>(station_index) /
             static_cast<double>(stations.size() - 1U);
         const double scale = source.start_scale + (source.end_scale - source.start_scale) * t;
@@ -564,28 +744,86 @@ core::Result<SweptMeshProduct> build_sweep_mesh(
         }
     }
 
-    for (std::size_t station_index = 0U; station_index + 1U < rings.size(); ++station_index) {
+    std::vector<double> around;
+    std::vector<attributes::AttributeValue> corner_uvs;
+    core::Vec2d cap_center{};
+    double cap_extent = 1.0;
+    if (uv_set) {
+        around.resize(source.profile.size() + 1U);
+        auto low = source.profile.front();
+        auto high = low;
+        for (std::size_t index = 0U; index < source.profile.size(); ++index) {
+            const auto point = source.profile[index];
+            const auto next = source.profile[(index + 1U) % source.profile.size()];
+            around[index + 1U] = around[index] + std::hypot(next.x - point.x, next.y - point.y);
+            low = {std::min(low.x, point.x), std::min(low.y, point.y)};
+            high = {std::max(high.x, point.x), std::max(high.y, point.y)};
+        }
+        const double perimeter = around.back();
+        if (!std::isfinite(perimeter) || perimeter <= 0.0) {
+            return core::Result<SweptMeshProduct>::failure(validation("sweep UV distances are not representable"));
+        }
+        for (double& value : around) value /= perimeter;
+        cap_center = {(low.x + high.x) * 0.5, (low.y + high.y) * 0.5};
+        cap_extent = std::max(high.x - low.x, high.y - low.y);
+        corner_uvs.reserve(station_faces * 4U + source.profile.size() * cap_ends);
+    }
+    // Each chart has padding at the tile border and between neighboring
+    // charts. Corner data gives the wrap seam distinct 0/1 coordinates.
+    enum class Chart { outer, inner, start, end };
+    const auto push_uv = [&](Chart chart, core::Vec2d uv) {
+        constexpr double padding = 0.01;
+        constexpr double side = 0.5 - 2.0 * padding;
+        const auto index = static_cast<unsigned>(chart);
+        corner_uvs.emplace_back(core::Vec2d{(index % 2U) * 0.5 + padding + side * uv.x,
+                                          (index / 2U) * 0.5 + padding + side * uv.y});
+    };
+    const auto push_cap_uv = [&](Chart chart, std::size_t index, double profile_scale) {
+        const auto point = source.profile[index];
+        const double x = (point.x * profile_scale - cap_center.x) / cap_extent;
+        const double y = (point.y * profile_scale - cap_center.y) / cap_extent;
+        push_uv(chart, {0.5 + (chart == Chart::end ? -x : x), 0.5 + y});
+    };
+
+    for (std::size_t station_index = 0U; station_index + 1U < stations.size(); ++station_index) {
+        const std::size_t following_ring = (station_index + 1U) % ring_count;
         for (std::size_t profile_index = 0U; profile_index < source.profile.size();
              ++profile_index) {
             const std::size_t next = (profile_index + 1U) % source.profile.size();
             auto added = mesh.add_face({
                 rings[station_index][profile_index],
-                rings[station_index + 1U][profile_index],
-                rings[station_index + 1U][next],
+                rings[following_ring][profile_index],
+                rings[following_ring][next],
                 rings[station_index][next],
             });
             if (!added) {
                 return core::Result<SweptMeshProduct>::failure(
                     added.error().with_context("sweep side-face generation"));
             }
+            if (uv_set) {
+                const double u0 = along[station_index], u1 = along[station_index + 1U];
+                const double v0 = around[profile_index], v1 = around[profile_index + 1U];
+                push_uv(Chart::outer, {u0, v0});
+                push_uv(Chart::outer, {u1, v0});
+                push_uv(Chart::outer, {u1, v1});
+                push_uv(Chart::outer, {u0, v1});
+            }
             if (hollow) {
                 auto inner = mesh.add_face({
                     inner_rings[station_index][profile_index],
                     inner_rings[station_index][next],
-                    inner_rings[station_index + 1U][next],
-                    inner_rings[station_index + 1U][profile_index]});
+                    inner_rings[following_ring][next],
+                    inner_rings[following_ring][profile_index]});
                 if (!inner) return core::Result<SweptMeshProduct>::failure(
                     inner.error().with_context("sweep inner side-face generation"));
+                if (uv_set) {
+                    const double u0 = along[station_index], u1 = along[station_index + 1U];
+                    const double v0 = 1.0 - around[profile_index], v1 = 1.0 - around[profile_index + 1U];
+                    push_uv(Chart::inner, {u0, v0});
+                    push_uv(Chart::inner, {u0, v1});
+                    push_uv(Chart::inner, {u1, v1});
+                    push_uv(Chart::inner, {u1, v0});
+                }
             }
         }
     }
@@ -602,12 +840,24 @@ core::Result<SweptMeshProduct> build_sweep_mesh(
                     inner_rings.front()[next], inner_rings.front()[index]});
                 if (!rim) return core::Result<SweptMeshProduct>::failure(
                     rim.error().with_context("sweep start rim generation"));
+                if (uv_set) {
+                    push_cap_uv(Chart::start, index, 1.0);
+                    push_cap_uv(Chart::start, next, 1.0);
+                    push_cap_uv(Chart::start, next, source.inner_profile_scale);
+                    push_cap_uv(Chart::start, index, source.inner_profile_scale);
+                }
             }
             if (cap_end) {
                 auto rim = mesh.add_face({rings.back()[index], inner_rings.back()[index],
                     inner_rings.back()[next], rings.back()[next]});
                 if (!rim) return core::Result<SweptMeshProduct>::failure(
                     rim.error().with_context("sweep end rim generation"));
+                if (uv_set) {
+                    push_cap_uv(Chart::end, index, 1.0);
+                    push_cap_uv(Chart::end, index, source.inner_profile_scale);
+                    push_cap_uv(Chart::end, next, source.inner_profile_scale);
+                    push_cap_uv(Chart::end, next, 1.0);
+                }
             }
         }
     } else if (cap_start) {
@@ -615,6 +865,9 @@ core::Result<SweptMeshProduct> build_sweep_mesh(
         if (!added) {
             return core::Result<SweptMeshProduct>::failure(
                 added.error().with_context("sweep start cap generation"));
+        }
+        if (uv_set) {
+            for (std::size_t index = 0U; index < source.profile.size(); ++index) push_cap_uv(Chart::start, index, 1.0);
         }
     }
     if (cap_end && !hollow) {
@@ -625,10 +878,37 @@ core::Result<SweptMeshProduct> build_sweep_mesh(
             return core::Result<SweptMeshProduct>::failure(
                 added.error().with_context("sweep end cap generation"));
         }
+        if (uv_set) {
+            for (std::size_t index = source.profile.size(); index > 0U; --index) push_cap_uv(Chart::end, index - 1U, 1.0);
+        }
+    }
+    if (uv_set) {
+        auto payload = mesh.attributes();
+        constexpr auto corner = attributes::AttributeDomain::corner;
+        if (auto count = payload.set_domain_count(corner, corner_uvs.size()); !count) {
+            return core::Result<SweptMeshProduct>::failure(count.error());
+        }
+        if (auto added = payload.add_layer({{"cartographer.sweep_uv", corner, attributes::AttributeType::vec2},
+                std::move(corner_uvs)}); !added) {
+            return core::Result<SweptMeshProduct>::failure(added.error());
+        }
+        attributes::UvSetTable sets;
+        if (auto added = sets.add({*uv_set, "Sweep UV", "cartographer.sweep_uv", true, true}); !added) {
+            return core::Result<SweptMeshProduct>::failure(added.error());
+        }
+        if (auto applied = mesh.set_attribute_payload(std::move(payload), std::move(sets)); !applied) {
+            return core::Result<SweptMeshProduct>::failure(applied.error());
+        }
     }
     if (auto result = mesh.validate(); !result) {
         return core::Result<SweptMeshProduct>::failure(
             result.error().with_context("generated sweep mesh"));
+    }
+    if (closed) {
+        const auto topology = mesh.topology();
+        if (!topology) return core::Result<SweptMeshProduct>::failure(topology.error());
+        if (!topology.value().boundary_half_edges().empty())
+            return core::Result<SweptMeshProduct>::failure(validation("closed sweep has an unresolved boundary"));
     }
     return core::Result<SweptMeshProduct>::success(SweptMeshProduct{
         std::move(mesh), source.source_identity, source.source_revision,

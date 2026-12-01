@@ -20,6 +20,7 @@ enum class SweepCapPolicy : std::uint8_t {
     both = 1U,
     start = 2U,
     end = 3U,
+    loop = 4U,
 };
 
 // Serializable Cartographer-owned source for sweeping a strictly convex
@@ -69,6 +70,38 @@ struct SweptMeshProduct final {
     core::Revision owner_scene_revision;
 };
 
+struct RailingParameters {
+    static constexpr std::size_t kMaxPosts = 65U;
+    static constexpr std::size_t kMaxMembers = kMaxPosts + 2U;
+    static constexpr std::uint32_t kDefaultRailSamples = 8U;
+    std::string source_identity;
+    double top_height = 1.0;
+    double bottom_height = 0.15;
+    double max_post_spacing = 1.2;
+    double rail_width = 0.08;
+    double rail_depth = 0.08;
+    double post_width = 0.08;
+    std::uint32_t rail_samples_per_segment = kDefaultRailSamples;
+    double rail_corner_radius = 0.0;
+    double post_corner_radius = 0.0;
+    bool continuous_post_spacing = false;
+};
+
+[[nodiscard]] std::string railing_member_identity(std::string_view railing, std::size_t index);
+[[nodiscard]] core::Result<std::vector<core::Vec2d>> build_railing_member_profile(
+    double width, double depth, double corner_radius);
+
+struct RailingMemberSource {
+    CurvePath centerline;
+    SweepSource sweep;
+};
+
+// Creates two parallel rail paths and vertical posts along an open or closed base
+// path in project coordinates. Spacing follows each base segment by default,
+// or the continuous path when selected. All members carry native sweep sources.
+[[nodiscard]] core::Result<std::vector<RailingMemberSource>> build_railing_sources(
+    const CurvePath& base, const RailingParameters& parameters);
+
 // Source-model measure for a single axis-aligned, monotone straight segment,
 // a constant-scale filled profile and both caps. This uses the authored profile
 // and path, not mesh integration or physical material evidence. Values are
@@ -93,8 +126,11 @@ struct StraightSweepMeasure final {
 // preserves its inputs' identities, revisions, and optional scene owner. The
 // pure geometry builder leaves owner_world_transform unresolved; the
 // ApplicationSession preview fills it from one current project/scene snapshot.
+// An explicit UV identity adds a unit-tile corner atlas for the shell walls
+// and any end caps or rims. Geometry-only callers keep their original output.
 [[nodiscard]] core::Result<SweptMeshProduct> build_sweep_mesh(
     const SweepSource& source,
-    const CurvePath& centerline);
+    const CurvePath& centerline,
+    std::optional<attributes::UvSetId> uv_set = std::nullopt);
 
 } // namespace carto::geometry

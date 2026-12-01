@@ -107,13 +107,19 @@ double perpendicular_distance(core::Vec3d point, core::Vec3d start, core::Vec3d 
 
 core::Result<void> flatten_curve(const CubicBezierSegment& segment, double tolerance,
     std::uint32_t depth, double parameter_start, double parameter_end,
-    std::vector<std::pair<double, core::Vec3d>>& points) {
+    std::vector<std::pair<double, core::Vec3d>>& points, bool continuous) {
     const core::Vec3d chord = segment.p3 - segment.p0;
     const double chord_length = chord.length();
-    const double error = std::max(
-        perpendicular_distance(segment.p1, segment.p0, chord, chord_length),
-        perpendicular_distance(segment.p2, segment.p0, chord, chord_length));
-    if (error <= tolerance || chord_length <= tolerance) {
+    // A collinear cubic can still move nonlinearly along its chord.
+    const bool flat = continuous
+        ? std::max((segment.p1 - (segment.p0 + chord * (1.0 / 3.0))).length(),
+                   (segment.p2 - (segment.p0 + chord * (2.0 / 3.0))).length()) <= tolerance
+        : chord_length <= tolerance ||
+              std::max(perpendicular_distance(segment.p1, segment.p0, chord, chord_length),
+                       perpendicular_distance(segment.p2, segment.p0, chord, chord_length)) <= tolerance;
+    if (flat) {
+        if (continuous && points.size() == CurvePath::kMaxSamples)
+            return core::Result<void>::failure(validation("continuous curve integration exceeds its point budget"));
         points.emplace_back(parameter_end, segment.p3);
         return core::Result<void>::success();
     }
@@ -132,18 +138,18 @@ core::Result<void> flatten_curve(const CubicBezierSegment& segment, double toler
     const double parameter_mid =
         parameter_start + (parameter_end - parameter_start) * 0.5;
     if (auto result = flatten_curve(left, tolerance, depth + 1U, parameter_start,
-            parameter_mid, points); !result) {
+            parameter_mid, points, continuous); !result) {
         return result;
     }
     return flatten_curve(right, tolerance, depth + 1U, parameter_mid,
-        parameter_end, points);
+        parameter_end, points, continuous);
 }
 
 core::Result<LengthTable> build_length_table(const CubicBezierSegment& segment,
-    double tolerance) {
+    double tolerance, bool continuous = false) {
     std::vector<std::pair<double, core::Vec3d>> points;
     points.emplace_back(0.0, segment.p0);
-    if (auto result = flatten_curve(segment, tolerance, 0U, 0.0, 1.0, points);
+    if (auto result = flatten_curve(segment, tolerance, 0U, 0.0, 1.0, points, continuous);
         !result) {
         return core::Result<LengthTable>::failure(result.error());
     }
@@ -331,6 +337,58 @@ core::Result<std::vector<CurveSample>> CurvePath::sample_arc_length(
         }
     }
     return core::Result<std::vector<CurveSample>>::success(std::move(samples));
+}
+
+core::Result<std::vector<CurveSample>> CurvePath::sample_continuous_arc_length(
+    double target_spacing, std::size_t max_samples) const {
+    using Result = core::Result<std::vector<CurveSample>>;
+    if (auto valid = validate(); !valid) return Result::failure(valid.error());
+    if (!std::isfinite(target_spacing) || target_spacing <= 0.0 || max_samples < 2U || max_samples > kMaxSamples)
+        return Result::failure(invalid("continuous curve spacing or sample limit is invalid"));
+
+    std::vector<LengthTable> tables;
+    std::vector<double> ends;
+    tables.reserve(segments.size());
+    ends.reserve(segments.size());
+    std::size_t remaining_points = kMaxSamples;
+    double length = 0.0;
+    for (const auto& segment : segments) {
+        const double scale = std::max({(segment.p1 - segment.p0).length(),
+            (segment.p2 - segment.p0).length(), (segment.p3 - segment.p0).length()});
+        const double tolerance = 1.0e-4 * std::min(target_spacing, scale);
+        auto table = build_length_table(segment, tolerance, true);
+        if (!table) return Result::failure(table.error().with_context("continuous curve integration"));
+        if (table.value().parameters.size() > remaining_points)
+            return Result::failure(validation("continuous curve integration exceeds its total point budget"));
+        const double end = length + table.value().cumulative.back();
+        if (!(end > length) || !std::isfinite(end))
+            return Result::failure(validation("continuous curve contains an unresolvable segment length"));
+        remaining_points -= table.value().parameters.size();
+        length = end;
+        ends.push_back(length);
+        tables.push_back(std::move(table).value());
+    }
+
+    const bool closed = same_point(segments.front().p0, segments.back().p3);
+    const double count = std::max(closed ? 2.0 : 1.0, std::ceil(length / target_spacing));
+    if (!(count < static_cast<double>(max_samples)))
+        return Result::failure(validation("continuous curve exceeds the sample budget at the requested spacing"));
+    const auto intervals = static_cast<std::size_t>(count);
+    std::vector<CurveSample> samples;
+    samples.reserve(intervals + 1U);
+    std::size_t segment_index = 0U;
+    for (std::size_t station = 0U; station <= intervals; ++station) {
+        const double distance = length * (static_cast<double>(station) / count);
+        while (segment_index + 1U < ends.size() && distance > ends[segment_index]) ++segment_index;
+        const double start = segment_index == 0U ? 0.0 : ends[segment_index - 1U];
+        const double parameter = station == intervals ? 1.0 : parameter_at_length(tables[segment_index], distance - start);
+        const auto& segment = segments[segment_index];
+        const auto tangent = sample_tangent(segment, parameter, 1.0e-3);
+        if (!tangent) return Result::failure(tangent.error().with_context("continuous curve station"));
+        samples.push_back({evaluate(segment, parameter), tangent.value(),
+            static_cast<std::uint32_t>(segment_index), parameter});
+    }
+    return Result::success(std::move(samples));
 }
 
 std::string CurvePath::serialize() const {

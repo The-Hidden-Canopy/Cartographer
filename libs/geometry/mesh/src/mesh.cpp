@@ -345,6 +345,37 @@ bool point_in_triangle(
         orient2d(third, first, point) * winding >= -area_tolerance;
 }
 
+core::Result<void> validate_polygon_corner_cut(const std::vector<core::Vec3d>& positions,
+    std::size_t corner, double previous_fraction, double next_fraction) {
+    const auto projected = project_simple_planar_polygon(positions);
+    if (!projected) return core::Result<void>::failure(projected.error().with_context("vertex bevel incident polygon"));
+    const auto& polygon = projected.value();
+    const auto count = polygon.points.size();
+    const auto previous = (corner + count - 1U) % count;
+    const auto next = (corner + 1U) % count;
+    const double winding = polygon.signed_area_twice > 0.0 ? 1.0 : -1.0;
+    const double area_tolerance = 1e-12 * polygon.scale * polygon.scale;
+    const auto& point = polygon.points[corner];
+    const auto toward = [&](std::size_t axis, double fraction) {
+        const auto& endpoint = polygon.points[axis];
+        return ProjectedPoint{point.x + (endpoint.x - point.x) * fraction,
+                              point.y + (endpoint.y - point.y) * fraction};
+    };
+    const auto cut_previous = toward(previous, previous_fraction);
+    const auto cut_next = toward(next, next_fraction);
+    if (orient2d(cut_previous, point, cut_next) * winding <= area_tolerance)
+        return core::Result<void>::failure(validation("vertex bevel needs a measurable convex corner in each incident polygon"));
+    for (std::size_t side = 0U; side < count; ++side) {
+        if (side == previous || side == corner) continue;
+        if (segments_intersect(cut_previous, cut_next, polygon.points[side], polygon.points[(side + 1U) % count],
+                area_tolerance, 1e-12 * polygon.scale))
+            return core::Result<void>::failure(validation("vertex bevel chord crosses an unrelated polygon edge"));
+        if (side != next && point_in_triangle(polygon.points[side], cut_previous, point, cut_next, winding, area_tolerance))
+            return core::Result<void>::failure(validation("vertex bevel corner cut would consume another polygon vertex"));
+    }
+    return core::Result<void>::success();
+}
+
 core::Result<std::vector<std::array<std::size_t, 3U>>> triangulate_simple_polygon(
     const PlanarPolygon& polygon) {
     const std::size_t count = polygon.points.size();
@@ -662,16 +693,31 @@ core::Result<void> FaceDeletionPatch::validate() const {
         return core::Result<void>::failure(invalid(
             "face deletion patch must name a non-zero face id"));
     }
+    if (!batch_faces.empty() && (!preserve_surviving_attributes || batch_faces.size() < 2U ||
+        batch_faces.size() > kMaxBatchFaces || batch_faces.front() != face ||
+        !std::is_sorted(batch_faces.begin(), batch_faces.end()) ||
+        std::adjacent_find(batch_faces.begin(), batch_faces.end()) != batch_faces.end() ||
+        std::any_of(batch_faces.begin(), batch_faces.end(), [](FaceId id) { return !id; }))) {
+        return core::Result<void>::failure(invalid("face deletion batch requires sorted distinct face IDs and attribute policy"));
+    }
     return core::Result<void>::success();
 }
 
 std::string FaceDeletionPatch::serialize() const {
     if (!validate()) return {};
     std::ostringstream output;
-    output << "CARTOGRAPHER_FACE_DELETION_PATCH " << kSchemaVersion << '\n'
-           << "EXPECTED_REVISION " << expected_revision.value() << '\n'
-           << "FACE " << face.value << '\n'
-           << "REMOVE_ORPHANS " << (remove_orphaned_vertices ? 1 : 0) << '\n';
+    output << "CARTOGRAPHER_FACE_DELETION_PATCH "
+           << (!batch_faces.empty() ? kAttributeBatchSchemaVersion :
+               preserve_surviving_attributes ? kAttributeSchemaVersion : kSchemaVersion) << '\n'
+           << "EXPECTED_REVISION " << expected_revision.value() << '\n';
+    if (batch_faces.empty()) output << "FACE " << face.value << '\n';
+    else {
+        output << "FACES " << batch_faces.size();
+        for (const auto id : batch_faces) output << ' ' << id.value;
+        output << '\n';
+    }
+    output << "REMOVE_ORPHANS " << (remove_orphaned_vertices ? 1 : 0) << '\n';
+    if (preserve_surviving_attributes) output << "ATTRIBUTE_POLICY preserve_survivors\n";
     const std::string bytes = output.str();
     return bytes.size() <= kMaxSerializedBytes ? bytes : std::string{};
 }
@@ -690,13 +736,38 @@ core::Result<FaceDeletionPatch> FaceDeletionPatch::deserialize(std::string_view 
     std::uint64_t face_id = 0U;
     std::string orphan_label;
     std::uint32_t remove_orphans = 0U;
-    if (!(input >> magic >> version >> revision_label >> revision >> face_label >> face_id >>
-            orphan_label >> remove_orphans) ||
-        magic != "CARTOGRAPHER_FACE_DELETION_PATCH" || version != kSchemaVersion ||
-        revision_label != "EXPECTED_REVISION" || face_label != "FACE" || face_id == 0U ||
-        orphan_label != "REMOVE_ORPHANS" || remove_orphans > 1U) {
+    if (!(input >> magic >> version >> revision_label >> revision >> face_label) ||
+        magic != "CARTOGRAPHER_FACE_DELETION_PATCH" ||
+        (version != kSchemaVersion && version != kAttributeSchemaVersion && version != kAttributeBatchSchemaVersion) ||
+        revision_label != "EXPECTED_REVISION") {
         return core::Result<FaceDeletionPatch>::failure(invalid(
             "serialized face deletion patch header or operation is invalid"));
+    }
+    std::vector<FaceId> batch_faces;
+    if (version == kAttributeBatchSchemaVersion) {
+        std::size_t count = 0U;
+        if (face_label != "FACES" || !(input >> count) || count < 2U || count > kMaxBatchFaces)
+            return core::Result<FaceDeletionPatch>::failure(invalid("serialized face deletion batch is invalid"));
+        batch_faces.reserve(count);
+        for (std::size_t i = 0U; i < count; ++i) {
+            std::uint64_t id = 0U;
+            if (!(input >> id) || id == 0U)
+                return core::Result<FaceDeletionPatch>::failure(invalid("serialized face deletion batch has invalid ID"));
+            batch_faces.push_back(FaceId{id});
+        }
+        face_id = batch_faces.front().value;
+    } else if (face_label != "FACE" || !(input >> face_id) || face_id == 0U) {
+        return core::Result<FaceDeletionPatch>::failure(invalid("serialized face deletion face is invalid"));
+    }
+    if (!(input >> orphan_label >> remove_orphans) || orphan_label != "REMOVE_ORPHANS" || remove_orphans > 1U)
+        return core::Result<FaceDeletionPatch>::failure(invalid("serialized face deletion orphan policy is invalid"));
+    if (version == kAttributeSchemaVersion || version == kAttributeBatchSchemaVersion) {
+        std::string label;
+        std::string policy;
+        if (!(input >> label >> policy) || label != "ATTRIBUTE_POLICY" || policy != "preserve_survivors") {
+            return core::Result<FaceDeletionPatch>::failure(invalid(
+                "serialized face deletion attribute policy is invalid"));
+        }
     }
     input >> std::ws;
     if (!input.eof()) {
@@ -704,7 +775,8 @@ core::Result<FaceDeletionPatch> FaceDeletionPatch::deserialize(std::string_view 
             "serialized face deletion patch contains trailing data"));
     }
     FaceDeletionPatch patch{
-        core::Revision(revision), FaceId{face_id}, remove_orphans == 1U};
+        core::Revision(revision), FaceId{face_id}, remove_orphans == 1U,
+        version != kSchemaVersion, std::move(batch_faces)};
     if (auto result = patch.validate(); !result) {
         return core::Result<FaceDeletionPatch>::failure(result.error());
     }
@@ -713,6 +785,64 @@ core::Result<FaceDeletionPatch> FaceDeletionPatch::deserialize(std::string_view 
             "serialized face deletion patch is not canonical"));
     }
     return core::Result<FaceDeletionPatch>::success(std::move(patch));
+}
+
+core::Result<void> UnreferencedVertexRemovalPatch::validate() const {
+    if (expected_revision.exhausted())
+        return core::Result<void>::failure(Diagnostic(ErrorCode::invalid_state,
+            "unreferenced vertex removal revision space is exhausted"));
+    if (vertices.empty() || vertices.size() > kMaxVertices)
+        return core::Result<void>::failure(invalid("unreferenced vertex removal requires a bounded non-empty set"));
+    auto ordered = vertices;
+    std::sort(ordered.begin(), ordered.end());
+    if (!ordered.front() || std::adjacent_find(ordered.begin(), ordered.end()) != ordered.end())
+        return core::Result<void>::failure(invalid("unreferenced vertex removal requires distinct nonzero ids"));
+    return core::Result<void>::success();
+}
+
+std::string UnreferencedVertexRemovalPatch::serialize() const {
+    if (!validate()) return {};
+    auto ordered = vertices;
+    std::sort(ordered.begin(), ordered.end());
+    std::ostringstream output;
+    output.imbue(std::locale::classic());
+    const std::uint32_t version = ordered.size() <= kLegacyMaxVertices ? kLegacySchemaVersion : kSchemaVersion;
+    output << "CARTOGRAPHER_UNREFERENCED_VERTEX_REMOVAL_PATCH " << version << '\n'
+           << "EXPECTED_REVISION " << expected_revision.value() << '\n'
+           << "VERTICES " << ordered.size();
+    for (const VertexId id : ordered) output << ' ' << id.value;
+    output << '\n';
+    const auto bytes = output.str();
+    return bytes.size() <= kMaxSerializedBytes ? bytes : std::string{};
+}
+
+core::Result<UnreferencedVertexRemovalPatch> UnreferencedVertexRemovalPatch::deserialize(std::string_view bytes) {
+    if (bytes.empty() || bytes.size() > kMaxSerializedBytes)
+        return core::Result<UnreferencedVertexRemovalPatch>::failure(invalid("invalid unreferenced vertex patch size"));
+    std::istringstream input{std::string(bytes)};
+    input.imbue(std::locale::classic());
+    std::string magic, revision_label, vertices_label;
+    std::uint32_t version = 0U;
+    std::uint64_t revision = 0U, count = 0U;
+    if (!(input >> magic >> version >> revision_label >> revision >> vertices_label >> count) ||
+        magic != "CARTOGRAPHER_UNREFERENCED_VERTEX_REMOVAL_PATCH" ||
+        (version != kLegacySchemaVersion && version != kSchemaVersion) ||
+        (version == kLegacySchemaVersion && count > kLegacyMaxVertices) ||
+        revision_label != "EXPECTED_REVISION" || vertices_label != "VERTICES" || count == 0U || count > kMaxVertices)
+        return core::Result<UnreferencedVertexRemovalPatch>::failure(invalid("invalid unreferenced vertex patch header"));
+    UnreferencedVertexRemovalPatch patch;
+    patch.expected_revision = core::Revision(revision);
+    patch.vertices.reserve(static_cast<std::size_t>(count));
+    for (std::uint64_t i = 0U; i < count; ++i) {
+        std::uint64_t id = 0U;
+        if (!(input >> id))
+            return core::Result<UnreferencedVertexRemovalPatch>::failure(invalid("unreferenced vertex patch is truncated"));
+        patch.vertices.push_back(VertexId{id});
+    }
+    input >> std::ws;
+    if (!input.eof() || !patch.validate() || patch.serialize() != bytes)
+        return core::Result<UnreferencedVertexRemovalPatch>::failure(invalid("unreferenced vertex patch is invalid or noncanonical"));
+    return core::Result<UnreferencedVertexRemovalPatch>::success(std::move(patch));
 }
 
 core::Result<void> EdgeSplitPatch::validate() const {
@@ -1045,15 +1175,20 @@ core::Result<void> LoopCutPatch::validate() const {
         return core::Result<void>::failure(invalid(
             "loop-cut patch must name a non-zero seed edge id"));
     }
+    if (!std::isfinite(factor) || factor <= 0.0 || factor >= 1.0) {
+        return core::Result<void>::failure(invalid("loop-cut fraction must be strictly between zero and one"));
+    }
     return core::Result<void>::success();
 }
 
 std::string LoopCutPatch::serialize() const {
     if (!validate()) return {};
     std::ostringstream output;
-    output << "CARTOGRAPHER_LOOP_CUT_PATCH " << kSchemaVersion << '\n'
+    output.imbue(std::locale::classic());
+    output << "CARTOGRAPHER_LOOP_CUT_PATCH " << (factor == 0.5 ? kSchemaVersion : kFractionSchemaVersion) << '\n'
            << "EXPECTED_REVISION " << expected_revision.value() << '\n'
            << "EDGE " << edge.value << '\n';
+    if (factor != 0.5) output << std::setprecision(17) << "FACTOR " << factor << '\n';
     const std::string bytes = output.str();
     return bytes.size() <= kMaxSerializedBytes ? bytes : std::string{};
 }
@@ -1064,6 +1199,7 @@ core::Result<LoopCutPatch> LoopCutPatch::deserialize(std::string_view bytes) {
             "serialized loop-cut patch is empty or exceeds its byte limit"));
     }
     std::istringstream input{std::string(bytes)};
+    input.imbue(std::locale::classic());
     std::string magic;
     std::uint32_t version = 0U;
     std::string revision_label;
@@ -1071,17 +1207,24 @@ core::Result<LoopCutPatch> LoopCutPatch::deserialize(std::string_view bytes) {
     std::string edge_label;
     std::uint64_t edge_id = 0U;
     if (!(input >> magic >> version >> revision_label >> revision >> edge_label >> edge_id) ||
-        magic != "CARTOGRAPHER_LOOP_CUT_PATCH" || version != kSchemaVersion ||
+        magic != "CARTOGRAPHER_LOOP_CUT_PATCH" || (version != kSchemaVersion && version != kFractionSchemaVersion) ||
         revision_label != "EXPECTED_REVISION" || edge_label != "EDGE" || edge_id == 0U) {
         return core::Result<LoopCutPatch>::failure(invalid(
             "serialized loop-cut patch header or operation is invalid"));
+    }
+    double factor = 0.5;
+    if (version == kFractionSchemaVersion) {
+        std::string factor_label;
+        if (!(input >> factor_label >> factor) || factor_label != "FACTOR") {
+            return core::Result<LoopCutPatch>::failure(invalid("serialized loop-cut patch has an invalid fraction"));
+        }
     }
     input >> std::ws;
     if (!input.eof()) {
         return core::Result<LoopCutPatch>::failure(invalid(
             "serialized loop-cut patch contains trailing data"));
     }
-    LoopCutPatch patch{core::Revision(revision), EdgeId{edge_id}};
+    LoopCutPatch patch{core::Revision(revision), EdgeId{edge_id}, factor};
     if (auto result = patch.validate(); !result) {
         return core::Result<LoopCutPatch>::failure(result.error());
     }
@@ -1101,6 +1244,11 @@ core::Result<void> KnifeCutPatch::validate() const {
         return core::Result<void>::failure(invalid(
             "knife-cut patch must name a non-zero source face id"));
     }
+    if (interior_transfer != KnifeInteriorTransferPolicy::typed_defaults &&
+        interior_transfer != KnifeInteriorTransferPolicy::triangle_barycentric &&
+        interior_transfer != KnifeInteriorTransferPolicy::polygon_piecewise) {
+        return core::Result<void>::failure(invalid("knife-cut interior transfer policy is invalid"));
+    }
     if (path.size() < 2U || path.size() > kMaxPathPoints) {
         return core::Result<void>::failure(invalid(
             "knife-cut patch path must contain between two and 4096 points"));
@@ -1118,7 +1266,10 @@ std::string KnifeCutPatch::serialize() const {
     if (!validate()) return {};
     std::ostringstream output;
     output.imbue(std::locale::classic());
-    output << "CARTOGRAPHER_KNIFE_CUT_PATCH " << kSchemaVersion << '\n'
+    output << "CARTOGRAPHER_KNIFE_CUT_PATCH "
+           << (interior_transfer == KnifeInteriorTransferPolicy::typed_defaults ? kSchemaVersion
+               : interior_transfer == KnifeInteriorTransferPolicy::triangle_barycentric
+                   ? kInteriorTransferSchemaVersion : kPolygonTransferSchemaVersion) << '\n'
            << "EXPECTED_REVISION " << expected_revision.value() << '\n'
            << "FACE " << face.value << '\n'
            << std::setprecision(17) << "POINTS " << path.size();
@@ -1126,6 +1277,11 @@ std::string KnifeCutPatch::serialize() const {
         output << ' ' << position.x << ' ' << position.y << ' ' << position.z;
     }
     output << '\n';
+    if (interior_transfer == KnifeInteriorTransferPolicy::triangle_barycentric) {
+        output << "INTERIOR_TRANSFER triangle_barycentric\n";
+    } else if (interior_transfer == KnifeInteriorTransferPolicy::polygon_piecewise) {
+        output << "INTERIOR_TRANSFER polygon_piecewise\n";
+    }
     const std::string bytes = output.str();
     return bytes.size() <= kMaxSerializedBytes ? bytes : std::string{};
 }
@@ -1147,7 +1303,9 @@ core::Result<KnifeCutPatch> KnifeCutPatch::deserialize(std::string_view bytes) {
     std::uint64_t count = 0U;
     if (!(input >> magic >> version >> revision_label >> revision >> face_label >> face_id >>
             points_label >> count) ||
-        magic != "CARTOGRAPHER_KNIFE_CUT_PATCH" || version != kSchemaVersion ||
+        magic != "CARTOGRAPHER_KNIFE_CUT_PATCH" ||
+        (version != kSchemaVersion && version != kInteriorTransferSchemaVersion &&
+         version != kPolygonTransferSchemaVersion) ||
         revision_label != "EXPECTED_REVISION" || face_label != "FACE" || face_id == 0U ||
         points_label != "POINTS" || count < 2U || count > kMaxPathPoints) {
         return core::Result<KnifeCutPatch>::failure(invalid(
@@ -1164,6 +1322,16 @@ core::Result<KnifeCutPatch> KnifeCutPatch::deserialize(std::string_view bytes) {
                 "serialized knife-cut patch is missing a path coordinate"));
         }
         patch.path.push_back(position);
+    }
+    if (version == kInteriorTransferSchemaVersion || version == kPolygonTransferSchemaVersion) {
+        std::string label, policy;
+        if (!(input >> label >> policy) || label != "INTERIOR_TRANSFER" ||
+            (version == kInteriorTransferSchemaVersion && policy != "triangle_barycentric") ||
+            (version == kPolygonTransferSchemaVersion && policy != "polygon_piecewise")) {
+            return core::Result<KnifeCutPatch>::failure(invalid("serialized knife-cut interior transfer is invalid"));
+        }
+        patch.interior_transfer = version == kInteriorTransferSchemaVersion
+            ? KnifeInteriorTransferPolicy::triangle_barycentric : KnifeInteriorTransferPolicy::polygon_piecewise;
     }
     input >> std::ws;
     if (!input.eof()) {
@@ -1197,17 +1365,35 @@ core::Result<void> BevelEdgePatch::validate() const {
         return core::Result<void>::failure(invalid(
             "edge bevel patch segments must be in the range 1..64"));
     }
+    if (!std::isfinite(profile) || profile < 0.0 || profile > 1.0) {
+        return core::Result<void>::failure(invalid(
+            "edge bevel patch profile must be finite and in the range 0..1"));
+    }
+    if (material_region && !close_ends) {
+        return core::Result<void>::failure(invalid("a bevel material region requires closed ends"));
+    }
+    if (isolate_strip_uv && !close_ends) {
+        return core::Result<void>::failure(invalid("a separate bevel UV island requires closed ends"));
+    }
     return core::Result<void>::success();
 }
 
 std::string BevelEdgePatch::serialize() const {
     if (!validate()) return {};
     std::ostringstream output;
-    output << "CARTOGRAPHER_EDGE_BEVEL_PATCH " << kSchemaVersion << '\n'
+    // Preserve the exact original representation for default-profile edits,
+    // including existing patch digests and project replay.
+    const std::uint32_t version = isolate_strip_uv ? kSchemaVersion
+        : material_region ? 4U : close_ends ? 3U : profile == 0.5 ? 1U : 2U;
+    output << "CARTOGRAPHER_EDGE_BEVEL_PATCH " << version << '\n'
            << "EXPECTED_REVISION " << expected_revision.value() << '\n'
            << "EDGE " << edge.value << '\n'
            << std::setprecision(17) << "WIDTH " << width << '\n'
            << "SEGMENTS " << segments << '\n';
+    if (version >= 2U) output << "PROFILE " << profile << '\n';
+    if (close_ends) output << "CLOSE_ENDS 1\n";
+    if (material_region) output << "MATERIAL_REGION " << *material_region << '\n';
+    if (isolate_strip_uv) output << "ISOLATE_STRIP_UV 1\n";
     const std::string bytes = output.str();
     return bytes.size() <= kMaxSerializedBytes ? bytes : std::string{};
 }
@@ -1230,18 +1416,58 @@ core::Result<BevelEdgePatch> BevelEdgePatch::deserialize(std::string_view bytes)
     std::uint32_t segments = 0U;
     if (!(input >> magic >> version >> revision_label >> revision >> edge_label >> edge_id >>
             width_label >> width >> segments_label >> segments) ||
-        magic != "CARTOGRAPHER_EDGE_BEVEL_PATCH" || version != kSchemaVersion ||
+        magic != "CARTOGRAPHER_EDGE_BEVEL_PATCH" || version == 0U || version > kSchemaVersion ||
         revision_label != "EXPECTED_REVISION" || edge_label != "EDGE" || edge_id == 0U ||
         width_label != "WIDTH" || segments_label != "SEGMENTS") {
         return core::Result<BevelEdgePatch>::failure(invalid(
             "serialized edge bevel patch header or operation is invalid"));
+    }
+    double profile = 0.5;
+    if (version >= 2U) {
+        std::string profile_label;
+        if (!(input >> profile_label >> profile) || profile_label != "PROFILE") {
+            return core::Result<BevelEdgePatch>::failure(invalid(
+                "serialized edge bevel patch profile is invalid"));
+        }
+    }
+    if (version >= 3U) {
+        std::string label;
+        std::uint32_t closed = 0U;
+        if (!(input >> label >> closed) || label != "CLOSE_ENDS" || closed != 1U) {
+            return core::Result<BevelEdgePatch>::failure(invalid(
+                "serialized edge bevel end mode is invalid"));
+        }
+    }
+    std::optional<std::uint32_t> material_region;
+    bool isolate_strip_uv = false;
+    if (version >= 4U) {
+        std::string label;
+        if (!(input >> label))
+            return core::Result<BevelEdgePatch>::failure(invalid("serialized bevel options are missing"));
+        if (label == "MATERIAL_REGION") {
+            std::uint32_t region = 0U;
+            if (!(input >> region))
+                return core::Result<BevelEdgePatch>::failure(invalid("serialized bevel material region is invalid"));
+            material_region = region;
+            if (version == kSchemaVersion && !(input >> label))
+                return core::Result<BevelEdgePatch>::failure(invalid("serialized bevel UV mode is missing"));
+        } else if (version == 4U) {
+            return core::Result<BevelEdgePatch>::failure(invalid("serialized bevel material is missing"));
+        }
+        if (version == kSchemaVersion) {
+            std::uint32_t enabled = 0U;
+            if (label != "ISOLATE_STRIP_UV" || !(input >> enabled) || enabled != 1U)
+                return core::Result<BevelEdgePatch>::failure(invalid("serialized bevel UV mode is invalid"));
+            isolate_strip_uv = true;
+        }
     }
     input >> std::ws;
     if (!input.eof()) {
         return core::Result<BevelEdgePatch>::failure(invalid(
             "serialized edge bevel patch contains trailing data"));
     }
-    BevelEdgePatch patch{core::Revision(revision), EdgeId{edge_id}, width, segments};
+    BevelEdgePatch patch{core::Revision(revision), EdgeId{edge_id}, width, segments, profile,
+                        version >= 3U, material_region, isolate_strip_uv};
     if (auto result = patch.validate(); !result) {
         return core::Result<BevelEdgePatch>::failure(result.error());
     }
@@ -1269,17 +1495,31 @@ core::Result<void> BevelVertexPatch::validate() const {
         return core::Result<void>::failure(invalid(
             "vertex bevel patch segments must be in the range 1..64"));
     }
+    if (!std::isfinite(profile) || profile < 0.0 || profile > 1.0) {
+        return core::Result<void>::failure(invalid(
+            "vertex bevel patch profile must be finite and in the range 0..1"));
+    }
+    if (segments == 1U && profile != 0.5) {
+        return core::Result<void>::failure(invalid(
+            "vertex bevel profiles require multiple segments"));
+    }
+    if (fit_cap_plane && profile != 0.5) {
+        return core::Result<void>::failure(invalid("fitting the vertex bevel cap requires the flat profile"));
+    }
     return core::Result<void>::success();
 }
 
 std::string BevelVertexPatch::serialize() const {
     if (!validate()) return {};
     std::ostringstream output;
-    output << "CARTOGRAPHER_VERTEX_BEVEL_PATCH " << kSchemaVersion << '\n'
+    const bool custom_profile = profile != 0.5;
+    output << "CARTOGRAPHER_VERTEX_BEVEL_PATCH " << (fit_cap_plane ? kSchemaVersion : (custom_profile ? 2U : 1U)) << '\n'
            << "EXPECTED_REVISION " << expected_revision.value() << '\n'
            << "VERTEX " << vertex.value << '\n'
            << std::setprecision(17) << "WIDTH " << width << '\n'
            << "SEGMENTS " << segments << '\n';
+    if (custom_profile) output << "PROFILE " << profile << '\n';
+    if (fit_cap_plane) output << "FIT_PLANE 1\n";
     const std::string bytes = output.str();
     return bytes.size() <= kMaxSerializedBytes ? bytes : std::string{};
 }
@@ -1302,18 +1542,34 @@ core::Result<BevelVertexPatch> BevelVertexPatch::deserialize(std::string_view by
     std::uint32_t segments = 0U;
     if (!(input >> magic >> version >> revision_label >> revision >> vertex_label >> vertex_id >>
             width_label >> width >> segments_label >> segments) ||
-        magic != "CARTOGRAPHER_VERTEX_BEVEL_PATCH" || version != kSchemaVersion ||
+        magic != "CARTOGRAPHER_VERTEX_BEVEL_PATCH" || version < 1U || version > kSchemaVersion ||
         revision_label != "EXPECTED_REVISION" || vertex_label != "VERTEX" || vertex_id == 0U ||
         width_label != "WIDTH" || segments_label != "SEGMENTS") {
         return core::Result<BevelVertexPatch>::failure(invalid(
             "serialized vertex bevel patch header or operation is invalid"));
+    }
+    double profile = 0.5;
+    if (version == 2U) {
+        std::string profile_label;
+        if (!(input >> profile_label >> profile) || profile_label != "PROFILE") {
+            return core::Result<BevelVertexPatch>::failure(invalid(
+                "serialized vertex bevel patch profile is invalid"));
+        }
+    }
+    const bool fit_cap_plane = version == kSchemaVersion;
+    if (fit_cap_plane) {
+        std::string label;
+        unsigned enabled = 0U;
+        if (!(input >> label >> enabled) || label != "FIT_PLANE" || enabled != 1U) {
+            return core::Result<BevelVertexPatch>::failure(invalid("serialized vertex bevel cap fit is invalid"));
+        }
     }
     input >> std::ws;
     if (!input.eof()) {
         return core::Result<BevelVertexPatch>::failure(invalid(
             "serialized vertex bevel patch contains trailing data"));
     }
-    BevelVertexPatch patch{core::Revision(revision), VertexId{vertex_id}, width, segments};
+    BevelVertexPatch patch{core::Revision(revision), VertexId{vertex_id}, width, segments, profile, fit_cap_plane};
     if (auto result = patch.validate(); !result) {
         return core::Result<BevelVertexPatch>::failure(result.error());
     }
@@ -1337,16 +1593,37 @@ core::Result<void> FaceExtrusionPatch::validate() const {
         return core::Result<void>::failure(invalid(
             "face extrusion patch distance must be finite and positive"));
     }
+    if (attribute_policy != ExtrusionAttributePolicy::refuse &&
+        attribute_policy != ExtrusionAttributePolicy::cap_source_sides_default &&
+        attribute_policy != ExtrusionAttributePolicy::cap_source_sides_default_mark_seams &&
+        attribute_policy != ExtrusionAttributePolicy::cap_source_sides_project_uv_mark_seams)
+        return core::Result<void>::failure(invalid("face extrusion attribute policy is invalid"));
+    if (!std::isfinite(uv_scale) || uv_scale < kMinExtrusionUvScale || uv_scale > kMaxExtrusionUvScale ||
+        (attribute_policy != ExtrusionAttributePolicy::cap_source_sides_project_uv_mark_seams && uv_scale != 1.0))
+        return core::Result<void>::failure(invalid("face extrusion UV scale is invalid for its policy"));
     return core::Result<void>::success();
 }
 
 std::string FaceExtrusionPatch::serialize() const {
     if (!validate()) return {};
     std::ostringstream output;
-    output << "CARTOGRAPHER_FACE_EXTRUSION_PATCH " << kSchemaVersion << '\n'
+    const auto version = attribute_policy == ExtrusionAttributePolicy::refuse ? 1U :
+        attribute_policy == ExtrusionAttributePolicy::cap_source_sides_default ? 2U :
+        attribute_policy == ExtrusionAttributePolicy::cap_source_sides_default_mark_seams ? 3U :
+        uv_scale == 1.0 ? 4U : kSchemaVersion;
+    if (version == kSchemaVersion) output.imbue(std::locale::classic());
+    output << "CARTOGRAPHER_FACE_EXTRUSION_PATCH " << version << '\n'
            << "EXPECTED_REVISION " << expected_revision.value() << '\n'
            << "FACE " << face.value << '\n'
            << std::setprecision(17) << "DISTANCE " << distance << '\n';
+    if (attribute_policy == ExtrusionAttributePolicy::cap_source_sides_default)
+        output << "ATTRIBUTE_POLICY cap_source_sides_default\n";
+    else if (attribute_policy == ExtrusionAttributePolicy::cap_source_sides_default_mark_seams)
+        output << "ATTRIBUTE_POLICY cap_source_sides_default_mark_seams\n";
+    else if (attribute_policy == ExtrusionAttributePolicy::cap_source_sides_project_uv_mark_seams)
+        output << "ATTRIBUTE_POLICY cap_source_sides_project_uv_mark_seams\n";
+    if (attribute_policy == ExtrusionAttributePolicy::cap_source_sides_project_uv_mark_seams && uv_scale != 1.0)
+        output << std::setprecision(17) << "UV_SCALE " << uv_scale << '\n';
     const std::string bytes = output.str();
     return bytes.size() <= kMaxSerializedBytes ? bytes : std::string{};
 }
@@ -1366,20 +1643,41 @@ core::Result<FaceExtrusionPatch> FaceExtrusionPatch::deserialize(
     std::uint64_t face_id = 0U;
     std::string distance_label;
     double distance = 0.0;
-    if (!(input >> magic >> version >> revision_label >> revision >> face_label >> face_id >>
-            distance_label >> distance) ||
-        magic != "CARTOGRAPHER_FACE_EXTRUSION_PATCH" || version != kSchemaVersion ||
+    if (!(input >> magic >> version) || magic != "CARTOGRAPHER_FACE_EXTRUSION_PATCH" ||
+        (version != 1U && version != 2U && version != 3U && version != 4U && version != kSchemaVersion))
+        return core::Result<FaceExtrusionPatch>::failure(invalid(
+            "serialized face extrusion patch header or operation is invalid"));
+    if (version == kSchemaVersion) input.imbue(std::locale::classic());
+    if (!(input >> revision_label >> revision >> face_label >> face_id >> distance_label >> distance) ||
         revision_label != "EXPECTED_REVISION" || face_label != "FACE" || face_id == 0U ||
         distance_label != "DISTANCE") {
         return core::Result<FaceExtrusionPatch>::failure(invalid(
             "serialized face extrusion patch header or operation is invalid"));
+    }
+    ExtrusionAttributePolicy attribute_policy = ExtrusionAttributePolicy::refuse;
+    if (version == 2U || version == 3U || version == 4U || version == kSchemaVersion) {
+        std::string label, value;
+        if (!(input >> label >> value) || label != "ATTRIBUTE_POLICY" ||
+            (version == 2U && value != "cap_source_sides_default") ||
+            (version == 3U && value != "cap_source_sides_default_mark_seams") ||
+            ((version == 4U || version == kSchemaVersion) && value != "cap_source_sides_project_uv_mark_seams"))
+            return core::Result<FaceExtrusionPatch>::failure(invalid("serialized face extrusion attribute policy is invalid"));
+        attribute_policy = version == 2U ? ExtrusionAttributePolicy::cap_source_sides_default :
+                           version == 3U ? ExtrusionAttributePolicy::cap_source_sides_default_mark_seams :
+                                           ExtrusionAttributePolicy::cap_source_sides_project_uv_mark_seams;
+    }
+    double uv_scale = 1.0;
+    if (version == kSchemaVersion) {
+        std::string label;
+        if (!(input >> label >> uv_scale) || label != "UV_SCALE")
+            return core::Result<FaceExtrusionPatch>::failure(invalid("serialized extrusion UV scale is invalid"));
     }
     input >> std::ws;
     if (!input.eof()) {
         return core::Result<FaceExtrusionPatch>::failure(invalid(
             "serialized face extrusion patch contains trailing data"));
     }
-    FaceExtrusionPatch patch{core::Revision(revision), FaceId{face_id}, distance};
+    FaceExtrusionPatch patch{core::Revision(revision), FaceId{face_id}, distance, attribute_policy, uv_scale};
     if (auto result = patch.validate(); !result) {
         return core::Result<FaceExtrusionPatch>::failure(result.error());
     }
@@ -1403,16 +1701,27 @@ core::Result<void> FaceInsetPatch::validate() const {
         return core::Result<void>::failure(invalid(
             "face inset patch distance must be finite and positive"));
     }
+    if (edge_policy != InsetEdgeTransferPolicy::refuse &&
+        edge_policy != InsetEdgeTransferPolicy::uniform_boundary &&
+        edge_policy != InsetEdgeTransferPolicy::boundary_ring_spokes_default) {
+        return core::Result<void>::failure(invalid("face inset edge transfer policy is invalid"));
+    }
     return core::Result<void>::success();
 }
 
 std::string FaceInsetPatch::serialize() const {
     if (!validate()) return {};
     std::ostringstream output;
-    output << "CARTOGRAPHER_FACE_INSET_PATCH " << kSchemaVersion << '\n'
+    output << "CARTOGRAPHER_FACE_INSET_PATCH "
+           << (edge_policy == InsetEdgeTransferPolicy::refuse ? 1U :
+               edge_policy == InsetEdgeTransferPolicy::uniform_boundary ? 2U : kSchemaVersion) << '\n'
            << "EXPECTED_REVISION " << expected_revision.value() << '\n'
            << "FACE " << face.value << '\n'
            << std::setprecision(17) << "DISTANCE " << distance << '\n';
+    if (edge_policy == InsetEdgeTransferPolicy::uniform_boundary)
+        output << "EDGE_POLICY uniform_boundary\n";
+    else if (edge_policy == InsetEdgeTransferPolicy::boundary_ring_spokes_default)
+        output << "EDGE_POLICY boundary_ring_spokes_default\n";
     const std::string bytes = output.str();
     return bytes.size() <= kMaxSerializedBytes ? bytes : std::string{};
 }
@@ -1433,18 +1742,31 @@ core::Result<FaceInsetPatch> FaceInsetPatch::deserialize(std::string_view bytes)
     double distance = 0.0;
     if (!(input >> magic >> version >> revision_label >> revision >> face_label >> face_id >>
             distance_label >> distance) ||
-        magic != "CARTOGRAPHER_FACE_INSET_PATCH" || version != kSchemaVersion ||
+        magic != "CARTOGRAPHER_FACE_INSET_PATCH" || (version != 1U && version != 2U && version != kSchemaVersion) ||
         revision_label != "EXPECTED_REVISION" || face_label != "FACE" || face_id == 0U ||
         distance_label != "DISTANCE") {
         return core::Result<FaceInsetPatch>::failure(invalid(
             "serialized face inset patch header or operation is invalid"));
+    }
+    InsetEdgeTransferPolicy edge_policy = InsetEdgeTransferPolicy::refuse;
+    if (version == 2U || version == kSchemaVersion) {
+        std::string policy_label;
+        std::string policy_value;
+        if (!(input >> policy_label >> policy_value) || policy_label != "EDGE_POLICY" ||
+            (version == 2U && policy_value != "uniform_boundary") ||
+            (version == kSchemaVersion && policy_value != "boundary_ring_spokes_default")) {
+            return core::Result<FaceInsetPatch>::failure(invalid(
+                "serialized face inset edge policy is invalid"));
+        }
+        edge_policy = version == 2U ? InsetEdgeTransferPolicy::uniform_boundary
+                                    : InsetEdgeTransferPolicy::boundary_ring_spokes_default;
     }
     input >> std::ws;
     if (!input.eof()) {
         return core::Result<FaceInsetPatch>::failure(invalid(
             "serialized face inset patch contains trailing data"));
     }
-    FaceInsetPatch patch{core::Revision(revision), FaceId{face_id}, distance};
+    FaceInsetPatch patch{core::Revision(revision), FaceId{face_id}, distance, edge_policy};
     if (auto result = patch.validate(); !result) {
         return core::Result<FaceInsetPatch>::failure(result.error());
     }
@@ -2108,6 +2430,71 @@ core::Result<TopologyEditReceipt> EditableMesh::extrude_face_with_receipt(
     return core::Result<TopologyEditReceipt>::success(std::move(receipt));
 }
 
+core::Result<TopologyEditReceipt> EditableMesh::apply_unreferenced_vertex_removal_patch(
+    const UnreferencedVertexRemovalPatch& patch) {
+    if (auto result = patch.validate(); !result)
+        return core::Result<TopologyEditReceipt>::failure(result.error());
+    if (patch.expected_revision != revision_)
+        return core::Result<TopologyEditReceipt>::failure(Diagnostic(ErrorCode::stale_data,
+            "unreferenced vertex removal patch revision is stale"));
+    return remove_unreferenced_vertices(patch.vertices);
+}
+
+core::Result<TopologyEditReceipt> EditableMesh::remove_unreferenced_vertices(
+    const std::vector<VertexId>& vertices) {
+    const auto refuse = [](core::Diagnostic diagnostic) {
+        return core::Result<TopologyEditReceipt>::failure(std::move(diagnostic));
+    };
+    if (auto result = reject_topology_edit_with_attributes(); !result) return refuse(result.error());
+    if (revision_.exhausted()) return refuse(exhausted_revision());
+    if (vertices.empty() || vertices.size() > UnreferencedVertexRemovalPatch::kMaxVertices)
+        return refuse(invalid("unreferenced vertex removal requires a bounded non-empty set"));
+    auto ordered = vertices;
+    std::sort(ordered.begin(), ordered.end());
+    if (!ordered.front() || std::adjacent_find(ordered.begin(), ordered.end()) != ordered.end())
+        return refuse(invalid("unreferenced vertex removal requires distinct nonzero ids"));
+    constexpr std::size_t max_elements = 100'000U;
+    std::size_t remaining = max_elements;
+    for (const auto count : {vertices_.size(), edges_.size(), faces_.size(), corners_.size()}) {
+        if (count > remaining) return refuse(Diagnostic(ErrorCode::unsupported,
+            "unreferenced vertex removal exceeds the mesh element budget"));
+        remaining -= count;
+    }
+    if (auto result = validate(); !result) return refuse(result.error());
+    for (const VertexId id : ordered) {
+        if (!vertices_.contains(id))
+            return refuse(Diagnostic(ErrorCode::not_found, "unreferenced vertex removal names a missing vertex"));
+        const auto incident = vertex_faces_.find(id);
+        if (incident != vertex_faces_.end() && !incident->second.empty())
+            return refuse(Diagnostic(ErrorCode::invalid_argument,
+                "unreferenced vertex removal names a vertex used by a face"));
+    }
+    const EditableMesh before = *this;
+    const core::Revision revision_before = revision_;
+    for (const VertexId id : ordered) vertices_.erase(id);
+    if (auto result = rebuild_topology(); !result) {
+        *this = before;
+        return refuse(result.error());
+    }
+    if (auto result = validate(); !result) {
+        *this = before;
+        return refuse(result.error());
+    }
+    bump_revision();
+    TopologyEditReceipt receipt;
+    receipt.revision_before = revision_before;
+    receipt.revision_after = revision_;
+    if (auto result = populate_identity_delta(before, *this, receipt); !result) {
+        *this = before;
+        return refuse(result.error());
+    }
+    if (auto result = receipt.validate(); !result) {
+        *this = before;
+        return refuse(result.error());
+    }
+    return core::Result<TopologyEditReceipt>::success(std::move(receipt));
+}
+
 core::Result<TopologyEditReceipt> EditableMesh::delete_face(
     FaceId id,
     bool remove_orphaned_vertices) {
@@ -2169,6 +2556,94 @@ core::Result<TopologyEditReceipt> EditableMesh::delete_face(
         return core::Result<TopologyEditReceipt>::failure(result.error());
     }
     return core::Result<TopologyEditReceipt>::success(std::move(receipt));
+}
+
+core::Result<TopologyEditReceipt> EditableMesh::delete_faces(
+    const std::vector<FaceId>& faces, bool remove_orphaned_vertices) {
+    using Result = core::Result<TopologyEditReceipt>;
+    if (auto result = reject_topology_edit_with_attributes(); !result) return Result::failure(result.error());
+    if (revision_.exhausted()) return Result::failure(exhausted_revision());
+    if (faces.size() < 2U || faces.size() > FaceDeletionPatch::kMaxBatchFaces)
+        return Result::failure(invalid("face deletion batch must contain 2-256 faces"));
+    auto ordered = faces;
+    std::sort(ordered.begin(), ordered.end());
+    if (!ordered.front() || std::adjacent_find(ordered.begin(), ordered.end()) != ordered.end())
+        return Result::failure(invalid("face deletion batch contains duplicate or invalid IDs"));
+    std::set<VertexId> affected_vertices;
+    constexpr std::size_t kMaxBatchCorners = 65'536U;
+    std::size_t corners = 0U;
+    for (const auto id : ordered) {
+        const auto found = faces_.find(id);
+        if (found == faces_.end())
+            return Result::failure(Diagnostic(ErrorCode::not_found, "face deletion batch references a missing face"));
+        if (found->second.vertices.size() > kMaxBatchCorners - corners)
+            return Result::failure(Diagnostic(ErrorCode::unsupported, "face deletion batch exceeds its corner budget"));
+        corners += found->second.vertices.size();
+        affected_vertices.insert(found->second.vertices.begin(), found->second.vertices.end());
+    }
+    const EditableMesh before = *this;
+    const core::Revision revision_before = revision_;
+    for (const auto id : ordered) faces_.erase(id);
+    if (remove_orphaned_vertices) {
+        for (const auto vertex : affected_vertices) {
+            const auto incident = vertex_faces_.find(vertex);
+            if (incident == vertex_faces_.end()) {
+                *this = before;
+                return Result::failure(validation("face deletion batch lost its vertex incidence"));
+            }
+            const bool used = std::any_of(incident->second.begin(), incident->second.end(),
+                [this](FaceId id) { return faces_.contains(id); });
+            if (!used) vertices_.erase(vertex);
+        }
+    }
+    if (auto result = rebuild_topology(); !result) { *this = before; return Result::failure(result.error()); }
+    if (auto result = validate(); !result) { *this = before; return Result::failure(result.error()); }
+    bump_revision();
+    TopologyEditReceipt receipt;
+    receipt.revision_before = revision_before;
+    receipt.revision_after = revision_;
+    if (auto result = populate_identity_delta(before, *this, receipt); !result) {
+        *this = before;
+        return Result::failure(result.error());
+    }
+    if (auto result = receipt.validate(); !result) { *this = before; return Result::failure(result.error()); }
+    return Result::success(std::move(receipt));
+}
+
+core::Result<EditableMesh> EditableMesh::copy_face_topology(std::span<const FaceId> faces) const {
+    using Result = core::Result<EditableMesh>;
+    if (faces.empty() || faces.size() > faces_.size())
+        return Result::failure(invalid("face copy requires a nonempty subset"));
+    EditableMesh copy;
+    copy.next_vertex_id_ = next_vertex_id_;
+    copy.next_face_id_ = next_face_id_;
+    copy.next_edge_id_ = next_edge_id_;
+    copy.next_half_edge_id_ = next_half_edge_id_;
+    copy.next_corner_id_ = next_corner_id_;
+    for (const auto id : faces) {
+        const auto source = faces_.find(id);
+        if (source == faces_.end() || !copy.faces_.emplace(id, source->second).second)
+            return Result::failure(invalid("face copy references a missing or duplicate source face"));
+        for (const auto vertex : source->second.vertices) {
+            const auto found = vertices_.find(vertex);
+            if (found == vertices_.end()) return Result::failure(validation("face copy lost a source vertex"));
+            copy.vertices_.try_emplace(vertex, found->second);
+        }
+    }
+    for (const auto& [id, side] : half_edges_) {
+        if (!copy.faces_.contains(side.face)) continue;
+        const auto edge = edges_.find(side.edge);
+        const auto corner = corners_.find(side.corner);
+        if (edge == edges_.end() || corner == corners_.end())
+            return Result::failure(validation("face copy lost a source edge or corner"));
+        copy.half_edges_.emplace(id, side);
+        copy.edges_.try_emplace(side.edge, edge->second);
+        copy.corners_.emplace(side.corner, corner->second);
+    }
+    if (auto rebuilt = copy.rebuild_topology(); !rebuilt) return Result::failure(rebuilt.error());
+    if (auto valid = copy.validate(); !valid) return Result::failure(valid.error());
+    copy.bump_revision();
+    return Result::success(std::move(copy));
 }
 
 core::Result<TopologyEditReceipt> EditableMesh::split_edge(EdgeId id, double factor) {
@@ -2356,17 +2831,15 @@ core::Result<TopologyEditReceipt> EditableMesh::split_edge(EdgeId id, double fac
     return core::Result<TopologyEditReceipt>::success(std::move(receipt));
 }
 
-core::Result<TopologyEditReceipt> EditableMesh::loop_cut(EdgeId edge_id) {
+core::Result<TopologyEditReceipt> EditableMesh::loop_cut(EdgeId edge_id, double factor) {
     if (auto result = reject_topology_edit_with_attributes(); !result) {
         return core::Result<TopologyEditReceipt>::failure(result.error());
     }
     if (revision_.exhausted()) {
         return core::Result<TopologyEditReceipt>::failure(exhausted_revision());
     }
-    if (!edge_id) {
-        return core::Result<TopologyEditReceipt>::failure(invalid(
-            "loop cut requires a non-zero seed edge"));
-    }
+    if (auto request = LoopCutPatch{revision_, edge_id, factor}.validate(); !request)
+        return core::Result<TopologyEditReceipt>::failure(request.error());
 
     constexpr std::size_t kMaxLoopCutEdges = 65'536U;
     const auto before_topology = topology();
@@ -2514,6 +2987,38 @@ core::Result<TopologyEditReceipt> EditableMesh::loop_cut(EdgeId edge_id) {
             ErrorCode::unsupported, "loop cut traversal contains no quad faces"));
     }
 
+    // Each crossed quad pairs its opposite-edge endpoints across the two
+    // uncut sides. Carry the seed's direction through that pairing.
+    std::map<EdgeId, bool> reversed;
+    if (factor != 0.5) {
+        std::map<EdgeId, std::vector<std::pair<EdgeId, bool>>> neighbors;
+        for (const auto& [face, cut] : face_cuts) {
+            static_cast<void>(face);
+            const auto& first = edges_.at(cut.first_edge);
+            const auto& second = edges_.at(cut.second_edge);
+            const bool first_matches = first.first == cut.vertices[cut.first_edge_index];
+            const bool second_matches = second.first == cut.vertices[(cut.first_edge_index + 3U) % 4U];
+            const bool reverse = first_matches != second_matches;
+            neighbors[cut.first_edge].emplace_back(cut.second_edge, reverse);
+            neighbors[cut.second_edge].emplace_back(cut.first_edge, reverse);
+        }
+        reversed.emplace(edge_id, false);
+        std::vector<EdgeId> pending{edge_id};
+        for (std::size_t index = 0; index < pending.size(); ++index) {
+            const auto current = pending[index];
+            for (const auto& [neighbor, flip] : neighbors[current]) {
+                const bool orientation = reversed.at(current) != flip;
+                const auto [found, inserted] = reversed.emplace(neighbor, orientation);
+                if (inserted) pending.push_back(neighbor);
+                else if (found->second != orientation)
+                    return core::Result<TopologyEditReceipt>::failure(Diagnostic(
+                        ErrorCode::unsupported, "loop cut direction reverses around the ring"));
+            }
+        }
+        if (reversed.size() != loop_edges.size())
+            return core::Result<TopologyEditReceipt>::failure(validation("loop cut direction did not reach every edge"));
+    }
+
     const auto maximum = std::numeric_limits<std::uint64_t>::max();
     const auto created_vertex_count = static_cast<std::uint64_t>(loop_edges.size());
     const auto created_face_count = static_cast<std::uint64_t>(face_cuts.size());
@@ -2537,12 +3042,16 @@ core::Result<TopologyEditReceipt> EditableMesh::loop_cut(EdgeId edge_id) {
                 ErrorCode::stale_data, "loop cut edge references a missing endpoint"));
         }
         const VertexId midpoint{next_vertex_id_++};
-        const core::Vec3d position =
-            first->second.position * 0.5 + second->second.position * 0.5;
-        if (!position.finite()) {
+        const bool flip = factor != 0.5 && reversed.at(loop_edge_id);
+        const double first_weight = flip ? factor : 1.0 - factor;
+        const double second_weight = flip ? 1.0 - factor : factor;
+        const core::Vec3d position = first->second.position * first_weight + second->second.position * second_weight;
+        if (!position.finite() || (factor != 0.5 &&
+            ((first->second.position - position).length_squared() == 0.0 ||
+             (second->second.position - position).length_squared() == 0.0))) {
             *this = before;
             return core::Result<TopologyEditReceipt>::failure(validation(
-                "loop cut produced a non-finite midpoint"));
+                "loop cut produced a non-finite or collapsed split position"));
         }
         vertices_.emplace(midpoint, Vertex{midpoint, position});
         split_vertices.emplace(loop_edge_id, midpoint);
@@ -3437,7 +3946,9 @@ core::Result<TopologyEditReceipt> EditableMesh::knife_cut(
 core::Result<TopologyEditReceipt> EditableMesh::bevel_vertex(
     VertexId id,
     double width,
-    std::uint32_t segments) {
+    std::uint32_t segments,
+    double profile,
+    bool fit_cap_plane) {
     if (auto result = reject_topology_edit_with_attributes(); !result) {
         return core::Result<TopologyEditReceipt>::failure(result.error());
     }
@@ -3452,11 +3963,17 @@ core::Result<TopologyEditReceipt> EditableMesh::bevel_vertex(
         return core::Result<TopologyEditReceipt>::failure(invalid(
             "vertex bevel segment count must be between one and 64"));
     }
+    if (!std::isfinite(profile) || profile < 0.0 || profile > 1.0 ||
+        ((segments == 1U || fit_cap_plane) && profile != 0.5)) {
+        return core::Result<TopologyEditReceipt>::failure(invalid(
+            "vertex bevel profile must be finite and in 0..1; non-default profiles require multiple segments"));
+    }
     const auto vertex_iterator = vertices_.find(id);
     if (vertex_iterator == vertices_.end()) {
         return core::Result<TopologyEditReceipt>::failure(Diagnostic(
             ErrorCode::not_found, "cannot bevel a missing mesh vertex"));
     }
+    const core::Vec3d source_vertex_position = vertex_iterator->second.position;
 
     const auto incident_faces_iterator = vertex_faces_.find(id);
     if (incident_faces_iterator == vertex_faces_.end()) {
@@ -3465,11 +3982,13 @@ core::Result<TopologyEditReceipt> EditableMesh::bevel_vertex(
     }
     const auto& incident_face_ids = incident_faces_iterator->second;
     constexpr std::size_t kMaxVertexBevelFanFaces = 64U;
+    constexpr std::size_t kMaxIncidentFaceCorners = 64U;
+    constexpr std::size_t kMaxIncidentCorners = 1024U;
     if (incident_face_ids.size() < 3U ||
         incident_face_ids.size() > kMaxVertexBevelFanFaces) {
         return core::Result<TopologyEditReceipt>::failure(Diagnostic(
             ErrorCode::unsupported,
-            "vertex bevel requires a triangular fan with 3 to 64 incident faces"));
+            "vertex bevel requires a closed fan with 3 to 64 incident faces"));
     }
 
     std::vector<EdgeRecord> incident_edges;
@@ -3483,7 +4002,7 @@ core::Result<TopologyEditReceipt> EditableMesh::bevel_vertex(
     if (incident_edges.size() != incident_face_ids.size()) {
         return core::Result<TopologyEditReceipt>::failure(Diagnostic(
             ErrorCode::unsupported,
-            "vertex bevel requires one internal edge per incident triangular face"));
+            "vertex bevel requires one internal edge per incident face"));
     }
 
     const auto incident_face = [&incident_face_ids](FaceId face) {
@@ -3505,6 +4024,7 @@ core::Result<TopologyEditReceipt> EditableMesh::bevel_vertex(
         EdgeId edge;
         VertexId other;
         core::Vec3d position{};
+        double fraction = 0.0;
         VertexId created;
     };
     std::vector<EdgeCut> cuts;
@@ -3554,6 +4074,7 @@ core::Result<TopologyEditReceipt> EditableMesh::bevel_vertex(
             edge.id,
             other,
             cut_position,
+            width / length,
             {}});
     }
     if (!std::isfinite(minimum_length) || width >= 0.5 * minimum_length) {
@@ -3562,6 +4083,14 @@ core::Result<TopologyEditReceipt> EditableMesh::bevel_vertex(
     }
 
     std::map<VertexId, VertexId> source_boundary_next;
+    struct PolygonCornerCut {
+        const Face* face;
+        std::size_t corner;
+        const EdgeCut* previous;
+        const EdgeCut* next;
+    };
+    std::vector<PolygonCornerCut> polygon_cuts;
+    std::size_t incident_corners = 0U;
     for (const FaceId face_id : incident_face_ids) {
         const auto face_iterator = faces_.find(face_id);
         if (face_iterator == faces_.end()) {
@@ -3569,11 +4098,13 @@ core::Result<TopologyEditReceipt> EditableMesh::bevel_vertex(
                 ErrorCode::stale_data, "vertex bevel references a missing incident face"));
         }
         const auto& face = face_iterator->second;
-        if (face.vertices.size() != 3U) {
+        const auto count = face.vertices.size();
+        if (count < 3U || count > kMaxIncidentFaceCorners || count > kMaxIncidentCorners - incident_corners) {
             return core::Result<TopologyEditReceipt>::failure(Diagnostic(
                 ErrorCode::unsupported,
-                "vertex bevel currently requires every incident face to be triangular"));
+                "vertex bevel exceeds its incident polygon corner budget"));
         }
+        incident_corners += count;
         const auto vertex_positions = std::count(face.vertices.begin(), face.vertices.end(), id);
         if (vertex_positions != 1) {
             return core::Result<TopologyEditReceipt>::failure(validation(
@@ -3581,8 +4112,8 @@ core::Result<TopologyEditReceipt> EditableMesh::bevel_vertex(
         }
         const auto vertex_index = static_cast<std::size_t>(std::distance(
             face.vertices.begin(), std::find(face.vertices.begin(), face.vertices.end(), id)));
-        const VertexId previous = face.vertices[(vertex_index + 2U) % 3U];
-        const VertexId next = face.vertices[(vertex_index + 1U) % 3U];
+        const VertexId previous = face.vertices[(vertex_index + count - 1U) % count];
+        const VertexId next = face.vertices[(vertex_index + 1U) % count];
         const auto [boundary, inserted] = source_boundary_next.emplace(next, previous);
         if (!inserted && boundary->second != previous) {
             return core::Result<TopologyEditReceipt>::failure(Diagnostic(
@@ -3608,10 +4139,11 @@ core::Result<TopologyEditReceipt> EditableMesh::bevel_vertex(
             return core::Result<TopologyEditReceipt>::failure(Diagnostic(
                 ErrorCode::stale_data, "vertex bevel could not resolve an incident edge cut"));
         }
+        if (count > 3U) polygon_cuts.push_back({&face, vertex_index, previous_cut, next_cut});
     }
 
     bool concave_planar_source_boundary = false;
-    if (source_boundary_next.size() == incident_edges.size()) {
+    if (!fit_cap_plane && source_boundary_next.size() == incident_edges.size()) {
         std::vector<VertexId> boundary_vertices;
         boundary_vertices.reserve(source_boundary_next.size());
         const VertexId boundary_start = source_boundary_next.begin()->first;
@@ -3668,6 +4200,7 @@ core::Result<TopologyEditReceipt> EditableMesh::bevel_vertex(
             }
             cut.position = vertex_iterator->second.position +
                 (other->second.position - vertex_iterator->second.position) * cut_fraction;
+            cut.fraction = cut_fraction;
             if (!cut.position.finite()) {
                 return core::Result<TopologyEditReceipt>::failure(validation(
                     "vertex bevel proportional edge cut is non-finite"));
@@ -3675,16 +4208,69 @@ core::Result<TopologyEditReceipt> EditableMesh::bevel_vertex(
         }
     }
 
+    if (fit_cap_plane) {
+        // Intersect the incident rays with one plane. The smallest forward
+        // ray projection sets the plane offset so width is the longest cut.
+        core::Vec3d axis{};
+        for (const auto& cut : cuts) {
+            axis = axis + (vertices_.at(cut.other).position - source_vertex_position).normalized();
+        }
+        axis = axis.normalized();
+        double minimum_projection = 1.0;
+        for (const auto& cut : cuts) {
+            const auto ray = vertices_.at(cut.other).position - source_vertex_position;
+            const auto along = core::dot(axis, ray.normalized());
+            if (!std::isfinite(along) || along <= 1e-6) {
+                return core::Result<TopologyEditReceipt>::failure(validation(
+                    "vertex bevel cannot fit a plane across forward incident edges"));
+            }
+            minimum_projection = std::min(minimum_projection, along);
+        }
+        const double offset = width * minimum_projection;
+        for (const auto face_id : incident_face_ids) {
+            for (const auto vertex : faces_.at(face_id).vertices) {
+                if (vertex == id) continue;
+                const auto retained = vertices_.at(vertex).position - source_vertex_position;
+                const auto distance = core::dot(axis, retained);
+                if (!std::isfinite(distance) || distance <= offset + 1e-10 * std::max(width, retained.length())) {
+                    return core::Result<TopologyEditReceipt>::failure(validation(
+                        "fitted vertex bevel plane would cross a retained incident corner"));
+                }
+            }
+        }
+        for (auto& cut : cuts) {
+            const auto ray = vertices_.at(cut.other).position - source_vertex_position;
+            cut.fraction = offset / core::dot(axis, ray);
+            cut.position = source_vertex_position + ray * cut.fraction;
+            if (!cut.position.finite() || !std::isfinite(cut.fraction) || cut.fraction <= 0.0 || cut.fraction >= 0.5) {
+                return core::Result<TopologyEditReceipt>::failure(validation("fitted vertex bevel edge cut is out of bounds"));
+            }
+        }
+    }
+
+    for (const auto& cut : polygon_cuts) {
+        std::vector<core::Vec3d> positions;
+        positions.reserve(cut.face->vertices.size());
+        for (const auto vertex : cut.face->vertices) positions.push_back(vertices_.at(vertex).position);
+        const auto admitted = validate_polygon_corner_cut(positions, cut.corner, cut.previous->fraction, cut.next->fraction);
+        if (!admitted) return core::Result<TopologyEditReceipt>::failure(admitted.error());
+    }
+
     const auto maximum = std::numeric_limits<std::uint64_t>::max();
     const std::uint64_t fan_size = static_cast<std::uint64_t>(incident_edges.size());
     const std::uint64_t extra_boundary_vertices =
         segments > 1U ? fan_size * (static_cast<std::uint64_t>(segments) - 1ULL) : 0ULL;
-    const std::uint64_t extra_center_vertices = segments > 1U ? 1ULL : 0ULL;
+    // A non-default concave cap may add one center per triangulated face;
+    // the boundary count is a conservative upper bound for that work.
+    const std::uint64_t extra_center_vertices = segments > 1U
+        ? (profile == 0.5 ? 1ULL : fan_size * static_cast<std::uint64_t>(segments))
+        : 0ULL;
     const std::uint64_t created_vertex_count =
         fan_size + extra_boundary_vertices + extra_center_vertices;
     const std::uint64_t created_face_count =
         segments > 1U
-            ? 2ULL * fan_size * static_cast<std::uint64_t>(segments)
+            ? (profile == 0.5 ? 2ULL : 4ULL) * fan_size * static_cast<std::uint64_t>(segments) +
+                (incident_corners - 3U * fan_size)
             : 1ULL;
     if (next_vertex_id_ > maximum - created_vertex_count ||
         next_face_id_ > maximum - created_face_count) {
@@ -3724,8 +4310,9 @@ core::Result<TopologyEditReceipt> EditableMesh::bevel_vertex(
         }
         const std::size_t vertex_index = static_cast<std::size_t>(
             std::distance(face.vertices.begin(), vertex_position));
-        const VertexId previous = face.vertices[(vertex_index + 2U) % 3U];
-        const VertexId next = face.vertices[(vertex_index + 1U) % 3U];
+        const auto count = face.vertices.size();
+        const VertexId previous = face.vertices[(vertex_index + count - 1U) % count];
+        const VertexId next = face.vertices[(vertex_index + 1U) % count];
         const EdgeRecord* previous_edge = find_incident_edge(id, previous);
         const EdgeRecord* next_edge = find_incident_edge(id, next);
         if (!previous_edge || !next_edge) {
@@ -3741,7 +4328,7 @@ core::Result<TopologyEditReceipt> EditableMesh::bevel_vertex(
                 ErrorCode::stale_data, "vertex bevel lost an edge cut during mutation"));
         }
         std::vector<VertexId> replaced;
-        replaced.reserve(4U);
+        replaced.reserve(count + 1U);
         for (const VertexId vertex : face.vertices) {
             if (vertex == id) {
                 replaced.push_back(*cut_next);
@@ -3750,10 +4337,20 @@ core::Result<TopologyEditReceipt> EditableMesh::bevel_vertex(
             replaced.push_back(vertex);
             if (vertex == previous) replaced.push_back(*cut_previous);
         }
-        if (replaced.size() != 4U) {
+        if (replaced.size() != count + 1U) {
             *this = before;
             return core::Result<TopologyEditReceipt>::failure(validation(
-                "vertex bevel did not produce a four-sided incident face"));
+                "vertex bevel did not produce a single clipped corner"));
+        }
+        if (count > 3U) {
+            std::vector<core::Vec3d> positions;
+            positions.reserve(replaced.size());
+            for (const auto vertex : replaced) positions.push_back(vertices_.at(vertex).position);
+            const auto projected = project_simple_planar_polygon(positions);
+            if (!projected) {
+                *this = before;
+                return core::Result<TopologyEditReceipt>::failure(projected.error().with_context("beveled incident polygon"));
+            }
         }
         face_cut_ids.emplace(face_id, std::make_pair(*cut_previous, *cut_next));
         face.vertices = std::move(replaced);
@@ -3824,6 +4421,7 @@ core::Result<TopologyEditReceipt> EditableMesh::bevel_vertex(
     std::vector<std::pair<FaceId, FaceId>> incident_face_children;
     std::map<VertexId, std::pair<VertexId, VertexId>> boundary_vertex_parents;
     std::optional<VertexId> cap_center;
+    std::vector<VertexId> concave_cap_centers;
     if (segments == 1U) {
         const FaceId bevel_face{next_face_id_++};
         faces_.emplace(bevel_face, Face{bevel_face, std::move(cap_vertices)});
@@ -3895,13 +4493,33 @@ core::Result<TopologyEditReceipt> EditableMesh::bevel_vertex(
                     ErrorCode::stale_data,
                     "vertex bevel could not subdivide an incident cap boundary"));
             }
-            const VertexId fan_root = subdivided[1U];
             std::vector<std::array<VertexId, 3U>> face_triangles;
             face_triangles.reserve(subdivided.size() - 2U);
-            for (std::size_t index = 2U; index + 1U < subdivided.size(); ++index) {
-                face_triangles.push_back({fan_root, subdivided[index], subdivided[index + 1U]});
+            if (face_vertices.size() == 4U) {
+                // Preserve the established triangle-fan patch and ID order.
+                const VertexId fan_root = subdivided[1U];
+                for (std::size_t index = 2U; index + 1U < subdivided.size(); ++index) {
+                    face_triangles.push_back({fan_root, subdivided[index], subdivided[index + 1U]});
+                }
+                face_triangles.push_back({fan_root, subdivided.back(), subdivided.front()});
+            } else {
+                std::vector<core::Vec3d> positions;
+                positions.reserve(subdivided.size());
+                for (const auto vertex : subdivided) positions.push_back(vertices_.at(vertex).position);
+                const auto projected = project_simple_planar_polygon(positions);
+                if (!projected) {
+                    *this = before;
+                    return core::Result<TopologyEditReceipt>::failure(projected.error().with_context("segmented bevel polygon"));
+                }
+                const auto triangles = triangulate_simple_polygon(projected.value());
+                if (!triangles) {
+                    *this = before;
+                    return core::Result<TopologyEditReceipt>::failure(triangles.error().with_context("segmented bevel polygon"));
+                }
+                for (const auto& triangle : triangles.value()) {
+                    face_triangles.push_back({subdivided[triangle[0U]], subdivided[triangle[1U]], subdivided[triangle[2U]]});
+                }
             }
-            face_triangles.push_back({fan_root, subdivided.back(), subdivided.front()});
             if (face_triangles.empty()) {
                 *this = before;
                 return core::Result<TopologyEditReceipt>::failure(validation(
@@ -3954,7 +4572,7 @@ core::Result<TopologyEditReceipt> EditableMesh::bevel_vertex(
                 return core::Result<TopologyEditReceipt>::failure(validation(
                     "vertex bevel concave chamfer cap could not be triangulated"));
             }
-            bevel_faces.reserve(cap_triangles.value().size());
+            bevel_faces.reserve(cap_triangles.value().size() * (profile == 0.5 ? 1U : 3U));
             for (const auto& triangle : cap_triangles.value()) {
                 if (triangle[0U] >= boundary_loop.size() ||
                     triangle[1U] >= boundary_loop.size() ||
@@ -3978,10 +4596,56 @@ core::Result<TopologyEditReceipt> EditableMesh::bevel_vertex(
                     return core::Result<TopologyEditReceipt>::failure(validation(
                         "vertex bevel produced a degenerate cap triangle"));
                 }
-                const FaceId bevel_face{next_face_id_++};
-                faces_.emplace(bevel_face, Face{
-                    bevel_face, {first, second, third}});
-                bevel_faces.push_back(bevel_face);
+                if (profile == 0.5) {
+                    const FaceId bevel_face{next_face_id_++};
+                    faces_.emplace(bevel_face, Face{
+                        bevel_face, {first, second, third}});
+                    bevel_faces.push_back(bevel_face);
+                    continue;
+                }
+                // Each center projects strictly inside its own source
+                // triangle, preserving the concave boundary and avoiding a
+                // fan around a point that may lie outside the polygon.
+                const core::Vec3d normal = core::cross(
+                    second_position - first_position,
+                    third_position - first_position) * (1.0 / triangle_area);
+                const core::Vec3d center =
+                    (first_position + second_position + third_position) * (1.0 / 3.0);
+                const double height = core::dot(source_vertex_position - center, normal);
+                if (!std::isfinite(height) || std::abs(height) <= 1e-12) {
+                    *this = before;
+                    return core::Result<TopologyEditReceipt>::failure(Diagnostic(
+                        ErrorCode::unsupported,
+                        "vertex bevel profile has no measurable source height"));
+                }
+                const core::Vec3d raised = center + normal * (height * (profile - 0.5));
+                if (!raised.finite()) {
+                    *this = before;
+                    return core::Result<TopologyEditReceipt>::failure(validation(
+                        "vertex bevel profile produced a non-finite cap center"));
+                }
+                const std::array<core::Vec3d, 3U> positions{
+                    first_position, second_position, third_position};
+                for (std::size_t index = 0U; index < positions.size(); ++index) {
+                    const double area = core::cross(
+                        positions[(index + 1U) % positions.size()] - positions[index],
+                        raised - positions[index]).length();
+                    if (!std::isfinite(area) || area <= 1e-12) {
+                        *this = before;
+                        return core::Result<TopologyEditReceipt>::failure(validation(
+                            "vertex bevel profile produced a degenerate cap segment"));
+                    }
+                }
+                const VertexId center_id{next_vertex_id_++};
+                vertices_.emplace(center_id, Vertex{center_id, raised});
+                concave_cap_centers.push_back(center_id);
+                const std::array<VertexId, 3U> corners{first, second, third};
+                for (std::size_t index = 0U; index < corners.size(); ++index) {
+                    const FaceId bevel_face{next_face_id_++};
+                    faces_.emplace(bevel_face, Face{
+                        bevel_face, {corners[index], corners[(index + 1U) % corners.size()], center_id}});
+                    bevel_faces.push_back(bevel_face);
+                }
             }
         } else {
             // Preserve the established convex-cap topology and its replay
@@ -3992,6 +4656,32 @@ core::Result<TopologyEditReceipt> EditableMesh::bevel_vertex(
             }
             center_position = center_position *
                 (1.0 / static_cast<double>(cap_vertices.size()));
+            if (profile != 0.5) {
+                // The center moves perpendicular to the cap. Its planar
+                // projection remains inside the convex boundary, so the fan
+                // does not acquire overlapping projected triangles.
+                core::Vec3d normal{};
+                for (std::size_t index = 0U; index < cap_vertices.size(); ++index) {
+                    const auto a = vertices_.at(cap_vertices[index]).position - center_position;
+                    const auto b = vertices_.at(cap_vertices[(index + 1U) % cap_vertices.size()]).position - center_position;
+                    normal = normal + core::cross(a, b);
+                }
+                const double normal_length = normal.length();
+                if (!std::isfinite(normal_length) || normal_length <= 1e-12) {
+                    *this = before;
+                    return core::Result<TopologyEditReceipt>::failure(validation(
+                        "vertex bevel profile requires a finite cap normal"));
+                }
+                normal = normal * (1.0 / normal_length);
+                const double height = core::dot(source_vertex_position - center_position, normal);
+                if (!std::isfinite(height) || std::abs(height) <= 1e-12) {
+                    *this = before;
+                    return core::Result<TopologyEditReceipt>::failure(Diagnostic(
+                        ErrorCode::unsupported,
+                        "vertex bevel profile has no measurable source height"));
+                }
+                center_position = center_position + normal * (height * (profile - 0.5));
+            }
             if (!center_position.finite()) {
                 *this = before;
                 return core::Result<TopologyEditReceipt>::failure(validation(
@@ -4052,6 +4742,9 @@ core::Result<TopologyEditReceipt> EditableMesh::bevel_vertex(
         add_origin(receipt.vertex_origins, *cap_center,
             OriginKind::generated_from_vertex, {id.value});
     }
+    for (const VertexId center : concave_cap_centers) {
+        add_origin(receipt.vertex_origins, center, OriginKind::generated_from_vertex, {id.value});
+    }
     for (const auto& [child_face, source_face] : incident_face_children) {
         add_origin(receipt.face_origins, child_face, OriginKind::generated_from_face,
             {source_face.value});
@@ -4072,7 +4765,9 @@ core::Result<TopologyEditReceipt> EditableMesh::bevel_vertex(
 core::Result<TopologyEditReceipt> EditableMesh::bevel_edge(
     EdgeId id,
     double width,
-    std::uint32_t segments) {
+    std::uint32_t segments,
+    double profile,
+    bool close_ends) {
     if (auto result = reject_topology_edit_with_attributes(); !result) {
         return core::Result<TopologyEditReceipt>::failure(result.error());
     }
@@ -4086,6 +4781,10 @@ core::Result<TopologyEditReceipt> EditableMesh::bevel_edge(
     if (segments == 0U || segments > 64U) {
         return core::Result<TopologyEditReceipt>::failure(invalid(
             "edge bevel segment count must be between one and 64"));
+    }
+    if (!std::isfinite(profile) || profile < 0.0 || profile > 1.0) {
+        return core::Result<TopologyEditReceipt>::failure(invalid(
+            "edge bevel profile must be finite and between zero and one"));
     }
     const auto edge_iterator = edges_.find(id);
     if (edge_iterator == edges_.end()) {
@@ -4112,7 +4811,7 @@ core::Result<TopologyEditReceipt> EditableMesh::bevel_edge(
         VertexId cut_destination;
     };
 
-    const auto validate_face_geometry = [this](const Face& face) -> core::Result<void> {
+    const auto validate_face_geometry = [this, close_ends](const Face& face) -> core::Result<void> {
         if (face.vertices.size() < 3U) {
             return core::Result<void>::failure(validation(
                 "edge bevel requires incident faces with at least three vertices"));
@@ -4127,6 +4826,15 @@ core::Result<TopologyEditReceipt> EditableMesh::bevel_edge(
                     "edge bevel incident face references a missing vertex"));
             }
             positions.push_back(found->second.position);
+        }
+        if (close_ends) {
+            if (positions.size() > 128U)
+                return core::Result<void>::failure(validation("closed edge bevel exceeds its face corner budget"));
+            const auto polygon = project_simple_planar_polygon(positions);
+            if (!polygon) return core::Result<void>::failure(polygon.error());
+            if (is_concave_polygon(polygon.value()))
+                return core::Result<void>::failure(validation("closed edge bevel requires convex support faces"));
+            return core::Result<void>::success();
         }
         const core::Vec3d normal = core::cross(
             positions[1U] - positions[0U], positions[2U] - positions[0U]).normalized();
@@ -4164,7 +4872,7 @@ core::Result<TopologyEditReceipt> EditableMesh::bevel_edge(
         return core::Result<void>::success();
     };
 
-    const auto build_face_cut = [this, &edge, width, validate_face_geometry](
+    const auto build_face_cut = [this, &edge, width, close_ends, validate_face_geometry](
         HalfEdgeId half_edge_id) -> core::Result<FaceCut> {
         const auto half_edge_iterator = half_edges_.find(half_edge_id);
         if (half_edge_iterator == half_edges_.end() || half_edge_iterator->second.edge != edge.id) {
@@ -4233,6 +4941,15 @@ core::Result<TopologyEditReceipt> EditableMesh::bevel_edge(
                 ErrorCode::invalid_argument,
                 "edge bevel width would collapse an incident face"));
         }
+        if (close_ends) {
+            const auto along_edge = (destination_position - origin_position) * (1.0 / edge_length);
+            const auto origin_side = (previous_position - origin_position) * (1.0 / origin_adjacent_length);
+            const auto destination_side = (next_position - destination_position) * (1.0 / destination_adjacent_length);
+            if (core::cross(along_edge, origin_side).length_squared() <= 1e-20 ||
+                core::cross(along_edge, destination_side).length_squared() <= 1e-20) {
+                return core::Result<FaceCut>::failure(validation("closed edge bevel requires turning corners at its endpoints"));
+            }
+        }
 
         const double origin_factor = width / origin_adjacent_length;
         const double destination_factor = width / destination_adjacent_length;
@@ -4290,17 +5007,116 @@ core::Result<TopologyEditReceipt> EditableMesh::bevel_edge(
     const auto maximum = std::numeric_limits<std::uint64_t>::max();
     const std::uint64_t created_vertex_count =
         4ULL + 2ULL * (static_cast<std::uint64_t>(segments) - 1ULL);
-    const std::uint64_t created_face_count = static_cast<std::uint64_t>(segments);
-    if (next_vertex_id_ > maximum - created_vertex_count ||
-        next_face_id_ > maximum - created_face_count) {
+    FaceCut first = first_cut.value();
+    FaceCut second = second_cut.value();
+    struct EndSupport {
+        FaceId incoming{};
+        FaceId outgoing{};
+        std::vector<core::Vec3d> fan_normals;
+        [[nodiscard]] bool needs_cap() const noexcept { return incoming != outgoing; }
+    };
+    EndSupport origin_end, destination_end;
+    if (close_ends) {
+        const auto find_end_support = [&](VertexId vertex, VertexId previous, VertexId next)
+            -> core::Result<EndSupport> {
+            using Result = core::Result<EndSupport>;
+            const auto fan = vertex_faces_.find(vertex);
+            if (fan == vertex_faces_.end() || fan->second.size() < 3U || fan->second.size() > 64U) {
+                return Result::failure(Diagnostic(
+                    ErrorCode::unsupported, "closed edge bevel requires 3 to 64 faces at each endpoint"));
+            }
+            EndSupport support;
+            const auto point = vertices_.at(vertex).position;
+            std::map<VertexId, VertexId> turns;
+            for (const FaceId face_id : fan->second) {
+                const Face& face = faces_.at(face_id);
+                const auto corner = std::find(face.vertices.begin(), face.vertices.end(), vertex);
+                if (corner == face.vertices.end()) return Result::failure(validation("edge bevel fan lost a corner"));
+                const auto index = static_cast<std::size_t>(corner - face.vertices.begin());
+                const auto prior = face.vertices[(index + face.vertices.size() - 1U) % face.vertices.size()];
+                const auto after = face.vertices[(index + 1U) % face.vertices.size()];
+                if (!turns.emplace(prior, after).second)
+                    return Result::failure(validation("closed edge bevel endpoint fan branches"));
+                if (face_id == first.face || face_id == second.face) continue;
+                if (prior == previous) support.incoming = face_id;
+                if (after == next) support.outgoing = face_id;
+                if (auto checked = validate_face_geometry(face); !checked) {
+                    return Result::failure(checked.error().with_context("edge bevel end support"));
+                }
+                if (fan->second.size() > 3U) {
+                    core::Vec3d winding{};
+                    for (std::size_t i = 0U; i < face.vertices.size(); ++i) {
+                        const auto a = vertices_.at(face.vertices[i]).position - point;
+                        const auto b = vertices_.at(face.vertices[(i + 1U) % face.vertices.size()]).position - point;
+                        winding = winding + core::cross(a, b);
+                    }
+                    const auto normal = winding.normalized();
+                    if (!normal.finite()) return Result::failure(validation("closed edge bevel end normal is invalid"));
+                    support.fan_normals.push_back(normal);
+                }
+            }
+            if (!support.incoming || !support.outgoing)
+                return Result::failure(validation("edge bevel end winding does not match the strip"));
+            const auto toward_prev = (vertices_.at(previous).position - point).normalized();
+            const auto toward_next = (vertices_.at(next).position - point).normalized();
+            if (!toward_prev.finite() || !toward_next.finite() ||
+                core::cross(toward_prev, toward_next).length_squared() <= 1e-20)
+                return Result::failure(validation("closed edge bevel requires a turning end corner"));
+            auto neighbor = turns.begin()->first;
+            const auto start = neighbor;
+            for (std::size_t i = 0U; i < turns.size(); ++i) {
+                const auto next_turn = turns.find(neighbor);
+                if (next_turn == turns.end() || (i != 0U && neighbor == start))
+                    return Result::failure(validation("closed edge bevel endpoint fan is disconnected"));
+                neighbor = next_turn->second;
+            }
+            if (neighbor != start || support.needs_cap() != (turns.size() > 3U))
+                return Result::failure(validation("closed edge bevel endpoint fan is inconsistent"));
+            for (const auto normal : support.fan_normals) {
+                for (const auto& [fan_neighbor, unused] : turns) {
+                    static_cast<void>(unused);
+                    const auto ray = (vertices_.at(fan_neighbor).position - point).normalized();
+                    if (!ray.finite() || core::dot(normal, ray) > 1e-8)
+                        return Result::failure(validation("closed edge bevel needs convex endpoint support"));
+                }
+            }
+            return Result::success(std::move(support));
+        };
+        if (std::any_of(edges_.begin(), edges_.end(), [](const auto& entry) {
+                return !entry.second.second_half_edge;
+            })) {
+            return core::Result<TopologyEditReceipt>::failure(Diagnostic(
+                ErrorCode::unsupported, "closed edge bevel requires a closed source shell"));
+        }
+        const auto origin = vertices_.at(first.origin).position;
+        const auto destination = vertices_.at(first.destination).position;
+        const auto first_normal = core::cross(destination - origin, vertices_.at(first.previous).position - origin).normalized();
+        const auto second_normal = core::cross(origin - destination, vertices_.at(second.previous).position - destination).normalized();
+        if (!(core::dot(first_normal, second.cut_destination_position - origin) < -1e-10 * width) ||
+            !(core::dot(second_normal, first.cut_destination_position - destination) < -1e-10 * width)) {
+            return core::Result<TopologyEditReceipt>::failure(Diagnostic(
+                ErrorCode::unsupported, "closed edge bevel requires a convex crease"));
+        }
+        auto first_end = find_end_support(first.origin, second.next, first.previous);
+        if (!first_end) return core::Result<TopologyEditReceipt>::failure(first_end.error());
+        auto second_end = find_end_support(first.destination, first.next, second.previous);
+        if (!second_end) return core::Result<TopologyEditReceipt>::failure(second_end.error());
+        origin_end = std::move(first_end).value();
+        destination_end = std::move(second_end).value();
+        if (origin_end.incoming == destination_end.incoming || origin_end.incoming == destination_end.outgoing ||
+            origin_end.outgoing == destination_end.incoming || origin_end.outgoing == destination_end.outgoing) {
+            return core::Result<TopologyEditReceipt>::failure(Diagnostic(
+                ErrorCode::unsupported, "closed edge bevel requires a distinct support face at each end"));
+        }
+    }
+    const std::uint64_t created_face_count =
+        static_cast<std::uint64_t>(segments) + origin_end.needs_cap() + destination_end.needs_cap();
+    if (next_vertex_id_ > maximum - created_vertex_count || next_face_id_ > maximum - created_face_count) {
         return core::Result<TopologyEditReceipt>::failure(Diagnostic(
             ErrorCode::invalid_state, "edge bevel identity space is exhausted"));
     }
 
-    FaceCut first = first_cut.value();
-    FaceCut second = second_cut.value();
-
-    const auto build_profile = [segments](
+    const auto build_profile = [segments, shape = profile](
         core::Vec3d center,
         core::Vec3d side_a,
         core::Vec3d side_b) -> core::Result<std::vector<core::Vec3d>> {
@@ -4350,7 +5166,13 @@ core::Result<TopologyEditReceipt> EditableMesh::bevel_edge(
                              direction_b * (std::sin(t * angle) / sine)).normalized();
             }
             const double radius = radius_a + (radius_b - radius_a) * t;
-            const core::Vec3d point = center + direction * radius;
+            const core::Vec3d rounded = center + direction * radius;
+            const core::Vec3d flat = side_a * (1.0 - t) + side_b * t;
+            // The midpoint preserves the historical circular result. Above
+            // it the arc becomes fuller without moving either endpoint.
+            const core::Vec3d point = shape == 0.5 ? rounded
+                : shape < 0.5 ? flat + (rounded - flat) * (shape * 2.0)
+                : rounded + (rounded - flat) * ((shape - 0.5) * 0.5);
             if (!direction.finite() || !point.finite()) {
                 return core::Result<std::vector<core::Vec3d>>::failure(validation(
                     "edge bevel rounded profile produced a non-finite point"));
@@ -4436,8 +5258,84 @@ core::Result<TopologyEditReceipt> EditableMesh::bevel_edge(
             ErrorCode::stale_data, "edge bevel face disappeared during mutation"));
     }
 
+    std::vector<std::vector<VertexId>> end_caps;
+    if (close_ends) {
+        const auto replace_end_corner = [&](FaceId face, VertexId endpoint, const std::vector<VertexId>& path,
+                                            bool reversed) -> core::Result<void> {
+            auto& boundary = faces_.at(face).vertices;
+            const auto corner = std::find(boundary.begin(), boundary.end(), endpoint);
+            const auto next = std::next(corner);
+            const VertexId retained = next == boundary.end() ? boundary.front() : *next;
+            const auto offset = boundary.erase(corner);
+            if (reversed) boundary.insert(offset, path.rbegin(), path.rend());
+            else boundary.insert(offset, path.begin(), path.end());
+            // A convex flat profile may have collinear samples. Start
+            // the face fan at an original corner away from the new path.
+            std::rotate(boundary.begin(), std::find(boundary.begin(), boundary.end(), retained), boundary.end());
+            std::vector<core::Vec3d> positions;
+            positions.reserve(boundary.size());
+            for (const VertexId vertex : boundary) positions.push_back(vertices_.at(vertex).position);
+            const auto polygon = project_simple_planar_polygon(positions);
+            if (!polygon) return core::Result<void>::failure(polygon.error().with_context("closed edge bevel end"));
+            const auto triangles = triangulate_simple_polygon(polygon.value());
+            if (!triangles) return core::Result<void>::failure(triangles.error().with_context("closed edge bevel end"));
+            return core::Result<void>::success();
+        };
+        const auto close_end = [&](const EndSupport& support, VertexId endpoint, VertexId prior, VertexId next,
+                                   const std::vector<VertexId>& path, bool reversed) -> core::Result<void> {
+            if (!support.needs_cap()) {
+                auto result = replace_end_corner(support.incoming, endpoint, path, reversed);
+                if (result) vertices_.erase(endpoint);
+                return result;
+            }
+            std::vector<VertexId> cap{endpoint};
+            if (reversed) cap.insert(cap.end(), path.rbegin(), path.rend());
+            else cap.insert(cap.end(), path.begin(), path.end());
+            std::vector<core::Vec3d> points;
+            points.reserve(cap.size());
+            for (const auto vertex : cap) points.push_back(vertices_.at(vertex).position);
+            const auto tolerance = width * 1e-8;
+            for (const auto normal : support.fan_normals) {
+                bool has_depth = false;
+                for (const auto point : points) {
+                    const auto distance = core::dot(normal, point - points.front());
+                    if (!std::isfinite(distance) || distance > tolerance)
+                        return core::Result<void>::failure(validation("edge bevel cap leaves its support planes"));
+                    has_depth = has_depth || distance < -tolerance;
+                }
+                if (!has_depth)
+                    return core::Result<void>::failure(validation("edge bevel cap overlaps an existing support plane"));
+            }
+            const auto polygon = project_simple_planar_polygon(points);
+            if (!polygon) return core::Result<void>::failure(polygon.error());
+            const auto triangulated = triangulate_simple_polygon(polygon.value());
+            if (!triangulated) return core::Result<void>::failure(triangulated.error());
+            const auto split_support = [&](FaceId face, VertexId neighbor, VertexId split, bool incoming) {
+                auto& boundary = faces_.at(face).vertices;
+                const auto corner = std::find(boundary.begin(), boundary.end(), endpoint);
+                boundary.insert(incoming ? corner : std::next(corner), split);
+                // Fan from a corner away from the newly split side.
+                const auto anchor = std::find_if(boundary.begin(), boundary.end(), [&](VertexId candidate) {
+                    return candidate != endpoint && candidate != neighbor && candidate != split;
+                });
+                std::rotate(boundary.begin(), anchor, boundary.end());
+            };
+            split_support(support.incoming, prior, cap[1U], true);
+            split_support(support.outgoing, next, cap.back(), false);
+            end_caps.push_back(std::move(cap));
+            return core::Result<void>::success();
+        };
+        const auto first_end = close_end(origin_end, first.origin, second.next, first.previous, origin_profile, true);
+        const auto second_end = close_end(destination_end, first.destination, first.next, second.previous,
+                                          destination_profile, false);
+        if (!first_end || !second_end) {
+            *this = before;
+            return core::Result<TopologyEditReceipt>::failure(!first_end ? first_end.error() : second_end.error());
+        }
+    }
+
     std::vector<FaceId> bevel_faces;
-    bevel_faces.reserve(segments);
+    bevel_faces.reserve(static_cast<std::size_t>(created_face_count));
     for (std::uint32_t index = 0U; index < segments; ++index) {
         const std::size_t current = static_cast<std::size_t>(index);
         const std::size_t next = current + 1U;
@@ -4462,16 +5360,49 @@ core::Result<TopologyEditReceipt> EditableMesh::bevel_edge(
             std::vector<VertexId>(face_vertices.begin(), face_vertices.end())});
         bevel_faces.push_back(bevel_face);
     }
+    for (auto& boundary : end_caps) {
+        const FaceId cap{next_face_id_++};
+        faces_.emplace(cap, Face{cap, std::move(boundary)});
+        bevel_faces.push_back(cap);
+    }
 
     if (auto result = rebuild_topology(); !result) {
         *this = before;
         return core::Result<TopologyEditReceipt>::failure(result.error());
+    }
+    if (close_ends && std::any_of(edges_.begin(), edges_.end(), [](const auto& entry) {
+            return !entry.second.second_half_edge;
+        })) {
+        *this = before;
+        return core::Result<TopologyEditReceipt>::failure(validation("edge bevel did not close both end profiles"));
     }
     if (auto result = validate(); !result) {
         *this = before;
         return core::Result<TopologyEditReceipt>::failure(result.error());
     }
     bump_revision();
+    if (close_ends) {
+        const auto compiled = compile();
+        if (!compiled) {
+            *this = before;
+            return core::Result<TopologyEditReceipt>::failure(compiled.error());
+        }
+        const auto& surface = compiled.value();
+        for (std::size_t i = 0U; i < surface.triangle_faces.size(); ++i) {
+            const FaceId face = surface.triangle_faces[i];
+            if (face != first.face && face != second.face && face != origin_end.incoming &&
+                face != origin_end.outgoing && face != destination_end.incoming && face != destination_end.outgoing &&
+                !std::binary_search(bevel_faces.begin(), bevel_faces.end(), face))
+                continue;
+            const auto at = i * 3U;
+            if (triangle_area_squared(surface.positions[surface.indices[at]],
+                                      surface.positions[surface.indices[at + 1U]],
+                                      surface.positions[surface.indices[at + 2U]]) <= 1e-24) {
+                *this = before;
+                return core::Result<TopologyEditReceipt>::failure(validation("closed edge bevel triangulation collapsed"));
+            }
+        }
+    }
 
     TopologyEditReceipt receipt;
     receipt.revision_before = revision_before;
@@ -4499,8 +5430,40 @@ core::Result<TopologyEditReceipt> EditableMesh::bevel_edge(
     for (const FaceId bevel_face : bevel_faces) {
         add_origin(receipt.face_origins, bevel_face, OriginKind::generated_from_edge, {id.value});
     }
+    std::map<EdgeKey, EdgeId> shortened_edges;
+    if (close_ends) {
+        const std::array<std::pair<EdgeKey, EdgeKey>, 4U> support{{
+            {undirected(first.origin, first.previous), undirected(first.cut_origin, first.previous)},
+            {undirected(first.destination, first.next), undirected(first.cut_destination, first.next)},
+            {undirected(second.origin, second.previous), undirected(second.cut_origin, second.previous)},
+            {undirected(second.destination, second.next), undirected(second.cut_destination, second.next)},
+        }};
+        for (const EdgeId removed : receipt.removed_edges) {
+            const auto& parent = before.edges_.at(removed);
+            const auto endpoints = undirected(parent.first, parent.second);
+            const auto source = std::find_if(support.begin(), support.end(), [&](const auto& entry) {
+                return entry.first == endpoints;
+            });
+            if (source != support.end()) shortened_edges.emplace(source->second, removed);
+        }
+        if (shortened_edges.size() != support.size()) {
+            *this = before;
+            return core::Result<TopologyEditReceipt>::failure(validation("closed edge bevel lost a support edge"));
+        }
+    }
     for (const EdgeId created : receipt.created_edges) {
-        add_origin(receipt.edge_origins, created, OriginKind::generated_from_edge, {id.value});
+        const auto& edge = edges_.at(created);
+        const auto parent = shortened_edges.find(undirected(edge.first, edge.second));
+        if (parent == shortened_edges.end()) {
+            add_origin(receipt.edge_origins, created, OriginKind::generated_from_edge, {id.value});
+        } else {
+            add_origin(receipt.edge_origins, created, OriginKind::split_from, {parent->second.value});
+            shortened_edges.erase(parent);
+        }
+    }
+    if (!shortened_edges.empty()) {
+        *this = before;
+        return core::Result<TopologyEditReceipt>::failure(validation("closed edge bevel lost a shortened edge"));
     }
     if (auto result = receipt.validate(); !result) {
         *this = before;
@@ -6121,6 +7084,16 @@ const EdgeRecord* EditableMesh::find_edge(EdgeId id) const noexcept {
     return iterator == edges_.end() ? nullptr : &iterator->second;
 }
 
+std::optional<CornerId> EditableMesh::next_corner_in_face(CornerId id) const noexcept {
+    const auto corner = corners_.find(id);
+    if (corner == corners_.end()) return std::nullopt;
+    const auto edge = half_edges_.find(corner->second.half_edge);
+    if (edge == half_edges_.end()) return std::nullopt;
+    const auto next = half_edges_.find(edge->second.next);
+    if (next == half_edges_.end() || next->second.face != corner->second.face) return std::nullopt;
+    return next->second.corner;
+}
+
 std::vector<Vertex> EditableMesh::vertices_sorted() const {
     std::vector<Vertex> result;
     result.reserve(vertices_.size());
@@ -7083,6 +8056,116 @@ core::Result<CompiledMesh> EditableMesh::compile() const {
     }
     compiled_cache_ = std::move(compiled);
     return core::Result<CompiledMesh>::success(*compiled_cache_);
+}
+
+core::Result<std::map<std::pair<FaceId, VertexId>, core::Vec3d>>
+EditableMesh::derive_sharp_corner_normals() const {
+    using CornerKey = std::pair<FaceId, VertexId>;
+    using NormalMap = std::map<CornerKey, core::Vec3d>;
+    const auto* marks = attributes_.find(kEdgeSharpLayerId);
+    if (marks == nullptr) return core::Result<NormalMap>::success({});
+    if (marks->descriptor.domain != attributes::AttributeDomain::edge ||
+        marks->descriptor.type != attributes::AttributeType::boolean ||
+        marks->values.size() != edges_.size()) {
+        return core::Result<NormalMap>::failure(validation(
+            "sharp normal derivation requires a complete edge-domain boolean layer"));
+    }
+
+    std::set<EdgeId> sharp_edges;
+    std::set<VertexId> split_vertices;
+    std::size_t mark_index = 0U;
+    for (const auto& [id, edge] : edges_) {
+        const auto* marked = std::get_if<bool>(&marks->values[mark_index++]);
+        if (marked == nullptr) {
+            return core::Result<NormalMap>::failure(validation(
+                "sharp edge layer contains a non-boolean value"));
+        }
+        if (*marked && edge.second_half_edge.has_value()) {
+            sharp_edges.insert(id);
+            split_vertices.insert(edge.first);
+            split_vertices.insert(edge.second);
+        }
+    }
+    if (sharp_edges.empty()) return core::Result<NormalMap>::success({});
+    if (!compiled_cache_ || compiled_cache_->source_revision != revision_) {
+        if (auto compiled = compile(); !compiled) {
+            return core::Result<NormalMap>::failure(compiled.error());
+        }
+    }
+    const auto& compiled = *compiled_cache_;
+
+    // Each marked endpoint has one corner per incident face. Smooth edges join
+    // those corners into fans without ever crossing a marked edge or a boundary.
+    std::map<CornerKey, std::size_t> corners;
+    std::vector<std::size_t> parent;
+    std::vector<std::size_t> group_size;
+    for (const auto& entry : corners_) {
+        const auto& corner = entry.second;
+        if (!split_vertices.contains(corner.vertex)) continue;
+        if (!corners.emplace(CornerKey{corner.face, corner.vertex}, parent.size()).second) {
+            return core::Result<NormalMap>::failure(validation(
+                "sharp normal derivation found a repeated face corner"));
+        }
+        parent.push_back(parent.size());
+        group_size.push_back(1U);
+    }
+    const auto root_of = [&parent](std::size_t index) {
+        while (parent[index] != index) {
+            parent[index] = parent[parent[index]];
+            index = parent[index];
+        }
+        return index;
+    };
+    for (const auto& [id, edge] : edges_) {
+        if (!edge.second_half_edge || sharp_edges.contains(id)) continue;
+        const auto first_face = half_edges_.at(edge.first_half_edge).face;
+        const auto second_face = half_edges_.at(*edge.second_half_edge).face;
+        for (const VertexId vertex : {edge.first, edge.second}) {
+            if (!split_vertices.contains(vertex)) continue;
+            const auto first = corners.find(CornerKey{first_face, vertex});
+            const auto second = corners.find(CornerKey{second_face, vertex});
+            if (first == corners.end() || second == corners.end()) {
+                return core::Result<NormalMap>::failure(validation(
+                    "sharp normal derivation could not identify an edge corner"));
+            }
+            auto first_root = root_of(first->second);
+            auto second_root = root_of(second->second);
+            if (first_root == second_root) continue;
+            if (group_size[first_root] < group_size[second_root]) std::swap(first_root, second_root);
+            parent[second_root] = first_root;
+            group_size[first_root] += group_size[second_root];
+        }
+    }
+
+    std::vector<core::Vec3d> sums(corners.size());
+    for (std::size_t triangle = 0U; triangle < compiled.triangle_faces.size(); ++triangle) {
+        const std::size_t start = triangle * 3U;
+        const auto a = compiled.indices[start];
+        const auto b = compiled.indices[start + 1U];
+        const auto c = compiled.indices[start + 2U];
+        const auto area_normal = core::cross(compiled.positions[b] - compiled.positions[a],
+            compiled.positions[c] - compiled.positions[a]);
+        for (const auto vertex : {a, b, c}) {
+            const auto source_vertex = compiled.vertex_ids[vertex];
+            if (!split_vertices.contains(source_vertex)) continue;
+            const auto corner = corners.find(
+                CornerKey{compiled.triangle_faces[triangle], source_vertex});
+            if (corner == corners.end()) continue;
+            const auto root = root_of(corner->second);
+            sums[root] = sums[root] + area_normal;
+        }
+    }
+
+    NormalMap result;
+    for (const auto& [corner, index] : corners) {
+        const auto normal = sums[root_of(index)].normalized();
+        if (!normal.finite()) {
+            return core::Result<NormalMap>::failure(validation(
+                "sharp edge produced a degenerate smoothing fan"));
+        }
+        result.emplace(corner, normal);
+    }
+    return core::Result<NormalMap>::success(std::move(result));
 }
 
 } // namespace carto::geometry
