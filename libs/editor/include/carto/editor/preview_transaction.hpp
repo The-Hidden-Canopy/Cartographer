@@ -4,18 +4,26 @@
 #include <carto/core/result.hpp>
 #include <carto/core/revision.hpp>
 #include <carto/editor/authoring_context.hpp>
+#include <carto/editor/tools.hpp>
 #include <carto/project/material_graph.hpp>
 
+#include <cstddef>
 #include <cstdint>
 #include <optional>
 #include <string>
 #include <utility>
+#include <vector>
 
 namespace carto::application {
 class ApplicationSession;
 }
 
 namespace carto::editor {
+
+inline constexpr std::size_t kMaxDissolvePreviewEdges = 64U;
+inline constexpr std::size_t kMaxLoopCutPreviewRingEdges = 512U;
+inline constexpr std::size_t kMaxTrianglePreviewPairs = 64U;
+inline constexpr std::size_t kMaxVertexPositionPreviewOwners = 64U;
 
 enum class PreviewKind {
     object_transform,
@@ -29,6 +37,16 @@ enum class PreviewKind {
     slide_vertex,
     split_edge,
     bevel_edge,
+    loop_cut,
+    knife_cut,
+    bevel_vertex,
+    dissolve_edge,
+    tri_to_quad,
+    remove_face,
+    set_edge_sharp,
+    merge_vertices,
+    merge_by_distance,
+    set_face_normal,
 };
 
 struct PreviewParameters {
@@ -67,10 +85,29 @@ struct PreviewParameters {
     std::optional<std::uint32_t> lightmap_maximum_udim_tiles;
 
     std::optional<std::uint32_t> segments;
+    std::optional<double> bevel_profile;
     std::optional<double> factor;
     std::optional<geometry::EdgeId> support_edge;
+    std::optional<KnifeChord> knife_chord;
+    std::vector<core::Vec3d> knife_path;
+    std::optional<geometry::KnifeInteriorTransferPolicy> knife_interior_transfer;
+    std::optional<geometry::FaceId> second_triangle;
+    std::optional<bool> remove_orphaned_vertices;
+    std::optional<bool> edge_sharp;
+    std::optional<geometry::VertexId> second_vertex;
+    std::optional<bool> merge_at_center;
+    std::optional<core::Vec3d> normal;
+    std::optional<geometry::InsetEdgeTransferPolicy> inset_edge_policy;
+    std::optional<geometry::ExtrusionAttributePolicy> extrusion_attribute_policy;
+    std::optional<double> extrusion_uv_scale;
+    std::optional<geometry::VertexMergeMode> selected_merge_mode;
+    std::optional<bool> preserve_face_deletion_attributes{};
+    bool fit_vertex_bevel_cap = false;
+    bool close_edge_bevel_ends = false;
+    std::optional<std::uint32_t> bevel_material_region{};
+    bool isolate_bevel_strip_uv = false;
 
-    [[nodiscard]] core::Result<void> validate(PreviewKind kind) const;
+    [[nodiscard]] core::Result<void> validate(PreviewKind kind, bool use_selected_components = false) const;
 };
 
 struct PreviewSnapshot {

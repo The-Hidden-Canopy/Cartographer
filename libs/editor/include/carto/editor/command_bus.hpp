@@ -9,6 +9,8 @@
 #include <cstddef>
 #include <memory>
 #include <optional>
+#include <set>
+#include <span>
 #include <string>
 #include <type_traits>
 #include <vector>
@@ -17,7 +19,9 @@ namespace carto::editor {
 
 inline constexpr std::size_t kMaxSelectedFacesPerDeletion = 256U;
 inline constexpr std::size_t kMaxSelectedEdgesPerBevel = 64U;
+inline constexpr std::size_t kMaxSelectedEdgesPerSplit = 64U;
 inline constexpr std::size_t kMaxSelectedVerticesPerBevel = 64U;
+inline constexpr std::size_t kMaxSelectedVerticesPerSlide = 64U;
 
 // A project-bound command may mutate a ProjectDocument only when it carries
 // this admission token. ApplicationSession creates the token for an
@@ -40,6 +44,7 @@ public:
     // A durable history operation runs against an independent command copy.
     // Unrecognized implementations fail closed rather than replay on rollback.
     [[nodiscard]] virtual std::unique_ptr<EditorCommand> checkpoint() const { return {}; }
+    virtual void retain_evaluation_graph_digests(std::set<assets::Sha256Digest>&) const {}
 };
 
 template<class Derived>
@@ -99,6 +104,7 @@ public:
     void clear_history() noexcept;
     [[nodiscard]] std::size_t undo_count() const noexcept { return undo_stack_.size(); }
     [[nodiscard]] std::size_t redo_count() const noexcept { return redo_stack_.size(); }
+    [[nodiscard]] std::set<assets::Sha256Digest> retained_evaluation_graph_digests() const;
 
 private:
     std::vector<std::unique_ptr<EditorCommand>> undo_stack_;
@@ -229,6 +235,7 @@ public:
     [[nodiscard]] std::string label() const override {
         return label_;
     }
+    void retain_evaluation_graph_digests(std::set<assets::Sha256Digest>& output) const override;
 
 private:
     [[nodiscard]] bool matches_snapshot_ignoring_revision(
@@ -573,6 +580,15 @@ private:
     std::optional<geometry::EditableMesh> after_;
 };
 
+struct PreparedVertexSlide {
+    geometry::MeshPatch patch;
+    std::vector<geometry::EdgeId> supports;
+};
+
+[[nodiscard]] core::Result<PreparedVertexSlide> prepare_vertex_slide(
+    const geometry::EditableMesh& before, std::vector<geometry::VertexId> vertices,
+    std::optional<geometry::EdgeId> requested_support, double factor);
+
 class SlideProjectSelectedVertexCommand final : public CheckpointableEditorCommand<SlideProjectSelectedVertexCommand> {
 public:
     SlideProjectSelectedVertexCommand(
@@ -608,7 +624,9 @@ private:
 
 class ExtrudeFaceCommand final : public CheckpointableEditorCommand<ExtrudeFaceCommand> {
 public:
-    ExtrudeFaceCommand(geometry::EditableMesh& mesh, geometry::FaceId face, double distance);
+    ExtrudeFaceCommand(geometry::EditableMesh& mesh, geometry::FaceId face, double distance,
+        geometry::ExtrusionAttributePolicy policy = geometry::ExtrusionAttributePolicy::refuse,
+        double uv_scale = 1.0);
 
     [[nodiscard]] core::Result<void> execute() override;
     [[nodiscard]] core::Result<void> undo() override;
@@ -618,6 +636,8 @@ private:
     geometry::EditableMesh* mesh_;
     geometry::FaceId face_;
     double distance_;
+    geometry::ExtrusionAttributePolicy attribute_policy_;
+    double uv_scale_;
     std::optional<geometry::EditableMesh> before_;
     std::optional<geometry::EditableMesh> after_;
 };
@@ -627,7 +647,9 @@ public:
     ExtrudeSelectedFaceCommand(
         const SelectionState& selection,
         geometry::EditableMesh& mesh,
-        double distance);
+        double distance,
+        geometry::ExtrusionAttributePolicy policy = geometry::ExtrusionAttributePolicy::refuse,
+        double uv_scale = 1.0);
 
     [[nodiscard]] core::Result<void> execute() override;
     [[nodiscard]] core::Result<void> undo() override;
@@ -637,6 +659,8 @@ private:
     const SelectionState* selection_;
     geometry::EditableMesh* mesh_;
     double distance_;
+    geometry::ExtrusionAttributePolicy attribute_policy_;
+    double uv_scale_;
     std::optional<geometry::EditableMesh> before_;
     std::optional<geometry::EditableMesh> after_;
 };
@@ -647,7 +671,9 @@ public:
         ProjectCommandAdmission admission,
         project::ProjectDocument& document,
         const SelectionState& selection,
-        double distance);
+        double distance,
+        geometry::ExtrusionAttributePolicy policy = geometry::ExtrusionAttributePolicy::refuse,
+        double uv_scale = 1.0);
 
     [[nodiscard]] core::Result<void> execute() override;
     [[nodiscard]] core::Result<void> undo() override;
@@ -662,6 +688,8 @@ private:
     project::ProjectDocument* document_;
     const SelectionState* selection_;
     double distance_;
+    geometry::ExtrusionAttributePolicy attribute_policy_;
+    double uv_scale_;
     struct AppliedMeshEdit {
         std::uint64_t mesh_asset = 0U;
         std::vector<geometry::FaceExtrusionPatch> patches;
@@ -679,7 +707,8 @@ public:
     InsetFaceCommand(
         geometry::EditableMesh& mesh,
         geometry::FaceId face,
-        double distance);
+        double distance,
+        geometry::InsetEdgeTransferPolicy edge_policy = geometry::InsetEdgeTransferPolicy::refuse);
 
     [[nodiscard]] core::Result<void> execute() override;
     [[nodiscard]] core::Result<void> undo() override;
@@ -689,6 +718,7 @@ private:
     geometry::EditableMesh* mesh_;
     geometry::FaceId face_;
     double distance_;
+    geometry::InsetEdgeTransferPolicy edge_policy_;
     std::optional<geometry::EditableMesh> before_;
     std::optional<geometry::EditableMesh> after_;
     std::optional<geometry::TopologyEditReceipt> receipt_;
@@ -699,7 +729,8 @@ public:
     InsetSelectedFaceCommand(
         const SelectionState& selection,
         geometry::EditableMesh& mesh,
-        double distance);
+        double distance,
+        geometry::InsetEdgeTransferPolicy edge_policy = geometry::InsetEdgeTransferPolicy::refuse);
 
     [[nodiscard]] core::Result<void> execute() override;
     [[nodiscard]] core::Result<void> undo() override;
@@ -709,7 +740,12 @@ private:
     const SelectionState* selection_;
     geometry::EditableMesh* mesh_;
     double distance_;
+    geometry::InsetEdgeTransferPolicy edge_policy_;
     CommandCheckpointPtr<InsetFaceCommand> delegate_;
+    // Direct mesh batches use staged snapshots; project edits use persistent patches.
+    std::optional<geometry::EditableMesh> batch_before_;
+    std::optional<geometry::EditableMesh> batch_after_;
+    std::optional<core::Revision> batch_current_revision_;
 };
 
 class InsetProjectSelectedFaceCommand final : public CheckpointableEditorCommand<InsetProjectSelectedFaceCommand> {
@@ -718,7 +754,8 @@ public:
         ProjectCommandAdmission admission,
         project::ProjectDocument& document,
         const SelectionState& selection,
-        double distance);
+        double distance,
+        geometry::InsetEdgeTransferPolicy edge_policy = geometry::InsetEdgeTransferPolicy::refuse);
 
     [[nodiscard]] core::Result<void> execute() override;
     [[nodiscard]] core::Result<void> undo() override;
@@ -733,6 +770,7 @@ private:
     project::ProjectDocument* document_;
     const SelectionState* selection_;
     double distance_;
+    geometry::InsetEdgeTransferPolicy edge_policy_;
     struct AppliedMeshEdit {
         std::uint64_t mesh_asset = 0U;
         geometry::FaceInsetPatch patch;
@@ -852,7 +890,8 @@ public:
         ProjectCommandAdmission admission,
         project::ProjectDocument& document,
         const SelectionState& selection,
-        bool remove_orphaned_vertices);
+        bool remove_orphaned_vertices,
+        bool preserve_surviving_attributes = false);
 
     [[nodiscard]] core::Result<void> execute() override;
     [[nodiscard]] core::Result<void> undo() override;
@@ -876,6 +915,7 @@ private:
     project::ProjectDocument* document_;
     const SelectionState* selection_;
     bool remove_orphaned_vertices_;
+    bool preserve_surviving_attributes_;
     std::vector<AppliedMeshEdit> edits_;
 };
 
@@ -915,6 +955,11 @@ private:
     geometry::EditableMesh* mesh_;
     double factor_;
     CommandCheckpointPtr<SplitEdgeCommand> delegate_;
+    // A direct, non-project batch is staged on a copy; durable project edits
+    // use SplitProjectSelectedEdgeCommand's revision-bound patch chain.
+    std::optional<geometry::EditableMesh> batch_before_;
+    std::optional<geometry::EditableMesh> batch_after_;
+    std::optional<core::Revision> batch_current_revision_;
 };
 
 class SplitProjectSelectedEdgeCommand final : public CheckpointableEditorCommand<SplitProjectSelectedEdgeCommand> {
@@ -956,7 +1001,8 @@ public:
         geometry::EditableMesh& mesh,
         geometry::EdgeId edge,
         double width,
-        std::uint32_t segments);
+        std::uint32_t segments,
+        double profile = 0.5);
 
     [[nodiscard]] core::Result<void> execute() override;
     [[nodiscard]] core::Result<void> undo() override;
@@ -967,6 +1013,7 @@ private:
     geometry::EdgeId edge_;
     double width_;
     std::uint32_t segments_;
+    double profile_;
     std::optional<geometry::EditableMesh> before_;
     std::optional<geometry::EditableMesh> after_;
     std::optional<geometry::TopologyEditReceipt> receipt_;
@@ -978,7 +1025,8 @@ public:
         const SelectionState& selection,
         geometry::EditableMesh& mesh,
         double width,
-        std::uint32_t segments);
+        std::uint32_t segments,
+        double profile = 0.5);
 
     [[nodiscard]] core::Result<void> execute() override;
     [[nodiscard]] core::Result<void> undo() override;
@@ -989,7 +1037,11 @@ private:
     geometry::EditableMesh* mesh_;
     double width_;
     std::uint32_t segments_;
+    double profile_;
     CommandCheckpointPtr<BevelEdgeCommand> delegate_;
+    std::optional<geometry::EditableMesh> batch_before_;
+    std::optional<geometry::EditableMesh> batch_after_;
+    std::optional<core::Revision> batch_current_revision_;
 };
 
 class BevelProjectSelectedEdgeCommand final : public CheckpointableEditorCommand<BevelProjectSelectedEdgeCommand> {
@@ -999,7 +1051,11 @@ public:
         project::ProjectDocument& document,
         const SelectionState& selection,
         double width,
-        std::uint32_t segments);
+        std::uint32_t segments,
+        double profile = 0.5,
+        bool close_ends = false,
+        std::optional<std::uint32_t> material_region = std::nullopt,
+        bool isolate_strip_uv = false);
 
     [[nodiscard]] core::Result<void> execute() override;
     [[nodiscard]] core::Result<void> undo() override;
@@ -1024,6 +1080,10 @@ private:
     const SelectionState* selection_;
     double width_;
     std::uint32_t segments_;
+    double profile_;
+    bool close_ends_;
+    std::optional<std::uint32_t> material_region_;
+    bool isolate_strip_uv_;
     std::vector<AppliedMeshEdit> edits_;
 };
 
@@ -1033,7 +1093,8 @@ public:
         geometry::EditableMesh& mesh,
         geometry::VertexId vertex,
         double width,
-        std::uint32_t segments);
+        std::uint32_t segments,
+        double profile = 0.5);
 
     [[nodiscard]] core::Result<void> execute() override;
     [[nodiscard]] core::Result<void> undo() override;
@@ -1044,6 +1105,7 @@ private:
     geometry::VertexId vertex_;
     double width_;
     std::uint32_t segments_;
+    double profile_;
     std::optional<geometry::EditableMesh> before_;
     std::optional<geometry::EditableMesh> after_;
     std::optional<geometry::TopologyEditReceipt> receipt_;
@@ -1055,7 +1117,8 @@ public:
         const SelectionState& selection,
         geometry::EditableMesh& mesh,
         double width,
-        std::uint32_t segments);
+        std::uint32_t segments,
+        double profile = 0.5);
 
     [[nodiscard]] core::Result<void> execute() override;
     [[nodiscard]] core::Result<void> undo() override;
@@ -1066,7 +1129,11 @@ private:
     geometry::EditableMesh* mesh_;
     double width_;
     std::uint32_t segments_;
+    double profile_;
     CommandCheckpointPtr<BevelVertexCommand> delegate_;
+    std::optional<geometry::EditableMesh> batch_before_;
+    std::optional<geometry::EditableMesh> batch_after_;
+    std::optional<core::Revision> batch_current_revision_;
 };
 
 class BevelProjectSelectedVertexCommand final : public CheckpointableEditorCommand<BevelProjectSelectedVertexCommand> {
@@ -1076,7 +1143,9 @@ public:
         project::ProjectDocument& document,
         const SelectionState& selection,
         double width,
-        std::uint32_t segments);
+        std::uint32_t segments,
+        double profile = 0.5,
+        bool fit_cap_plane = false);
 
     [[nodiscard]] core::Result<void> execute() override;
     [[nodiscard]] core::Result<void> undo() override;
@@ -1092,6 +1161,8 @@ private:
     const SelectionState* selection_;
     double width_;
     std::uint32_t segments_;
+    double profile_;
+    bool fit_cap_plane_;
     struct AppliedMeshEdit {
         std::uint64_t mesh_asset = 0U;
         std::vector<geometry::BevelVertexPatch> patches;
@@ -1213,7 +1284,8 @@ public:
     TriToQuadProjectSelectedFacesCommand(
         ProjectCommandAdmission admission,
         project::ProjectDocument& document,
-        const SelectionState& selection);
+        const SelectionState& selection,
+        std::optional<geometry::FaceId> second_triangle = std::nullopt);
 
     [[nodiscard]] core::Result<void> execute() override;
     [[nodiscard]] core::Result<void> undo() override;
@@ -1235,6 +1307,7 @@ private:
 
     project::ProjectDocument* document_;
     const SelectionState* selection_;
+    std::optional<geometry::FaceId> second_triangle_;
     std::vector<AppliedMeshEdit> edits_;
 };
 
@@ -1287,7 +1360,8 @@ public:
         project::ProjectDocument& document,
         const SelectionState& selection,
         geometry::VertexMergeMode mode = geometry::VertexMergeMode::target,
-        std::optional<double> merge_distance = std::nullopt);
+        std::optional<double> merge_distance = std::nullopt,
+        std::optional<geometry::VertexId> second_vertex = std::nullopt);
 
     [[nodiscard]] core::Result<void> execute() override;
     [[nodiscard]] core::Result<void> undo() override;
@@ -1305,6 +1379,7 @@ private:
     const SelectionState* selection_;
     geometry::VertexMergeMode mode_;
     std::optional<double> merge_distance_;
+    std::optional<geometry::VertexId> second_vertex_;
     struct AppliedMeshEdit {
         std::uint64_t mesh_asset = 0U;
         std::optional<geometry::MergeByDistancePatch> merge_by_distance_patch;
@@ -1427,8 +1502,11 @@ private:
 };
 
 // Creates a sibling scene object that references an existing mesh asset.
-// The offset is in the source parent's local space. No geometry or child
-// hierarchy is cloned; placement remains independently undoable.
+// The offset and optional rotation are in the source parent's local space.
+// No geometry or child hierarchy is cloned.
+[[nodiscard]] core::Transform mesh_instance_local_placement(core::Transform source,
+    core::Vec3d offset, const std::optional<core::Quaternion>& parent_rotation);
+
 class DuplicateProjectMeshInstanceCommand final : public CheckpointableEditorCommand<DuplicateProjectMeshInstanceCommand> {
 public:
     DuplicateProjectMeshInstanceCommand(
@@ -1436,7 +1514,8 @@ public:
         project::ProjectDocument& document,
         scene::ObjectId source,
         std::string object_name,
-        core::Vec3d local_translation_offset);
+        core::Vec3d local_translation_offset,
+        std::optional<core::Quaternion> parent_rotation = std::nullopt);
 
     [[nodiscard]] core::Result<void> execute() override;
     [[nodiscard]] core::Result<void> undo() override;
@@ -1454,6 +1533,7 @@ private:
     scene::ObjectId source_;
     std::string object_name_;
     core::Vec3d local_translation_offset_;
+    std::optional<core::Quaternion> parent_rotation_;
     std::optional<scene::SceneObject> object_;
     std::optional<project::BiologicalProxyInstanceReceipt> biological_proxy_receipt_;
     std::optional<project::ObjectAgingLayer> aging_layer_;
@@ -1465,22 +1545,24 @@ inline constexpr double kMaxMeshInstanceBatchOffsetMagnitude = 1.0e9;
 struct MeshInstanceBatchInstance {
     std::string object_name;
     core::Vec3d local_translation_offset;
+    std::optional<core::Quaternion> parent_rotation{};
 };
 
-// Duplicates one visible, unlocked, parentless root mesh object into a
-// bounded batch of new root-level instances that all reference the source
-// mesh asset. Every placement carries an explicit finite local translation
-// offset inside the bounded authoring extent. All entries are validated
-// before the first mutation, and a mid-batch failure reverses the instances
-// already admitted, so the command commits atomically and journals through
-// the same undo/redo path as the single-instance duplicate command.
+[[nodiscard]] core::Result<void> validate_mesh_instance_array_positions(
+    core::Vec3d origin, std::span<const MeshInstanceBatchInstance> instances);
+
+// Creates a bounded batch of shared-mesh instances. Existing callers admit
+// root placement. A reviewed array can place siblings in the same visible,
+// unlocked hierarchy, with offsets measured in the parent's local frame.
+// A failed commit, undo, or redo restores the document at entry.
 class DuplicateProjectMeshInstanceBatchCommand final : public CheckpointableEditorCommand<DuplicateProjectMeshInstanceBatchCommand> {
 public:
     DuplicateProjectMeshInstanceBatchCommand(
         ProjectCommandAdmission admission,
         project::ProjectDocument& document,
         scene::ObjectId source,
-        std::vector<MeshInstanceBatchInstance> instances);
+        std::vector<MeshInstanceBatchInstance> instances,
+        bool allow_parented_source = false);
 
     [[nodiscard]] core::Result<void> execute() override;
     [[nodiscard]] core::Result<void> undo() override;
@@ -1497,6 +1579,7 @@ private:
     ProjectCommandAdmission admission_;
     scene::ObjectId source_;
     std::vector<MeshInstanceBatchInstance> instances_;
+    bool allow_parented_source_;
     std::vector<CommandCheckpointPtr<DuplicateProjectMeshInstanceCommand>> delegates_;
 };
 

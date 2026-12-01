@@ -926,6 +926,62 @@ core::Result<void> SelectionState::select_face(
     return core::Result<void>::success();
 }
 
+core::Result<void> SelectionState::replace_edges(
+    const scene::Scene& scene,
+    scene::ObjectId object,
+    const geometry::EditableMesh& mesh,
+    const std::vector<geometry::EdgeId>& edges) {
+    if (edges.empty()) {
+        return core::Result<void>::failure(invalid("edge batch selection cannot be empty"));
+    }
+    if (!scene.find(object)) {
+        return core::Result<void>::failure(missing("cannot select edges on a missing object"));
+    }
+    std::set<geometry::EdgeId> replacement(edges.begin(), edges.end());
+    if (replacement.size() != edges.size()) {
+        return core::Result<void>::failure(invalid("edge batch selection contains duplicate identities"));
+    }
+    for (const geometry::EdgeId edge : replacement) {
+        if (!mesh.find_edge(edge)) {
+            return core::Result<void>::failure(missing("cannot select a missing mesh edge"));
+        }
+    }
+    if (auto result = prepare_component_selection(
+            SelectionMode::edge, object, mesh, SelectionOperation::replace); !result) {
+        return result;
+    }
+    edges_.swap(replacement);
+    return core::Result<void>::success();
+}
+
+core::Result<void> SelectionState::replace_faces(
+    const scene::Scene& scene,
+    scene::ObjectId object,
+    const geometry::EditableMesh& mesh,
+    const std::vector<geometry::FaceId>& faces) {
+    if (faces.empty()) {
+        return core::Result<void>::failure(invalid("face batch selection cannot be empty"));
+    }
+    if (!scene.find(object)) {
+        return core::Result<void>::failure(missing("cannot select faces on a missing object"));
+    }
+    std::set<geometry::FaceId> replacement(faces.begin(), faces.end());
+    if (replacement.size() != faces.size()) {
+        return core::Result<void>::failure(invalid("face batch selection contains duplicate identities"));
+    }
+    for (const geometry::FaceId face : replacement) {
+        if (!mesh.find_face(face)) {
+            return core::Result<void>::failure(missing("cannot select a missing mesh face"));
+        }
+    }
+    if (auto result = prepare_component_selection(
+            SelectionMode::face, object, mesh, SelectionOperation::replace); !result) {
+        return result;
+    }
+    faces_.swap(replacement);
+    return core::Result<void>::success();
+}
+
 core::Result<void> SelectionState::validate(
     const scene::Scene& scene,
     const geometry::EditableMesh* mesh) const {

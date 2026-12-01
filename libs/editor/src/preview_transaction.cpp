@@ -1,4 +1,5 @@
 #include <carto/editor/preview_transaction.hpp>
+#include <carto/editor/command_bus.hpp>
 
 #include <algorithm>
 #include <cmath>
@@ -30,21 +31,89 @@ bool valid_kind(PreviewKind kind) noexcept {
         kind == PreviewKind::poke_face ||
         kind == PreviewKind::set_material_region_assignment ||
         kind == PreviewKind::generate_unique_lightmap_uv || kind == PreviewKind::slide_vertex ||
-        kind == PreviewKind::split_edge || kind == PreviewKind::bevel_edge;
+        kind == PreviewKind::split_edge || kind == PreviewKind::bevel_edge ||
+        kind == PreviewKind::loop_cut || kind == PreviewKind::knife_cut ||
+        kind == PreviewKind::bevel_vertex || kind == PreviewKind::dissolve_edge ||
+        kind == PreviewKind::tri_to_quad || kind == PreviewKind::remove_face ||
+        kind == PreviewKind::set_edge_sharp || kind == PreviewKind::merge_vertices ||
+        kind == PreviewKind::merge_by_distance || kind == PreviewKind::set_face_normal;
 }
 
 } // namespace
 
-core::Result<void> PreviewParameters::validate(PreviewKind kind) const {
+core::Result<void> PreviewParameters::validate(PreviewKind kind, bool use_selected_components) const {
     if (!valid_kind(kind)) {
         return core::Result<void>::failure(invalid("preview kind is invalid"));
     }
-    if (kind != PreviewKind::slide_vertex && kind != PreviewKind::split_edge &&
-        (factor.has_value() || support_edge.has_value())) {
-        return core::Result<void>::failure(invalid("non-slide preview contains slide parameters"));
+    if (inset_edge_policy.has_value() &&
+        (kind != PreviewKind::inset_face ||
+         (*inset_edge_policy != geometry::InsetEdgeTransferPolicy::refuse &&
+          *inset_edge_policy != geometry::InsetEdgeTransferPolicy::uniform_boundary &&
+          *inset_edge_policy != geometry::InsetEdgeTransferPolicy::boundary_ring_spokes_default))) {
+        return core::Result<void>::failure(invalid("inset edge policy is invalid for this preview"));
     }
-    if (kind != PreviewKind::bevel_edge && segments.has_value()) {
-        return core::Result<void>::failure(invalid("non-bevel preview contains segment parameters"));
+    if (extrusion_attribute_policy.has_value() &&
+        (kind != PreviewKind::extrude_face ||
+         (*extrusion_attribute_policy != geometry::ExtrusionAttributePolicy::refuse &&
+          *extrusion_attribute_policy != geometry::ExtrusionAttributePolicy::cap_source_sides_default &&
+          *extrusion_attribute_policy != geometry::ExtrusionAttributePolicy::cap_source_sides_default_mark_seams &&
+          *extrusion_attribute_policy != geometry::ExtrusionAttributePolicy::cap_source_sides_project_uv_mark_seams))) {
+        return core::Result<void>::failure(invalid("extrusion attribute policy is invalid for this preview"));
+    }
+    if (extrusion_uv_scale.has_value() &&
+        (kind != PreviewKind::extrude_face || !extrusion_attribute_policy.has_value() ||
+         *extrusion_attribute_policy != geometry::ExtrusionAttributePolicy::cap_source_sides_project_uv_mark_seams ||
+         !std::isfinite(*extrusion_uv_scale) || *extrusion_uv_scale < geometry::kMinExtrusionUvScale ||
+         *extrusion_uv_scale > geometry::kMaxExtrusionUvScale)) {
+        return core::Result<void>::failure(invalid("extrusion UV scale is invalid for this preview"));
+    }
+    if ((kind != PreviewKind::slide_vertex && kind != PreviewKind::split_edge &&
+         kind != PreviewKind::loop_cut && factor.has_value()) ||
+        (kind != PreviewKind::slide_vertex && kind != PreviewKind::split_edge && support_edge.has_value())) {
+        return core::Result<void>::failure(invalid("preview kind cannot use the supplied edge parameters"));
+    }
+    const bool bevel = kind == PreviewKind::bevel_edge || kind == PreviewKind::bevel_vertex;
+    if (fit_vertex_bevel_cap && (kind != PreviewKind::bevel_vertex || bevel_profile.value_or(0.5) != 0.5)) {
+        return core::Result<void>::failure(invalid("a fitted cap is available for flat vertex bevel previews"));
+    }
+    if (close_edge_bevel_ends && kind != PreviewKind::bevel_edge) {
+        return core::Result<void>::failure(invalid("closed ends are available for edge bevel previews"));
+    }
+    if (bevel_material_region && (kind != PreviewKind::bevel_edge || !close_edge_bevel_ends)) {
+        return core::Result<void>::failure(invalid("a bevel material region requires closed ends"));
+    }
+    if (isolate_bevel_strip_uv && (kind != PreviewKind::bevel_edge || !close_edge_bevel_ends)) {
+        return core::Result<void>::failure(invalid("a separate bevel UV island requires closed ends"));
+    }
+    if (!bevel && (segments.has_value() || bevel_profile.has_value())) {
+        return core::Result<void>::failure(invalid("non-bevel preview contains bevel parameters"));
+    }
+    if (kind != PreviewKind::knife_cut && (knife_chord.has_value() || !knife_path.empty() || knife_interior_transfer)) {
+        return core::Result<void>::failure(invalid("non-knife preview contains knife parameters"));
+    }
+    if (knife_interior_transfer &&
+        *knife_interior_transfer != geometry::KnifeInteriorTransferPolicy::typed_defaults &&
+        *knife_interior_transfer != geometry::KnifeInteriorTransferPolicy::triangle_barycentric &&
+        *knife_interior_transfer != geometry::KnifeInteriorTransferPolicy::polygon_piecewise) {
+        return core::Result<void>::failure(invalid("knife interior transfer policy is invalid"));
+    }
+    if (kind != PreviewKind::tri_to_quad && second_triangle.has_value()) {
+        return core::Result<void>::failure(invalid("only triangle conversion accepts a second face ID"));
+    }
+    if (kind != PreviewKind::remove_face &&
+        (remove_orphaned_vertices.has_value() || preserve_face_deletion_attributes.has_value())) {
+        return core::Result<void>::failure(invalid("only face removal accepts an orphan cleanup choice"));
+    }
+    if (kind != PreviewKind::set_edge_sharp && edge_sharp.has_value()) {
+        return core::Result<void>::failure(invalid("only an edge sharp mark preview accepts a sharp state"));
+    }
+    if (kind != PreviewKind::set_face_normal && normal.has_value()) {
+        return core::Result<void>::failure(invalid("only a face normal preview accepts a normal direction"));
+    }
+    const bool vertex_merge = kind == PreviewKind::merge_vertices || kind == PreviewKind::merge_by_distance;
+    if ((!vertex_merge && second_vertex.has_value()) ||
+        (kind != PreviewKind::merge_vertices && (merge_at_center || selected_merge_mode))) {
+        return core::Result<void>::failure(invalid("vertex merge arguments require the matching preview kind"));
     }
     const bool has_material_parameters = material_region_id.has_value() ||
         material_id.has_value() || material_variant_id.has_value();
@@ -59,12 +128,107 @@ core::Result<void> PreviewParameters::validate(PreviewKind kind) const {
         return core::Result<void>::failure(invalid(
             "non-lightmap preview contains lightmap UV parameters"));
     }
-    if (kind == PreviewKind::bevel_edge) {
+    if (kind == PreviewKind::set_face_normal) {
+        const double length_squared = normal ? normal->length_squared() : 0.0;
+        if (!normal || !normal->finite() || !std::isfinite(length_squared) || length_squared <= 1e-24 ||
+            transform.has_value() || distance.has_value() || position.has_value()) {
+            return core::Result<void>::failure(invalid(
+                "face normal preview requires only a finite, nonzero mesh-local direction"));
+        }
+        return core::Result<void>::success();
+    }
+    if (vertex_merge) {
+        const bool valid_vertices = use_selected_components ? !second_vertex.has_value() : (second_vertex && *second_vertex);
+        if (!valid_vertices || transform.has_value() || position.has_value()) {
+            return core::Result<void>::failure(invalid("vertex merge requires selected vertices or an explicit second vertex"));
+        }
+        if (kind == PreviewKind::merge_vertices) {
+            const bool valid_mode = use_selected_components ? !merge_at_center && selected_merge_mode &&
+                (*selected_merge_mode == geometry::VertexMergeMode::target ||
+                 *selected_merge_mode == geometry::VertexMergeMode::center ||
+                 *selected_merge_mode == geometry::VertexMergeMode::last_selected)
+                : merge_at_center.has_value() && !selected_merge_mode;
+            if (!valid_mode || distance.has_value()) {
+                return core::Result<void>::failure(invalid("vertex merge requires one valid merge mode"));
+            }
+        } else if (!distance.has_value() || !std::isfinite(*distance) || *distance <= 0.0) {
+            return core::Result<void>::failure(invalid("merge-by-distance requires a finite positive mesh-local distance"));
+        }
+        return core::Result<void>::success();
+    }
+    if (kind == PreviewKind::knife_cut) {
+        if (!knife_path.empty()) {
+            if (knife_chord || transform || distance || position || knife_path.size() < 2U ||
+                knife_path.size() > geometry::KnifeCutPatch::kMaxPathPoints ||
+                !std::all_of(knife_path.begin(), knife_path.end(), [](const core::Vec3d& point) {
+                    return point.finite();
+                })) {
+                return core::Result<void>::failure(invalid(
+                    "knife stroke preview requires only a bounded finite mesh-local path"));
+            }
+            return core::Result<void>::success();
+        }
+        const auto interior_fraction = [](double fraction) {
+            return std::isfinite(fraction) && fraction > 0.0 && fraction < 1.0;
+        };
+        if (!knife_chord || !knife_chord->first_edge || !knife_chord->second_edge ||
+            knife_chord->first_edge == knife_chord->second_edge ||
+            !interior_fraction(knife_chord->first_fraction) ||
+            !interior_fraction(knife_chord->second_fraction) ||
+            transform.has_value() || distance.has_value() || position.has_value()) {
+            return core::Result<void>::failure(invalid(
+                "knife preview requires two distinct boundary edges with interior fractions"));
+        }
+        return core::Result<void>::success();
+    }
+    if (kind == PreviewKind::tri_to_quad) {
+        const bool valid_pair = use_selected_components ? !second_triangle.has_value()
+            : (second_triangle && *second_triangle);
+        if (!valid_pair ||
+            transform.has_value() || distance.has_value() || position.has_value()) {
+            return core::Result<void>::failure(invalid(
+                "triangle conversion requires two selected faces or one selected face and an explicit second face ID"));
+        }
+        return core::Result<void>::success();
+    }
+    if (kind == PreviewKind::remove_face) {
+        if (!remove_orphaned_vertices.has_value() ||
+            transform.has_value() || distance.has_value() || position.has_value()) {
+            return core::Result<void>::failure(invalid(
+                "face removal requires only an explicit orphan cleanup choice"));
+        }
+        return core::Result<void>::success();
+    }
+    if (kind == PreviewKind::set_edge_sharp) {
+        if (!edge_sharp.has_value() ||
+            transform.has_value() || distance.has_value() || position.has_value()) {
+            return core::Result<void>::failure(invalid(
+                "edge sharp mark preview requires only an explicit sharp state"));
+        }
+        return core::Result<void>::success();
+    }
+    if (kind == PreviewKind::loop_cut || kind == PreviewKind::dissolve_edge) {
+        if (transform.has_value() || distance.has_value() || position.has_value()) {
+            return core::Result<void>::failure(invalid(kind == PreviewKind::loop_cut
+                ? "loop cut accepts only an optional cut fraction"
+                : "edge dissolve has no adjustable parameters"));
+        }
+        if (factor.has_value() && (!std::isfinite(*factor) || *factor <= 0.0 || *factor >= 1.0)) {
+            return core::Result<void>::failure(invalid("loop cut fraction must be strictly between zero and one"));
+        }
+        return core::Result<void>::success();
+    }
+    if (bevel) {
         if (!distance.has_value() || !std::isfinite(*distance) || *distance <= 0.0 ||
-            segments != 1U || support_edge.has_value() || factor.has_value() ||
+            !segments || *segments < 1U || *segments > 64U ||
+            (!bevel_profile && *segments != 1U) ||
+            (bevel_profile && (!std::isfinite(*bevel_profile) || *bevel_profile < 0.0 ||
+                *bevel_profile > 1.0 || (kind == PreviewKind::bevel_vertex &&
+                    *segments == 1U && *bevel_profile != 0.5))) ||
+            support_edge.has_value() || factor.has_value() ||
             transform.has_value() || position.has_value()) {
             return core::Result<void>::failure(invalid(
-                "edge bevel requires only a finite positive distance and exactly one segment"));
+                "bevel requires a finite positive width, one to 64 segments, and a valid profile"));
         }
         return core::Result<void>::success();
     }
@@ -79,6 +243,7 @@ core::Result<void> PreviewParameters::validate(PreviewKind kind) const {
     if (kind == PreviewKind::slide_vertex) {
         if (!factor.has_value() || !std::isfinite(*factor) || *factor <= 0.0 || *factor >= 1.0 ||
             (support_edge.has_value() && support_edge->value == 0U) ||
+            (use_selected_components && support_edge.has_value()) ||
             transform.has_value() || distance.has_value() || position.has_value()) {
             return core::Result<void>::failure(invalid(
                 "vertex slide requires only a finite factor strictly between zero and one and an optional non-zero support edge"));
@@ -183,25 +348,126 @@ core::Result<AuthoringPreview> AuthoringPreview::begin(
         return core::Result<AuthoringPreview>::failure(invalid(
             "object operation preview requires exactly one selected object"));
     }
-    if ((kind == PreviewKind::extrude_face || kind == PreviewKind::inset_face ||
-         kind == PreviewKind::poke_face) &&
+    if (kind == PreviewKind::knife_cut &&
         (context.selection_mode != SelectionMode::face || context.faces.size() != 1U ||
          !context.component_object.has_value())) {
             return core::Result<AuthoringPreview>::failure(invalid(
             "face operation preview requires exactly one object-bound selected face"));
     }
-    if ((kind == PreviewKind::set_vertex_position || kind == PreviewKind::slide_vertex) &&
-        (context.selection_mode != SelectionMode::vertex || context.vertices.size() != 1U ||
-         !context.component_object.has_value())) {
-        return core::Result<AuthoringPreview>::failure(invalid(
-            "vertex position preview requires exactly one object-bound selected vertex"));
+    if (kind == PreviewKind::set_face_normal) {
+        if (context.selection_mode != SelectionMode::face || context.component_groups.empty()) {
+            return core::Result<AuthoringPreview>::failure(invalid("normal preview requires object-bound faces"));
+        }
+        std::size_t remaining = kMaxFaceNormalBatchFaces;
+        for (const auto& group : context.component_groups) {
+            if (group.faces.size() > remaining) {
+                return core::Result<AuthoringPreview>::failure(invalid("normal preview exceeds its selected face limit"));
+            }
+            remaining -= group.faces.size();
+        }
+    }
+    if (kind == PreviewKind::remove_face || kind == PreviewKind::poke_face ||
+        kind == PreviewKind::inset_face || kind == PreviewKind::extrude_face) {
+        std::size_t remaining = kMaxSelectedFacesPerDeletion;
+        if (context.selection_mode != SelectionMode::face || context.component_groups.empty()) {
+            return core::Result<AuthoringPreview>::failure(invalid(
+                "face preview requires object-bound selected faces"));
+        }
+        for (const auto& group : context.component_groups) {
+            if (group.faces.empty() || group.faces.size() > remaining) {
+                return core::Result<AuthoringPreview>::failure(invalid(
+                    "face preview exceeds the selected-face batch limit"));
+            }
+            remaining -= group.faces.size();
+        }
+    }
+    if (kind == PreviewKind::tri_to_quad) {
+        const auto& groups = context.component_groups;
+        if (context.selection_mode != SelectionMode::face || groups.empty() || groups.size() > kMaxTrianglePreviewPairs ||
+            std::any_of(groups.begin(), groups.end(), [&groups](const auto& group) {
+                return group.faces.size() != 2U && !(groups.size() == 1U && group.faces.size() == 1U);
+            })) {
+            return core::Result<AuthoringPreview>::failure(invalid(
+                "triangle preview needs one explicit partner or exactly two selected faces per owner"));
+        }
+    }
+    if (kind == PreviewKind::set_vertex_position) {
+        const auto& groups = context.component_groups;
+        if (context.selection_mode != SelectionMode::vertex || groups.empty() ||
+            groups.size() > kMaxVertexPositionPreviewOwners ||
+            std::any_of(groups.begin(), groups.end(), [](const auto& group) { return group.vertices.size() != 1U; })) {
+            return core::Result<AuthoringPreview>::failure(invalid(
+                "vertex position preview requires exactly one vertex per selected mesh owner"));
+        }
+    }
+    if (kind == PreviewKind::slide_vertex) {
+        if (context.selection_mode != SelectionMode::vertex || context.component_groups.empty()) {
+            return core::Result<AuthoringPreview>::failure(invalid("vertex slide preview requires object-bound vertices"));
+        }
+        std::size_t remaining = kMaxSelectedVerticesPerSlide;
+        for (const auto& group : context.component_groups) {
+            if (group.vertices.empty() || group.vertices.size() > remaining) {
+                return core::Result<AuthoringPreview>::failure(invalid("vertex slide preview exceeds its selected vertex limit"));
+            }
+            remaining -= group.vertices.size();
+        }
+    }
+    if (kind == PreviewKind::merge_vertices || kind == PreviewKind::merge_by_distance) {
+        const auto& groups = context.component_groups;
+        if (context.selection_mode != SelectionMode::vertex || groups.empty()) {
+            return core::Result<AuthoringPreview>::failure(invalid(
+                "merge preview requires object-bound vertices"));
+        }
+        const auto minimum = groups.size() > 1U ? 2U : 1U;
+        const auto maximum = kind == PreviewKind::merge_vertices ? 2U : geometry::MergeByDistancePatch::kMaxCandidates;
+        for (const auto& group : groups) {
+            if (group.vertices.size() < minimum || group.vertices.size() > maximum) {
+                return core::Result<AuthoringPreview>::failure(invalid(
+                    "merge preview requires a valid vertex selection on every owner"));
+            }
+        }
     }
 
-    if ((kind == PreviewKind::split_edge || kind == PreviewKind::bevel_edge) &&
-        (context.selection_mode != SelectionMode::edge || context.edges.size() != 1U ||
-         !context.component_object.has_value())) {
+    if (kind == PreviewKind::split_edge || kind == PreviewKind::dissolve_edge || kind == PreviewKind::set_edge_sharp) {
+        if (context.selection_mode != SelectionMode::edge || context.component_groups.empty()) {
+            return core::Result<AuthoringPreview>::failure(invalid(
+                "edge edit preview requires object-bound edges"));
+        }
+        std::size_t remaining = kMaxDissolvePreviewEdges;
+        if (kind == PreviewKind::split_edge) remaining = kMaxSelectedEdgesPerSplit;
+        if (kind == PreviewKind::set_edge_sharp) remaining = kMaxEdgeSharpBatchEdges;
+        for (const auto& group : context.component_groups) {
+            if (group.edges.size() > remaining) {
+                return core::Result<AuthoringPreview>::failure(invalid(
+                    "edge edit preview exceeds its selected-edge limit"));
+            }
+            remaining -= group.edges.size();
+        }
+    }
+    if (kind == PreviewKind::bevel_edge || kind == PreviewKind::bevel_vertex) {
+        const bool edge = kind == PreviewKind::bevel_edge;
+        const auto mode = edge ? SelectionMode::edge : SelectionMode::vertex;
+        std::size_t remaining = edge ? kMaxSelectedEdgesPerBevel : kMaxSelectedVerticesPerBevel;
+        if (context.selection_mode != mode || context.component_groups.empty()) {
+            return core::Result<AuthoringPreview>::failure(invalid(
+                "bevel preview requires object-bound edges or vertices in the matching selection mode"));
+        }
+        for (const auto& group : context.component_groups) {
+            const auto count = edge ? group.edges.size() : group.vertices.size();
+            if (count == 0U || count > remaining) {
+                return core::Result<AuthoringPreview>::failure(invalid(
+                    "bevel preview exceeds its component limit or has an empty group"));
+            }
+            remaining -= count;
+        }
+    }
+    if (kind == PreviewKind::loop_cut &&
+        (context.selection_mode != SelectionMode::edge || context.component_groups.empty() ||
+         context.component_groups.size() > kMaxLoopCutPreviewRingEdges ||
+         std::any_of(context.component_groups.begin(), context.component_groups.end(),
+             [](const auto& group) { return group.edges.size() != 1U; }))) {
         return core::Result<AuthoringPreview>::failure(invalid(
-            "edge preview requires exactly one object-bound selected edge"));
+            "loop cut preview requires one seed edge per selected mesh owner"));
     }
 
     AuthoringPreview preview;
@@ -218,7 +484,10 @@ core::Result<PreviewSnapshot> AuthoringPreview::update(
         return core::Result<PreviewSnapshot>::failure(
             invalid_state("authoring preview is no longer active"));
     }
-    if (auto result = parameters.validate(kind_); !result) {
+    const bool use_selected_components = context_.faces.size() == 2U || context_.vertices.size() > 1U ||
+        ((kind_ == PreviewKind::merge_vertices || kind_ == PreviewKind::tri_to_quad || kind_ == PreviewKind::slide_vertex) &&
+            context_.component_groups.size() > 1U);
+    if (auto result = parameters.validate(kind_, use_selected_components); !result) {
         return core::Result<PreviewSnapshot>::failure(result.error().with_context(
             "authoring preview update"));
     }
@@ -239,7 +508,10 @@ core::Result<void> AuthoringPreview::validate_commit(core::Revision current_revi
     if (auto result = context_.validate(); !result) {
         return result;
     }
-    return parameters_.validate(kind_);
+    const bool use_selected_components = context_.faces.size() == 2U || context_.vertices.size() > 1U ||
+        ((kind_ == PreviewKind::merge_vertices || kind_ == PreviewKind::tri_to_quad || kind_ == PreviewKind::slide_vertex) &&
+            context_.component_groups.size() > 1U);
+    return parameters_.validate(kind_, use_selected_components);
 }
 
 void AuthoringPreview::cancel() noexcept {

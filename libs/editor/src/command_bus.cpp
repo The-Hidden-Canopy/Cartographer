@@ -6,6 +6,7 @@
 #include <limits>
 #include <map>
 #include <set>
+#include <tuple>
 #include <utility>
 
 namespace carto::editor {
@@ -168,6 +169,13 @@ void CommandBus::commit_durable_history() noexcept {
 void CommandBus::abort_durable_history() noexcept {
     pending_command_.reset();
     pending_history_ = PendingHistory::none;
+}
+
+std::set<assets::Sha256Digest> CommandBus::retained_evaluation_graph_digests() const {
+    std::set<assets::Sha256Digest> retained;
+    for (const auto& command : undo_stack_) command->retain_evaluation_graph_digests(retained);
+    for (const auto& command : redo_stack_) command->retain_evaluation_graph_digests(retained);
+    return retained;
 }
 
 void CommandBus::clear_history() noexcept {
@@ -380,6 +388,12 @@ ReplaceProjectDocumentCommand::ReplaceProjectDocumentCommand(
       after_(std::move(candidate)),
       label_(std::move(label)),
       expected_project_revision_(document.revision()) {}
+
+void ReplaceProjectDocumentCommand::retain_evaluation_graph_digests(
+    std::set<assets::Sha256Digest>& output) const {
+    if (const auto& digest = before_.evaluation_graph_digest()) output.insert(*digest);
+    if (const auto& digest = after_.evaluation_graph_digest()) output.insert(*digest);
+}
 
 bool ReplaceProjectDocumentCommand::matches_snapshot_ignoring_revision(
     const project::ProjectDocument& expected) const {
@@ -1706,6 +1720,61 @@ SlideProjectSelectedVertexCommand::SlideProjectSelectedVertexCommand(
       requested_support_edge_(support_edge),
       factor_(factor) {}
 
+core::Result<PreparedVertexSlide> prepare_vertex_slide(
+    const geometry::EditableMesh& before, std::vector<geometry::VertexId> vertices,
+    std::optional<geometry::EdgeId> requested_support, double factor) {
+    using Result = core::Result<PreparedVertexSlide>;
+    if (vertices.empty() || vertices.size() > kMaxSelectedVerticesPerSlide ||
+        (vertices.size() > 1U && requested_support)) {
+        return Result::failure(core::Diagnostic(core::ErrorCode::invalid_argument,
+            "vertex sliding requires a bounded selection and automatic support for a batch"));
+    }
+    std::sort(vertices.begin(), vertices.end());
+    const std::set<geometry::VertexId> selected(vertices.begin(), vertices.end());
+    if (selected.size() != vertices.size()) {
+        return Result::failure(core::Diagnostic(core::ErrorCode::invalid_argument,
+            "vertex sliding requires distinct selected vertices"));
+    }
+    const auto topology = before.topology();
+    if (!topology) return Result::failure(topology.error());
+    auto after = before;
+    PreparedVertexSlide staged{geometry::MeshPatch{before.revision(), {}}, {}};
+    staged.patch.vertex_changes.reserve(vertices.size());
+    staged.supports.reserve(vertices.size());
+    for (const auto vertex : vertices) {
+        auto support = requested_support;
+        if (!support) {
+            std::optional<geometry::EdgeId> fallback;
+            for (const auto& edge : topology.value().edges) {
+                if (edge.first != vertex && edge.second != vertex) continue;
+                if (!fallback || edge.id < *fallback) fallback = edge.id;
+                const auto other = edge.first == vertex ? edge.second : edge.first;
+                if (!selected.contains(other) && (!support || edge.id < *support)) support = edge.id;
+            }
+            if (!support) support = fallback;
+        }
+        if (!support) {
+            return Result::failure(core::Diagnostic(core::ErrorCode::not_found,
+                "project vertex sliding requires an incident support edge for every selected vertex"));
+        }
+        if (const auto moved = after.slide_vertex(vertex, *support, factor); !moved) {
+            return Result::failure(moved.error());
+        }
+        const auto* source = before.find_vertex(vertex);
+        const auto* destination = after.find_vertex(vertex);
+        if (source == nullptr || destination == nullptr) {
+            return Result::failure(core::Diagnostic(core::ErrorCode::stale_data,
+                "project vertex slide lost a selected vertex while staging its patch"));
+        }
+        if (source->position.x == destination->position.x && source->position.y == destination->position.y &&
+            source->position.z == destination->position.z) continue;
+        staged.patch.vertex_changes.push_back({vertex, source->position, destination->position});
+        staged.supports.push_back(*support);
+    }
+    if (const auto valid = staged.patch.validate(); !valid) return Result::failure(valid.error());
+    return Result::success(std::move(staged));
+}
+
 core::Result<void> SlideProjectSelectedVertexCommand::execute() {
     if (!document_ || !selection_) {
         return core::Result<void>::failure(core::Diagnostic(
@@ -1748,7 +1817,7 @@ core::Result<void> SlideProjectSelectedVertexCommand::execute() {
     }
     std::size_t selected_vertex_count = 0U;
     for (const ComponentSelectionGroup& group : groups) {
-        if (group.vertices.size() > 64U - selected_vertex_count) {
+        if (group.vertices.size() > kMaxSelectedVerticesPerSlide - selected_vertex_count) {
             return core::Result<void>::failure(core::Diagnostic(
                 core::ErrorCode::invalid_argument,
                 "project vertex sliding is limited to 64 selected vertices"));
@@ -1823,60 +1892,9 @@ core::Result<void> SlideProjectSelectedVertexCommand::execute() {
                 "selected vertex slide owner references a missing mesh"));
         }
         geometry::EditableMesh before = mesh->second;
-        geometry::EditableMesh after = before;
-        auto selected_vertices = group.vertices;
-        std::sort(selected_vertices.begin(), selected_vertices.end());
-        const std::set<geometry::VertexId> selected_in_owner(
-            selected_vertices.begin(), selected_vertices.end());
-        const auto topology = before.topology();
-        if (!topology) return core::Result<void>::failure(topology.error());
-        for (const geometry::VertexId vertex : selected_vertices) {
-            std::optional<geometry::EdgeId> preferred_support;
-            std::optional<geometry::EdgeId> fallback_support;
-            for (const auto& edge : topology.value().edges) {
-                if (edge.first != vertex && edge.second != vertex) continue;
-                if (!fallback_support.has_value() || edge.id < *fallback_support) {
-                    fallback_support = edge.id;
-                }
-                const geometry::VertexId other = edge.first == vertex ? edge.second : edge.first;
-                if (!selected_in_owner.contains(other) &&
-                    (!preferred_support.has_value() || edge.id < *preferred_support)) {
-                    preferred_support = edge.id;
-                }
-            }
-            const auto support_edge = requested_support_edge_.has_value()
-                ? requested_support_edge_
-                : (preferred_support.has_value() ? preferred_support : fallback_support);
-            if (!support_edge.has_value()) {
-                return core::Result<void>::failure(core::Diagnostic(
-                    core::ErrorCode::not_found,
-                    "project vertex sliding requires an incident support edge for every selected vertex"));
-            }
-            if (auto result = after.slide_vertex(vertex, *support_edge, factor_); !result) {
-                return result;
-            }
-        }
-        geometry::MeshPatch patch{before.revision(), {}};
-        patch.vertex_changes.reserve(selected_vertices.size());
-        for (const geometry::VertexId vertex : selected_vertices) {
-            const auto* source = before.find_vertex(vertex);
-            const auto* target = after.find_vertex(vertex);
-            if (!source || !target) {
-                return core::Result<void>::failure(core::Diagnostic(
-                    core::ErrorCode::stale_data,
-                    "project vertex slide lost a selected vertex while staging its patch"));
-            }
-            if (source->position.x == target->position.x &&
-                source->position.y == target->position.y &&
-                source->position.z == target->position.z) {
-                continue;
-            }
-            patch.vertex_changes.push_back(geometry::VertexChange{
-                vertex, source->position, target->position});
-        }
-        if (auto result = patch.validate(); !result) {
-            return core::Result<void>::failure(result.error());
-        }
+        auto prepared = prepare_vertex_slide(before, group.vertices, requested_support_edge_, factor_);
+        if (!prepared) return core::Result<void>::failure(prepared.error());
+        auto patch = std::move(prepared.value().patch);
         auto replaced = candidate.apply_mesh_patch(mesh_asset, patch);
         if (!replaced) return core::Result<void>::failure(replaced.error());
         staged_edits.push_back(AppliedMeshEdit{
@@ -1923,8 +1941,8 @@ core::Result<void> SlideProjectSelectedVertexCommand::undo() {
 ExtrudeFaceCommand::ExtrudeFaceCommand(
     geometry::EditableMesh& mesh,
     geometry::FaceId face,
-    double distance)
-    : mesh_(&mesh), face_(face), distance_(distance) {}
+    double distance, geometry::ExtrusionAttributePolicy policy, double uv_scale)
+    : mesh_(&mesh), face_(face), distance_(distance), attribute_policy_(policy), uv_scale_(uv_scale) {}
 
 core::Result<void> ExtrudeFaceCommand::execute() {
     if (!mesh_) {
@@ -1941,8 +1959,8 @@ core::Result<void> ExtrudeFaceCommand::execute() {
     }
 
     const geometry::EditableMesh before = *mesh_;
-    if (auto result = mesh_->extrude_face(face_, distance_); !result) {
-        return result;
+    if (auto result = mesh_attributes::extrude_face_with_attribute_transfer(*mesh_, face_, distance_, attribute_policy_, uv_scale_); !result) {
+        return core::Result<void>::failure(result.error());
     }
     before_ = before;
     after_ = *mesh_;
@@ -1961,8 +1979,8 @@ core::Result<void> ExtrudeFaceCommand::undo() {
 ExtrudeSelectedFaceCommand::ExtrudeSelectedFaceCommand(
     const SelectionState& selection,
     geometry::EditableMesh& mesh,
-    double distance)
-    : selection_(&selection), mesh_(&mesh), distance_(distance) {}
+    double distance, geometry::ExtrusionAttributePolicy policy, double uv_scale)
+    : selection_(&selection), mesh_(&mesh), distance_(distance), attribute_policy_(policy), uv_scale_(uv_scale) {}
 
 core::Result<void> ExtrudeSelectedFaceCommand::execute() {
     if (!selection_ || !mesh_) {
@@ -1987,8 +2005,8 @@ core::Result<void> ExtrudeSelectedFaceCommand::execute() {
         }
         geometry::EditableMesh candidate = *mesh_;
         for (const geometry::FaceId face : faces) {
-            if (auto result = candidate.extrude_face(face, distance_); !result) {
-                return result;
+            if (auto result = mesh_attributes::extrude_face_with_attribute_transfer(candidate, face, distance_, attribute_policy_, uv_scale_); !result) {
+                return core::Result<void>::failure(result.error());
             }
         }
         if (auto result = candidate.validate(); !result) return result;
@@ -2019,8 +2037,8 @@ ExtrudeProjectSelectedFaceCommand::ExtrudeProjectSelectedFaceCommand(
     ProjectCommandAdmission,
     project::ProjectDocument& document,
     const SelectionState& selection,
-    double distance)
-    : document_(&document), selection_(&selection), distance_(distance) {}
+    double distance, geometry::ExtrusionAttributePolicy policy, double uv_scale)
+    : document_(&document), selection_(&selection), distance_(distance), attribute_policy_(policy), uv_scale_(uv_scale) {}
 
 core::Result<void> ExtrudeProjectSelectedFaceCommand::execute() {
     if (!document_ || !selection_) {
@@ -2153,7 +2171,7 @@ core::Result<void> ExtrudeProjectSelectedFaceCommand::execute() {
         geometry::TopologyEditReceipt last_receipt;
         for (const geometry::FaceId face : group.faces) {
             const geometry::FaceExtrusionPatch patch{
-                current_mesh_revision, face, distance_};
+                current_mesh_revision, face, distance_, attribute_policy_, uv_scale_};
             auto replaced = candidate.apply_face_extrusion_patch(mesh_asset, patch);
             if (!replaced) return core::Result<void>::failure(replaced.error());
             const auto& receipts = candidate.topology_receipts();
@@ -2215,8 +2233,9 @@ core::Result<void> ExtrudeProjectSelectedFaceCommand::undo() {
 InsetFaceCommand::InsetFaceCommand(
     geometry::EditableMesh& mesh,
     geometry::FaceId face,
-    double distance)
-    : mesh_(&mesh), face_(face), distance_(distance) {}
+    double distance,
+    geometry::InsetEdgeTransferPolicy edge_policy)
+    : mesh_(&mesh), face_(face), distance_(distance), edge_policy_(edge_policy) {}
 
 core::Result<void> InsetFaceCommand::execute() {
     if (!mesh_) {
@@ -2233,7 +2252,7 @@ core::Result<void> InsetFaceCommand::execute() {
     }
 
     geometry::EditableMesh before = *mesh_;
-    auto inset = mesh_->inset_face(face_, distance_);
+    auto inset = mesh_attributes::inset_face_with_attribute_transfer(*mesh_, face_, distance_, edge_policy_);
     if (!inset) {
         return core::Result<void>::failure(inset.error());
     }
@@ -2255,14 +2274,26 @@ core::Result<void> InsetFaceCommand::undo() {
 InsetSelectedFaceCommand::InsetSelectedFaceCommand(
     const SelectionState& selection,
     geometry::EditableMesh& mesh,
-    double distance)
-    : selection_(&selection), mesh_(&mesh), distance_(distance) {}
+    double distance,
+    geometry::InsetEdgeTransferPolicy edge_policy)
+    : selection_(&selection), mesh_(&mesh), distance_(distance), edge_policy_(edge_policy) {}
 
 core::Result<void> InsetSelectedFaceCommand::execute() {
     if (!selection_ || !mesh_) {
         return core::Result<void>::failure(core::Diagnostic(
             core::ErrorCode::invalid_state,
             "selected-face inset command has incomplete context"));
+    }
+    if (batch_before_.has_value()) {
+        if (!batch_after_.has_value() || !batch_current_revision_.has_value() ||
+            mesh_->revision() != *batch_current_revision_) {
+            return core::Result<void>::failure(core::Diagnostic(
+                core::ErrorCode::stale_data,
+                "selected-face inset redo no longer matches its source mesh"));
+        }
+        auto restored = mesh_->restore_from(*batch_after_);
+        if (restored) batch_current_revision_ = mesh_->revision();
+        return restored;
     }
     if (!delegate_) {
         if (selection_->mode() != SelectionMode::face) {
@@ -2273,18 +2304,34 @@ core::Result<void> InsetSelectedFaceCommand::execute() {
         if (auto result = selection_->validate(*mesh_); !result) {
             return result;
         }
-        const auto faces = selection_->selected_faces();
+        auto faces = selection_->selected_faces();
         if (faces.empty()) {
             return core::Result<void>::failure(core::Diagnostic(
                 core::ErrorCode::invalid_state,
                 "selected-face inset requires one selected face"));
         }
-        if (faces.size() != 1U) {
+        constexpr std::size_t kMaxDirectInsetFaces = 64U;
+        if (faces.size() > kMaxDirectInsetFaces) {
             return core::Result<void>::failure(core::Diagnostic(
                 core::ErrorCode::unsupported,
-                "multi-face inset is not implemented in this tool boundary"));
+                "selected-face inset exceeds its bounded face count"));
         }
-        delegate_ = std::make_unique<InsetFaceCommand>(*mesh_, faces.front(), distance_);
+        if (faces.size() > 1U) {
+            std::sort(faces.begin(), faces.end());
+            geometry::EditableMesh candidate = *mesh_;
+            for (const auto face : faces) {
+                auto inset = mesh_attributes::inset_face_with_attribute_transfer(candidate, face, distance_, edge_policy_);
+                if (!inset) return core::Result<void>::failure(inset.error());
+            }
+            geometry::EditableMesh before = *mesh_;
+            auto restored = mesh_->restore_from(candidate);
+            if (!restored) return restored;
+            batch_before_ = std::move(before);
+            batch_after_ = *mesh_;
+            batch_current_revision_ = mesh_->revision();
+            return core::Result<void>::success();
+        }
+        delegate_ = std::make_unique<InsetFaceCommand>(*mesh_, faces.front(), distance_, edge_policy_);
         auto result = delegate_->execute();
         if (!result) {
             delegate_.reset();
@@ -2295,6 +2342,17 @@ core::Result<void> InsetSelectedFaceCommand::execute() {
 }
 
 core::Result<void> InsetSelectedFaceCommand::undo() {
+    if (batch_before_.has_value()) {
+        if (!mesh_ || !batch_after_.has_value() || !batch_current_revision_.has_value() ||
+            mesh_->revision() != *batch_current_revision_) {
+            return core::Result<void>::failure(core::Diagnostic(
+                core::ErrorCode::stale_data,
+                "selected-face inset undo no longer matches its result mesh"));
+        }
+        auto restored = mesh_->restore_from(*batch_before_);
+        if (restored) batch_current_revision_ = mesh_->revision();
+        return restored;
+    }
     if (!delegate_) {
         return core::Result<void>::failure(core::Diagnostic(
             core::ErrorCode::invalid_state,
@@ -2307,8 +2365,9 @@ InsetProjectSelectedFaceCommand::InsetProjectSelectedFaceCommand(
     ProjectCommandAdmission,
     project::ProjectDocument& document,
     const SelectionState& selection,
-    double distance)
-    : document_(&document), selection_(&selection), distance_(distance) {}
+    double distance,
+    geometry::InsetEdgeTransferPolicy edge_policy)
+    : document_(&document), selection_(&selection), distance_(distance), edge_policy_(edge_policy) {}
 
 core::Result<void> InsetProjectSelectedFaceCommand::execute() {
     if (!document_ || !selection_) {
@@ -2447,7 +2506,7 @@ core::Result<void> InsetProjectSelectedFaceCommand::execute() {
         std::sort(faces.begin(), faces.end());
         core::Revision current_mesh_revision = before.revision();
         for (const geometry::FaceId face : faces) {
-            const geometry::FaceInsetPatch patch{current_mesh_revision, face, distance_};
+            const geometry::FaceInsetPatch patch{current_mesh_revision, face, distance_, edge_policy_};
             auto replaced = candidate.apply_face_inset_patch(mesh_asset, patch);
             if (!replaced) return core::Result<void>::failure(replaced.error());
             const auto& receipts = candidate.topology_receipts();
@@ -2535,7 +2594,7 @@ core::Result<void> PokeFaceCommand::execute() {
     }
 
     geometry::EditableMesh before = *mesh_;
-    auto poked = mesh_->poke_face(face_);
+    auto poked = mesh_attributes::poke_face_with_attribute_transfer(*mesh_, face_);
     if (!poked) {
         return core::Result<void>::failure(poked.error());
     }
@@ -2582,7 +2641,7 @@ core::Result<void> PokeSelectedFaceCommand::execute() {
         }
         geometry::EditableMesh candidate = *mesh_;
         for (const geometry::FaceId face : faces) {
-            auto poked = candidate.poke_face(face);
+            auto poked = mesh_attributes::poke_face_with_attribute_transfer(candidate, face);
             if (!poked) return core::Result<void>::failure(poked.error());
         }
         if (auto result = candidate.validate(); !result) return result;
@@ -2904,10 +2963,12 @@ DeleteProjectSelectedFaceCommand::DeleteProjectSelectedFaceCommand(
     ProjectCommandAdmission,
     project::ProjectDocument& document,
     const SelectionState& selection,
-    bool remove_orphaned_vertices)
+    bool remove_orphaned_vertices,
+    bool preserve_surviving_attributes)
     : document_(&document),
       selection_(&selection),
-      remove_orphaned_vertices_(remove_orphaned_vertices) {}
+      remove_orphaned_vertices_(remove_orphaned_vertices),
+      preserve_surviving_attributes_(preserve_surviving_attributes) {}
 
 core::Result<void> DeleteProjectSelectedFaceCommand::execute() {
     if (!document_ || !selection_) {
@@ -3047,9 +3108,27 @@ core::Result<void> DeleteProjectSelectedFaceCommand::execute() {
         patches.reserve(group.faces.size());
         core::Revision current_mesh_revision = before.revision();
         geometry::TopologyEditReceipt last_receipt;
-        for (const geometry::FaceId face : group.faces) {
+        if (preserve_surviving_attributes_ && group.faces.size() > 1U) {
+            auto faces = group.faces;
+            std::sort(faces.begin(), faces.end());
+            const auto first_face = faces.front();
             const geometry::FaceDeletionPatch patch{
-                current_mesh_revision, face, remove_orphaned_vertices_};
+                current_mesh_revision, first_face, remove_orphaned_vertices_, true, std::move(faces)};
+            auto replaced = candidate.apply_face_deletion_patch(mesh_asset, patch);
+            if (!replaced) return core::Result<void>::failure(replaced.error());
+            const auto& receipts = candidate.topology_receipts();
+            if (receipts.empty() || receipts.back().mesh_asset != mesh_asset ||
+                receipts.back().receipt.revision_before != current_mesh_revision ||
+                receipts.back().receipt.revision_after != replaced.value()) {
+                return core::Result<void>::failure(core::Diagnostic(core::ErrorCode::invalid_state,
+                    "persistent face deletion batch did not retain its topology receipt"));
+            }
+            patches.push_back(patch);
+            current_mesh_revision = replaced.value();
+            last_receipt = receipts.back().receipt;
+        } else for (const geometry::FaceId face : group.faces) {
+            const geometry::FaceDeletionPatch patch{
+                current_mesh_revision, face, remove_orphaned_vertices_, preserve_surviving_attributes_};
             auto replaced = candidate.apply_face_deletion_patch(mesh_asset, patch);
             if (!replaced) return core::Result<void>::failure(replaced.error());
             const auto& receipts = candidate.topology_receipts();
@@ -3136,7 +3215,7 @@ core::Result<void> SplitEdgeCommand::execute() {
     }
 
     geometry::EditableMesh before = *mesh_;
-    auto split = mesh_->split_edge(edge_, factor_);
+    auto split = mesh_attributes::split_edge_with_attribute_transfer(*mesh_, edge_, factor_);
     if (!split) {
         return core::Result<void>::failure(split.error());
     }
@@ -3167,6 +3246,17 @@ core::Result<void> SplitSelectedEdgeCommand::execute() {
             core::ErrorCode::invalid_state,
             "selected-edge split command has incomplete context"));
     }
+    if (batch_before_.has_value()) {
+        if (!batch_after_.has_value() || !batch_current_revision_.has_value() ||
+            mesh_->revision() != *batch_current_revision_) {
+            return core::Result<void>::failure(core::Diagnostic(
+                core::ErrorCode::stale_data,
+                "selected-edge split redo no longer matches its source mesh"));
+        }
+        auto restored = mesh_->restore_from(*batch_after_);
+        if (restored) batch_current_revision_ = mesh_->revision();
+        return restored;
+    }
     if (!delegate_) {
         if (selection_->mode() != SelectionMode::edge) {
             return core::Result<void>::failure(core::Diagnostic(
@@ -3180,12 +3270,26 @@ core::Result<void> SplitSelectedEdgeCommand::execute() {
         if (edges.empty()) {
             return core::Result<void>::failure(core::Diagnostic(
                 core::ErrorCode::invalid_state,
-                "selected-edge splitting requires one selected edge"));
+                "selected-edge splitting requires at least one selected edge"));
         }
-        if (edges.size() != 1U) {
+        if (edges.size() > kMaxSelectedEdgesPerSplit) {
             return core::Result<void>::failure(core::Diagnostic(
-                core::ErrorCode::unsupported,
-                "multi-edge splitting is not implemented in this tool boundary"));
+                core::ErrorCode::invalid_argument,
+                "selected-edge splitting exceeds its selected-edge budget"));
+        }
+        if (edges.size() > 1U) {
+            geometry::EditableMesh candidate = *mesh_;
+            for (const geometry::EdgeId edge : edges) {
+                auto split = mesh_attributes::split_edge_with_attribute_transfer(candidate, edge, factor_);
+                if (!split) return core::Result<void>::failure(split.error());
+            }
+            geometry::EditableMesh before = *mesh_;
+            auto committed = mesh_->restore_from(candidate);
+            if (!committed) return committed;
+            batch_before_ = std::move(before);
+            batch_after_ = std::move(candidate);
+            batch_current_revision_ = mesh_->revision();
+            return core::Result<void>::success();
         }
         delegate_ = std::make_unique<SplitEdgeCommand>(*mesh_, edges.front(), factor_);
         auto result = delegate_->execute();
@@ -3198,6 +3302,17 @@ core::Result<void> SplitSelectedEdgeCommand::execute() {
 }
 
 core::Result<void> SplitSelectedEdgeCommand::undo() {
+    if (batch_before_.has_value()) {
+        if (!mesh_ || !batch_after_.has_value() || !batch_current_revision_.has_value() ||
+            mesh_->revision() != *batch_current_revision_) {
+            return core::Result<void>::failure(core::Diagnostic(
+                core::ErrorCode::stale_data,
+                "selected-edge split undo no longer matches its source mesh"));
+        }
+        auto restored = mesh_->restore_from(*batch_before_);
+        if (restored) batch_current_revision_ = mesh_->revision();
+        return restored;
+    }
     if (!delegate_) {
         return core::Result<void>::failure(core::Diagnostic(
             core::ErrorCode::invalid_state,
@@ -3222,15 +3337,23 @@ core::Result<void> SplitProjectSelectedEdgeCommand::execute() {
     if (!edits_.empty()) {
         project::ProjectDocument candidate = *document_;
         auto staged_edits = edits_;
+        std::map<std::uint64_t, core::Revision> current_revisions;
         for (auto& edit : staged_edits) {
             const auto source = candidate.meshes().find(edit.mesh_asset);
-            if (source == candidate.meshes().end() ||
-                source->second.revision() != edit.current_mesh_revision) {
+            if (source == candidate.meshes().end()) {
                 return core::Result<void>::failure(core::Diagnostic(
                     core::ErrorCode::stale_data,
                     "project edge split redo no longer matches its source mesh"));
             }
-            const auto source_revision = source->second.revision();
+            auto [revision, inserted] = current_revisions.emplace(
+                edit.mesh_asset, edit.current_mesh_revision);
+            if (source->second.revision() != revision->second) {
+                return core::Result<void>::failure(core::Diagnostic(
+                    core::ErrorCode::stale_data,
+                    inserted ? "project edge split redo no longer matches its source mesh"
+                             : "project edge split redo patch chain is out of order"));
+            }
+            const auto source_revision = revision->second;
             auto patch = edit.patch;
             patch.expected_revision = source_revision;
             auto result = candidate.apply_edge_split_patch(edit.mesh_asset, patch);
@@ -3247,6 +3370,7 @@ core::Result<void> SplitProjectSelectedEdgeCommand::execute() {
             edit.current_mesh_revision = result.value();
             edit.after = candidate.meshes().at(edit.mesh_asset);
             edit.receipt = receipts.back().receipt;
+            revision->second = result.value();
         }
         if (auto validation = candidate.validate(); !validation) {
             return validation;
@@ -3268,6 +3392,7 @@ core::Result<void> SplitProjectSelectedEdgeCommand::execute() {
     }
     std::map<scene::ObjectId, const geometry::EditableMesh*> owner_meshes;
     std::map<std::uint64_t, scene::ObjectId> asset_owners;
+    std::size_t selected_edge_count = 0U;
     for (const auto& group : groups) {
         const auto* object = document_->scene().find(group.object);
         if (!object) {
@@ -3286,14 +3411,17 @@ core::Result<void> SplitProjectSelectedEdgeCommand::execute() {
                 core::ErrorCode::stale_data,
                 "selected edge owner references a missing mesh asset"));
         }
-        if (group.edges.size() != 1U) {
+        if (group.edges.empty()) {
             return core::Result<void>::failure(core::Diagnostic(
-                group.edges.empty() ? core::ErrorCode::invalid_state
-                                    : core::ErrorCode::unsupported,
-                group.edges.empty()
-                    ? "project edge splitting requires one selected edge per object"
-                    : "multi-edge project splitting is not implemented"));
+                core::ErrorCode::invalid_state,
+                "project edge splitting requires at least one selected edge per object"));
         }
+        if (group.edges.size() > kMaxSelectedEdgesPerSplit - selected_edge_count) {
+            return core::Result<void>::failure(core::Diagnostic(
+                core::ErrorCode::invalid_argument,
+                "project edge splitting exceeds its selected-edge budget"));
+        }
+        selected_edge_count += group.edges.size();
         if (!asset_owners.emplace(*object->mesh_asset, group.object).second) {
             return core::Result<void>::failure(core::Diagnostic(
                 core::ErrorCode::unsupported,
@@ -3321,7 +3449,7 @@ core::Result<void> SplitProjectSelectedEdgeCommand::execute() {
 
     project::ProjectDocument candidate = *document_;
     std::vector<AppliedMeshEdit> staged_edits;
-    staged_edits.reserve(groups.size());
+    staged_edits.reserve(selected_edge_count);
     for (const auto& group : groups) {
         const auto* object = candidate.scene().find(group.object);
         const std::uint64_t mesh_asset = *object->mesh_asset;
@@ -3331,29 +3459,29 @@ core::Result<void> SplitProjectSelectedEdgeCommand::execute() {
                 core::ErrorCode::stale_data,
                 "selected edge owner references a missing mesh asset"));
         }
-        geometry::EditableMesh before = mesh->second;
-        const geometry::EdgeSplitPatch patch{
-            before.revision(), group.edges.front(), factor_};
-        auto replaced = candidate.apply_edge_split_patch(mesh_asset, patch);
-        if (!replaced) return core::Result<void>::failure(replaced.error());
-        const auto applied_mesh = candidate.meshes().find(mesh_asset);
-        const auto& receipts = candidate.topology_receipts();
-        if (applied_mesh == candidate.meshes().end() || receipts.empty() ||
-            receipts.back().mesh_asset != mesh_asset ||
-            receipts.back().receipt.revision_before != before.revision() ||
-            receipts.back().receipt.revision_after != replaced.value()) {
-            return core::Result<void>::failure(core::Diagnostic(
-                core::ErrorCode::invalid_state,
-                "persistent edge split did not retain its topology receipt"));
+        const geometry::EditableMesh before = mesh->second;
+        auto edges = group.edges;
+        std::sort(edges.begin(), edges.end());
+        core::Revision current_revision = before.revision();
+        for (const geometry::EdgeId edge : edges) {
+            const geometry::EdgeSplitPatch patch{current_revision, edge, factor_};
+            auto replaced = candidate.apply_edge_split_patch(mesh_asset, patch);
+            if (!replaced) return core::Result<void>::failure(replaced.error());
+            const auto applied_mesh = candidate.meshes().find(mesh_asset);
+            const auto& receipts = candidate.topology_receipts();
+            if (applied_mesh == candidate.meshes().end() || receipts.empty() ||
+                receipts.back().mesh_asset != mesh_asset ||
+                receipts.back().receipt.revision_before != current_revision ||
+                receipts.back().receipt.revision_after != replaced.value()) {
+                return core::Result<void>::failure(core::Diagnostic(
+                    core::ErrorCode::invalid_state,
+                    "persistent edge split did not retain its topology receipt"));
+            }
+            current_revision = replaced.value();
+            staged_edits.push_back(AppliedMeshEdit{
+                mesh_asset, patch, before, applied_mesh->second,
+                receipts.back().receipt, current_revision});
         }
-        staged_edits.push_back(AppliedMeshEdit{
-            mesh_asset,
-            patch,
-            std::move(before),
-            applied_mesh->second,
-            receipts.back().receipt,
-            replaced.value(),
-        });
     }
     if (auto validation = candidate.validate(); !validation) return validation;
     document_->swap(candidate);
@@ -3368,26 +3496,33 @@ core::Result<void> SplitProjectSelectedEdgeCommand::undo() {
             "project edge split command has no completed operation to undo"));
     }
     project::ProjectDocument candidate = *document_;
-    std::vector<core::Revision> revisions;
-    revisions.reserve(edits_.size());
-    for (const auto& edit : edits_) {
-        const auto mesh = candidate.meshes().find(edit.mesh_asset);
+    auto staged_edits = edits_;
+    std::set<std::uint64_t> restored_assets;
+    for (auto edit = staged_edits.rbegin(); edit != staged_edits.rend(); ++edit) {
+        if (!restored_assets.insert(edit->mesh_asset).second) continue;
+        const auto mesh = candidate.meshes().find(edit->mesh_asset);
         if (mesh == candidate.meshes().end() ||
-            mesh->second.revision() != edit.current_mesh_revision) {
+            mesh->second.revision() != edit->current_mesh_revision) {
             return core::Result<void>::failure(core::Diagnostic(
                 core::ErrorCode::stale_data,
                 "project edge split undo no longer matches its source mesh"));
         }
+        const auto first_edit = std::find_if(staged_edits.begin(), staged_edits.end(),
+            [edit](const AppliedMeshEdit& item) { return item.mesh_asset == edit->mesh_asset; });
+        if (first_edit == staged_edits.end()) {
+            return core::Result<void>::failure(core::Diagnostic(
+                core::ErrorCode::invalid_state, "project edge split undo lost its source snapshot"));
+        }
         auto result = candidate.replace_mesh_if_revision(
-            edit.mesh_asset, edit.current_mesh_revision, edit.before);
+            edit->mesh_asset, edit->current_mesh_revision, first_edit->before);
         if (!result) return core::Result<void>::failure(result.error());
-        revisions.push_back(result.value());
+        for (auto& asset_edit : staged_edits) {
+            if (asset_edit.mesh_asset == edit->mesh_asset) asset_edit.current_mesh_revision = result.value();
+        }
     }
     if (auto validation = candidate.validate(); !validation) return validation;
     document_->swap(candidate);
-    for (std::size_t index = 0U; index < edits_.size(); ++index) {
-        edits_[index].current_mesh_revision = revisions[index];
-    }
+    edits_ = std::move(staged_edits);
     return core::Result<void>::success();
 }
 
@@ -3395,8 +3530,9 @@ BevelEdgeCommand::BevelEdgeCommand(
     geometry::EditableMesh& mesh,
     geometry::EdgeId edge,
     double width,
-    std::uint32_t segments)
-    : mesh_(&mesh), edge_(edge), width_(width), segments_(segments) {}
+    std::uint32_t segments,
+    double profile)
+    : mesh_(&mesh), edge_(edge), width_(width), segments_(segments), profile_(profile) {}
 
 core::Result<void> BevelEdgeCommand::execute() {
     if (!mesh_) {
@@ -3413,7 +3549,7 @@ core::Result<void> BevelEdgeCommand::execute() {
     }
 
     geometry::EditableMesh before = *mesh_;
-    auto beveled = mesh_->bevel_edge(edge_, width_, segments_);
+    auto beveled = mesh_attributes::bevel_edge_with_attribute_transfer(*mesh_, edge_, width_, segments_, profile_);
     if (!beveled) {
         return core::Result<void>::failure(beveled.error());
     }
@@ -3436,14 +3572,26 @@ BevelSelectedEdgeCommand::BevelSelectedEdgeCommand(
     const SelectionState& selection,
     geometry::EditableMesh& mesh,
     double width,
-    std::uint32_t segments)
-    : selection_(&selection), mesh_(&mesh), width_(width), segments_(segments) {}
+    std::uint32_t segments,
+    double profile)
+    : selection_(&selection), mesh_(&mesh), width_(width), segments_(segments), profile_(profile) {}
 
 core::Result<void> BevelSelectedEdgeCommand::execute() {
     if (!selection_ || !mesh_) {
         return core::Result<void>::failure(core::Diagnostic(
             core::ErrorCode::invalid_state,
             "selected-edge bevel command has incomplete context"));
+    }
+    if (batch_before_.has_value()) {
+        if (!batch_after_.has_value() || !batch_current_revision_.has_value() ||
+            mesh_->revision() != *batch_current_revision_) {
+            return core::Result<void>::failure(core::Diagnostic(
+                core::ErrorCode::stale_data,
+                "selected-edge bevel redo no longer matches its source mesh"));
+        }
+        auto restored = mesh_->restore_from(*batch_after_);
+        if (restored) batch_current_revision_ = mesh_->revision();
+        return restored;
     }
     if (!delegate_) {
         if (selection_->mode() != SelectionMode::edge) {
@@ -3454,19 +3602,34 @@ core::Result<void> BevelSelectedEdgeCommand::execute() {
         if (auto result = selection_->validate(*mesh_); !result) {
             return result;
         }
-        const auto edges = selection_->selected_edges();
+        auto edges = selection_->selected_edges();
         if (edges.empty()) {
             return core::Result<void>::failure(core::Diagnostic(
                 core::ErrorCode::invalid_state,
                 "selected-edge bevel requires one selected edge"));
         }
-        if (edges.size() != 1U) {
+        if (edges.size() > kMaxSelectedEdgesPerBevel) {
             return core::Result<void>::failure(core::Diagnostic(
                 core::ErrorCode::unsupported,
-                "multi-edge bevel is not implemented in this tool boundary"));
+                "selected-edge bevel exceeds its selected-edge budget"));
+        }
+        if (edges.size() > 1U) {
+            std::sort(edges.begin(), edges.end());
+            geometry::EditableMesh candidate = *mesh_;
+            for (const auto edge : edges) {
+                auto beveled = mesh_attributes::bevel_edge_with_attribute_transfer(candidate, edge, width_, segments_, profile_);
+                if (!beveled) return core::Result<void>::failure(beveled.error());
+            }
+            geometry::EditableMesh before = *mesh_;
+            auto restored = mesh_->restore_from(candidate);
+            if (!restored) return restored;
+            batch_before_ = std::move(before);
+            batch_after_ = *mesh_;
+            batch_current_revision_ = mesh_->revision();
+            return core::Result<void>::success();
         }
         delegate_ = std::make_unique<BevelEdgeCommand>(
-            *mesh_, edges.front(), width_, segments_);
+            *mesh_, edges.front(), width_, segments_, profile_);
         auto result = delegate_->execute();
         if (!result) delegate_.reset();
         return result;
@@ -3475,6 +3638,17 @@ core::Result<void> BevelSelectedEdgeCommand::execute() {
 }
 
 core::Result<void> BevelSelectedEdgeCommand::undo() {
+    if (batch_before_.has_value()) {
+        if (!mesh_ || !batch_after_.has_value() || !batch_current_revision_.has_value() ||
+            mesh_->revision() != *batch_current_revision_) {
+            return core::Result<void>::failure(core::Diagnostic(
+                core::ErrorCode::stale_data,
+                "selected-edge bevel undo no longer matches its result mesh"));
+        }
+        auto restored = mesh_->restore_from(*batch_before_);
+        if (restored) batch_current_revision_ = mesh_->revision();
+        return restored;
+    }
     if (!delegate_) {
         return core::Result<void>::failure(core::Diagnostic(
             core::ErrorCode::invalid_state,
@@ -3488,8 +3662,13 @@ BevelProjectSelectedEdgeCommand::BevelProjectSelectedEdgeCommand(
     project::ProjectDocument& document,
     const SelectionState& selection,
     double width,
-    std::uint32_t segments)
-    : document_(&document), selection_(&selection), width_(width), segments_(segments) {}
+    std::uint32_t segments,
+    double profile,
+    bool close_ends,
+    std::optional<std::uint32_t> material_region,
+    bool isolate_strip_uv)
+    : document_(&document), selection_(&selection), width_(width), segments_(segments), profile_(profile),
+      close_ends_(close_ends), material_region_(material_region), isolate_strip_uv_(isolate_strip_uv) {}
 
 core::Result<void> BevelProjectSelectedEdgeCommand::execute() {
     if (!document_ || !selection_) {
@@ -3630,7 +3809,7 @@ core::Result<void> BevelProjectSelectedEdgeCommand::execute() {
         geometry::TopologyEditReceipt last_receipt;
         for (const geometry::EdgeId edge : edges) {
             const geometry::BevelEdgePatch patch{
-                current_mesh_revision, edge, width_, segments_};
+                current_mesh_revision, edge, width_, segments_, profile_, close_ends_, material_region_, isolate_strip_uv_};
             auto replaced = candidate.apply_bevel_edge_patch(mesh_asset, patch);
             if (!replaced) return core::Result<void>::failure(replaced.error());
             const auto& receipts = candidate.topology_receipts();
@@ -3691,8 +3870,9 @@ BevelVertexCommand::BevelVertexCommand(
     geometry::EditableMesh& mesh,
     geometry::VertexId vertex,
     double width,
-    std::uint32_t segments)
-    : mesh_(&mesh), vertex_(vertex), width_(width), segments_(segments) {}
+    std::uint32_t segments,
+    double profile)
+    : mesh_(&mesh), vertex_(vertex), width_(width), segments_(segments), profile_(profile) {}
 
 core::Result<void> BevelVertexCommand::execute() {
     if (!mesh_) {
@@ -3709,7 +3889,7 @@ core::Result<void> BevelVertexCommand::execute() {
     }
 
     geometry::EditableMesh before = *mesh_;
-    auto beveled = mesh_->bevel_vertex(vertex_, width_, segments_);
+    auto beveled = mesh_attributes::bevel_vertex_with_attribute_transfer(*mesh_, vertex_, width_, segments_, profile_);
     if (!beveled) {
         return core::Result<void>::failure(beveled.error());
     }
@@ -3732,14 +3912,26 @@ BevelSelectedVertexCommand::BevelSelectedVertexCommand(
     const SelectionState& selection,
     geometry::EditableMesh& mesh,
     double width,
-    std::uint32_t segments)
-    : selection_(&selection), mesh_(&mesh), width_(width), segments_(segments) {}
+    std::uint32_t segments,
+    double profile)
+    : selection_(&selection), mesh_(&mesh), width_(width), segments_(segments), profile_(profile) {}
 
 core::Result<void> BevelSelectedVertexCommand::execute() {
     if (!selection_ || !mesh_) {
         return core::Result<void>::failure(core::Diagnostic(
             core::ErrorCode::invalid_state,
             "selected-vertex bevel command has incomplete context"));
+    }
+    if (batch_before_.has_value()) {
+        if (!batch_after_.has_value() || !batch_current_revision_.has_value() ||
+            mesh_->revision() != *batch_current_revision_) {
+            return core::Result<void>::failure(core::Diagnostic(
+                core::ErrorCode::stale_data,
+                "selected-vertex bevel redo no longer matches its source mesh"));
+        }
+        auto restored = mesh_->restore_from(*batch_after_);
+        if (restored) batch_current_revision_ = mesh_->revision();
+        return restored;
     }
     if (!delegate_) {
         if (selection_->mode() != SelectionMode::vertex) {
@@ -3750,19 +3942,34 @@ core::Result<void> BevelSelectedVertexCommand::execute() {
         if (auto result = selection_->validate(*mesh_); !result) {
             return result;
         }
-        const auto vertices = selection_->selected_vertices();
+        auto vertices = selection_->selected_vertices();
         if (vertices.empty()) {
             return core::Result<void>::failure(core::Diagnostic(
                 core::ErrorCode::invalid_state,
                 "selected-vertex bevel requires one selected vertex"));
         }
-        if (vertices.size() != 1U) {
+        if (vertices.size() > kMaxSelectedVerticesPerBevel) {
             return core::Result<void>::failure(core::Diagnostic(
                 core::ErrorCode::unsupported,
-                "multi-vertex bevel is not implemented in this tool boundary"));
+                "selected-vertex bevel exceeds its selected-vertex budget"));
+        }
+        if (vertices.size() > 1U) {
+            std::sort(vertices.begin(), vertices.end());
+            geometry::EditableMesh candidate = *mesh_;
+            for (const auto vertex : vertices) {
+                auto beveled = mesh_attributes::bevel_vertex_with_attribute_transfer(candidate, vertex, width_, segments_, profile_);
+                if (!beveled) return core::Result<void>::failure(beveled.error());
+            }
+            geometry::EditableMesh before = *mesh_;
+            auto restored = mesh_->restore_from(candidate);
+            if (!restored) return restored;
+            batch_before_ = std::move(before);
+            batch_after_ = *mesh_;
+            batch_current_revision_ = mesh_->revision();
+            return core::Result<void>::success();
         }
         delegate_ = std::make_unique<BevelVertexCommand>(
-            *mesh_, vertices.front(), width_, segments_);
+            *mesh_, vertices.front(), width_, segments_, profile_);
         auto result = delegate_->execute();
         if (!result) delegate_.reset();
         return result;
@@ -3771,6 +3978,17 @@ core::Result<void> BevelSelectedVertexCommand::execute() {
 }
 
 core::Result<void> BevelSelectedVertexCommand::undo() {
+    if (batch_before_.has_value()) {
+        if (!mesh_ || !batch_after_.has_value() || !batch_current_revision_.has_value() ||
+            mesh_->revision() != *batch_current_revision_) {
+            return core::Result<void>::failure(core::Diagnostic(
+                core::ErrorCode::stale_data,
+                "selected-vertex bevel undo no longer matches its result mesh"));
+        }
+        auto restored = mesh_->restore_from(*batch_before_);
+        if (restored) batch_current_revision_ = mesh_->revision();
+        return restored;
+    }
     if (!delegate_) {
         return core::Result<void>::failure(core::Diagnostic(
             core::ErrorCode::invalid_state,
@@ -3784,8 +4002,11 @@ BevelProjectSelectedVertexCommand::BevelProjectSelectedVertexCommand(
     project::ProjectDocument& document,
     const SelectionState& selection,
     double width,
-    std::uint32_t segments)
-    : document_(&document), selection_(&selection), width_(width), segments_(segments) {}
+    std::uint32_t segments,
+    double profile,
+    bool fit_cap_plane)
+    : document_(&document), selection_(&selection), width_(width), segments_(segments), profile_(profile),
+      fit_cap_plane_(fit_cap_plane) {}
 
 core::Result<void> BevelProjectSelectedVertexCommand::execute() {
     if (!document_ || !selection_) {
@@ -3926,7 +4147,7 @@ core::Result<void> BevelProjectSelectedVertexCommand::execute() {
         geometry::TopologyEditReceipt last_receipt;
         for (const geometry::VertexId vertex : vertices) {
             const geometry::BevelVertexPatch patch{
-                current_mesh_revision, vertex, width_, segments_};
+                current_mesh_revision, vertex, width_, segments_, profile_, fit_cap_plane_};
             auto replaced = candidate.apply_bevel_vertex_patch(mesh_asset, patch);
             if (!replaced) return core::Result<void>::failure(replaced.error());
             const auto& receipts = candidate.topology_receipts();
@@ -4008,7 +4229,7 @@ core::Result<void> DissolveEdgeCommand::execute() {
     }
 
     geometry::EditableMesh before = *mesh_;
-    auto dissolved = mesh_->dissolve_edges(edges_);
+    auto dissolved = mesh_attributes::dissolve_edges_with_attribute_transfer(*mesh_, edges_);
     if (!dissolved) {
         return core::Result<void>::failure(dissolved.error());
     }
@@ -4266,7 +4487,7 @@ core::Result<void> TriToQuadCommand::execute() {
     }
 
     geometry::EditableMesh before = *mesh_;
-    auto converted = mesh_->tri_to_quad(first_, second_);
+    auto converted = mesh_attributes::tri_to_quad_with_attribute_transfer(*mesh_, first_, second_);
     if (!converted) {
         return core::Result<void>::failure(converted.error());
     }
@@ -4333,8 +4554,9 @@ core::Result<void> TriToQuadSelectedFacesCommand::undo() {
 TriToQuadProjectSelectedFacesCommand::TriToQuadProjectSelectedFacesCommand(
     ProjectCommandAdmission,
     project::ProjectDocument& document,
-    const SelectionState& selection)
-    : document_(&document), selection_(&selection) {}
+    const SelectionState& selection,
+    std::optional<geometry::FaceId> second_triangle)
+    : document_(&document), selection_(&selection), second_triangle_(second_triangle) {}
 
 core::Result<void> TriToQuadProjectSelectedFacesCommand::execute() {
     if (!document_ || !selection_) {
@@ -4379,11 +4601,21 @@ core::Result<void> TriToQuadProjectSelectedFacesCommand::execute() {
             core::ErrorCode::invalid_argument,
             "project triangle-to-quad conversion requires face selection mode"));
     }
-    const auto groups = selection_->component_groups();
+    auto groups = selection_->component_groups();
     if (groups.empty()) {
         return core::Result<void>::failure(core::Diagnostic(
             core::ErrorCode::invalid_argument,
             "project triangle-to-quad conversion requires object-bound face selections"));
+    }
+    if (second_triangle_.has_value()) {
+        if (groups.size() != 1U || groups.front().faces.size() != 1U ||
+            !*second_triangle_ || *second_triangle_ == groups.front().faces.front()) {
+            return core::Result<void>::failure(core::Diagnostic(
+                core::ErrorCode::invalid_argument,
+                "explicit triangle pair requires one selected face and a distinct second face"));
+        }
+        groups.front().faces.push_back(*second_triangle_);
+        std::sort(groups.front().faces.begin(), groups.front().faces.end());
     }
     std::map<scene::ObjectId, const geometry::EditableMesh*> owner_meshes;
     std::map<std::uint64_t, scene::ObjectId> asset_owners;
@@ -4613,11 +4845,13 @@ MergeProjectSelectedVerticesCommand::MergeProjectSelectedVerticesCommand(
     project::ProjectDocument& document,
     const SelectionState& selection,
     geometry::VertexMergeMode mode,
-    std::optional<double> merge_distance)
+    std::optional<double> merge_distance,
+    std::optional<geometry::VertexId> second_vertex)
     : document_(&document),
       selection_(&selection),
       mode_(mode),
-      merge_distance_(merge_distance) {}
+      merge_distance_(merge_distance),
+      second_vertex_(second_vertex) {}
 
 core::Result<void> MergeProjectSelectedVerticesCommand::execute() {
     if (!document_ || !selection_) {
@@ -4689,11 +4923,20 @@ core::Result<void> MergeProjectSelectedVerticesCommand::execute() {
             core::ErrorCode::invalid_argument,
             "project vertex merge requires vertex selection mode"));
     }
-    const auto groups = selection_->component_groups();
+    auto groups = selection_->component_groups();
     if (groups.empty()) {
         return core::Result<void>::failure(core::Diagnostic(
             core::ErrorCode::invalid_argument,
             "project vertex merge requires an object-bound vertex selection"));
+    }
+    if (second_vertex_.has_value()) {
+        if (groups.size() != 1U || groups.front().vertices.size() != 1U || !*second_vertex_ ||
+            *second_vertex_ == groups.front().vertices.front() ||
+            mode_ == geometry::VertexMergeMode::last_selected) {
+            return core::Result<void>::failure(core::Diagnostic(core::ErrorCode::invalid_argument,
+                "explicit vertex merge requires one selected target and a distinct source"));
+        }
+        groups.front().vertices.push_back(*second_vertex_);
     }
     std::map<scene::ObjectId, const geometry::EditableMesh*> owner_meshes;
     std::map<std::uint64_t, scene::ObjectId> asset_owners;
@@ -5450,16 +5693,25 @@ core::Result<void> validate_duplicate_ancestors(
 }
 } // namespace
 
+core::Transform mesh_instance_local_placement(core::Transform source,
+    core::Vec3d offset, const std::optional<core::Quaternion>& parent_rotation) {
+    source.translation = source.translation + offset;
+    if (parent_rotation) source.rotation = (parent_rotation->normalized() * source.rotation.normalized()).normalized();
+    return source;
+}
+
 DuplicateProjectMeshInstanceCommand::DuplicateProjectMeshInstanceCommand(
     ProjectCommandAdmission,
     project::ProjectDocument& document,
     scene::ObjectId source,
     std::string object_name,
-    core::Vec3d local_translation_offset)
+    core::Vec3d local_translation_offset,
+    std::optional<core::Quaternion> parent_rotation)
     : document_(&document),
       source_(source),
       object_name_(std::move(object_name)),
-      local_translation_offset_(local_translation_offset) {}
+      local_translation_offset_(local_translation_offset),
+      parent_rotation_(parent_rotation) {}
 
 core::Result<void> DuplicateProjectMeshInstanceCommand::execute() {
     if (!document_) {
@@ -5520,8 +5772,7 @@ core::Result<void> DuplicateProjectMeshInstanceCommand::create_first_instance() 
     const std::uint64_t mesh_asset = *source->mesh_asset;
     const auto parent = source->parent;
 
-    core::Transform transform = source->local_transform;
-    transform.translation = transform.translation + local_translation_offset_;
+    const auto transform = mesh_instance_local_placement(source->local_transform, local_translation_offset_, parent_rotation_);
     if (!transform.finite()) {
         return core::Result<void>::failure(core::Diagnostic(
             core::ErrorCode::invalid_argument,
@@ -5631,11 +5882,13 @@ DuplicateProjectMeshInstanceBatchCommand::DuplicateProjectMeshInstanceBatchComma
     ProjectCommandAdmission admission,
     project::ProjectDocument& document,
     scene::ObjectId source,
-    std::vector<MeshInstanceBatchInstance> instances)
+    std::vector<MeshInstanceBatchInstance> instances,
+    bool allow_parented_source)
     : document_(&document),
       admission_(admission),
       source_(source),
-      instances_(std::move(instances)) {}
+      instances_(std::move(instances)),
+      allow_parented_source_(allow_parented_source) {}
 
 core::Result<void> DuplicateProjectMeshInstanceBatchCommand::execute() {
     if (!document_) {
@@ -5666,6 +5919,23 @@ core::Result<void> DuplicateProjectMeshInstanceBatchCommand::undo() {
     return remove_instances();
 }
 
+core::Result<void> validate_mesh_instance_array_positions(
+    core::Vec3d origin, std::span<const MeshInstanceBatchInstance> instances) {
+    if (!origin.finite()) {
+        return core::Result<void>::failure(core::Diagnostic(core::ErrorCode::invalid_argument,
+            "instance array source must have a finite parent-local position"));
+    }
+    std::set<std::tuple<double, double, double>> translations{{origin.x, origin.y, origin.z}};
+    for (const auto& instance : instances) {
+        const auto position = origin + instance.local_translation_offset;
+        if (!position.finite() || !translations.emplace(position.x, position.y, position.z).second) {
+            return core::Result<void>::failure(core::Diagnostic(core::ErrorCode::invalid_argument,
+                "instance array cells must have distinct finite parent-local positions"));
+        }
+    }
+    return core::Result<void>::success();
+}
+
 core::Result<void> DuplicateProjectMeshInstanceBatchCommand::create_first_instances() {
     if (!source_) {
         return core::Result<void>::failure(core::Diagnostic(
@@ -5688,6 +5958,10 @@ core::Result<void> DuplicateProjectMeshInstanceBatchCommand::create_first_instan
                 core::ErrorCode::invalid_argument,
                 "duplicate mesh instance batch offset exceeds the bounded placement extent"));
         }
+        if (instance.parent_rotation && (!allow_parented_source_ || !instance.parent_rotation->normalizable())) {
+            return core::Result<void>::failure(core::Diagnostic(core::ErrorCode::invalid_argument,
+                "instance rotation requires a reviewed array and a finite rotation"));
+        }
     }
 
     const auto* source = document_->scene().find(source_);
@@ -5706,27 +5980,31 @@ core::Result<void> DuplicateProjectMeshInstanceBatchCommand::create_first_instan
             core::ErrorCode::invalid_state,
             "duplicate mesh instance batch source object is hidden"));
     }
-    if (source->parent.has_value()) {
+    if (source->parent && !allow_parented_source_) {
         return core::Result<void>::failure(core::Diagnostic(
             core::ErrorCode::invalid_state,
             "duplicate mesh instance batch only supports root-level source objects"));
     }
+    if (auto result = validate_duplicate_ancestors(document_->scene(), source->parent); !result)
+        return result;
     if (!source->mesh_asset.has_value() || !document_->meshes().contains(*source->mesh_asset)) {
         return core::Result<void>::failure(core::Diagnostic(
             core::ErrorCode::invalid_state,
             "duplicate mesh instance batch source object has no available mesh asset"));
     }
+    if (allow_parented_source_) {
+        if (auto result = validate_mesh_instance_array_positions(source->local_transform.translation, instances_); !result)
+            return result;
+    }
 
+    auto before = *document_;
     delegates_.reserve(instances_.size());
     for (const auto& instance : instances_) {
         delegates_.push_back(std::make_unique<DuplicateProjectMeshInstanceCommand>(
             admission_, *document_, source_, instance.object_name,
-            instance.local_translation_offset));
+            instance.local_translation_offset, instance.parent_rotation));
         if (auto result = delegates_.back()->execute(); !result) {
-            for (std::size_t prior = delegates_.size() - 1U; prior > 0U; --prior) {
-                const auto undone = delegates_[prior - 1U]->undo();
-                static_cast<void>(undone);
-            }
+            *document_ = std::move(before);
             delegates_.clear();
             return result;
         }
@@ -5740,12 +6018,10 @@ core::Result<void> DuplicateProjectMeshInstanceBatchCommand::restore_instances()
             core::ErrorCode::invalid_state,
             "duplicate mesh instance batch redo has incomplete instance history"));
     }
-    for (std::size_t index = 0U; index < delegates_.size(); ++index) {
-        if (auto result = delegates_[index]->execute(); !result) {
-            for (std::size_t prior = index; prior > 0U; --prior) {
-                const auto undone = delegates_[prior - 1U]->undo();
-                static_cast<void>(undone);
-            }
+    auto before = *document_;
+    for (const auto& delegate : delegates_) {
+        if (auto result = delegate->execute(); !result) {
+            *document_ = std::move(before);
             return result;
         }
     }
@@ -5753,8 +6029,10 @@ core::Result<void> DuplicateProjectMeshInstanceBatchCommand::restore_instances()
 }
 
 core::Result<void> DuplicateProjectMeshInstanceBatchCommand::remove_instances() {
+    auto before = *document_;
     for (auto delegate = delegates_.rbegin(); delegate != delegates_.rend(); ++delegate) {
         if (auto result = (*delegate)->undo(); !result) {
+            *document_ = std::move(before);
             return result;
         }
     }

@@ -129,10 +129,16 @@ core::Result<SnapDecision> acquire_snap(
     }
     if (!std::isfinite(constraint.perpendicular_tolerance) ||
         constraint.perpendicular_tolerance < 0.0 ||
+        (constraint.direction && constraint.axis != SnapConstraintAxis::none) ||
         static_cast<std::uint8_t>(constraint.axis) >
             static_cast<std::uint8_t>(SnapConstraintAxis::world_y)) {
         return core::Result<SnapDecision>::failure(invalid(
             "snap axis constraint or perpendicular tolerance is invalid"));
+    }
+    const auto direction = constraint.direction
+        ? std::optional<core::Vec3d>{constraint.direction->normalized()} : std::nullopt;
+    if (direction && !direction->finite()) {
+        return core::Result<SnapDecision>::failure(invalid("snap direction must be finite and nonzero"));
     }
     if (auto result = profile.validate(); !result) {
         return core::Result<SnapDecision>::failure(result.error());
@@ -163,7 +169,15 @@ core::Result<SnapDecision> acquire_snap(
         }
         const core::Vec3d delta = candidate.position - origin;
         double distance = delta.length();
-        if (constraint.axis != SnapConstraintAxis::none) {
+        if (direction) {
+            const double along = core::dot(delta, *direction);
+            const double lateral = (delta - *direction * along).length();
+            if (!std::isfinite(lateral)) {
+                return core::Result<SnapDecision>::failure(invalid("snap alignment is non-finite"));
+            }
+            if (lateral > constraint.perpendicular_tolerance) continue;
+            distance = std::abs(along);
+        } else if (constraint.axis != SnapConstraintAxis::none) {
             const auto moving = constraint.axis == SnapConstraintAxis::world_x
                 ? SnapHiddenAxis::x : constraint.axis == SnapConstraintAxis::world_y
                     ? SnapHiddenAxis::y : SnapHiddenAxis::z;

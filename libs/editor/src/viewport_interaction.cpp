@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <numbers>
 #include <limits>
 #include <map>
 #include <set>
@@ -349,6 +350,22 @@ core::Result<void> ViewportInteractionSession::cancel() {
     return core::Result<void>::success();
 }
 
+std::optional<core::Vec3d> viewport_translation_direction(
+    ViewportTranslateAxis axis, core::Quaternion rotation) noexcept {
+    core::Vec3d basis;
+    switch (axis) {
+    case ViewportTranslateAxis::world_x: return core::Vec3d{1.0, 0.0, 0.0};
+    case ViewportTranslateAxis::world_y: return core::Vec3d{0.0, 1.0, 0.0};
+    case ViewportTranslateAxis::world_z: return core::Vec3d{0.0, 0.0, 1.0};
+    case ViewportTranslateAxis::local_x: basis = {1.0, 0.0, 0.0}; break;
+    case ViewportTranslateAxis::local_y: basis = {0.0, 1.0, 0.0}; break;
+    case ViewportTranslateAxis::local_z: basis = {0.0, 0.0, 1.0}; break;
+    default: return std::nullopt;
+    }
+    const auto direction = rotation.rotate(basis).normalized();
+    return direction.finite() ? std::optional<core::Vec3d>{direction} : std::nullopt;
+}
+
 core::Result<void> ViewportTransformSession::begin(
     scene::ObjectId object,
     core::Transform source_transform,
@@ -357,7 +374,7 @@ core::Result<void> ViewportTransformSession::begin(
     core::Vec2d pointer_start,
     double pixels_per_world_unit) {
     if (!std::isfinite(pixels_per_world_unit) || pixels_per_world_unit <= 0.0 ||
-        axis == ViewportTranslateAxis::world_y) {
+        (axis != ViewportTranslateAxis::world_x && axis != ViewportTranslateAxis::world_z)) {
         return core::Result<void>::failure(invalid(
             "viewport transform source, axis, or pointer scale is invalid"));
     }
@@ -380,16 +397,14 @@ core::Result<void> ViewportTransformSession::begin_projected(
             "viewport transform already owns a pointer capture"));
     }
     const double projected_scale = screen_axis_per_world_unit.length_squared();
+    const auto direction = viewport_translation_direction(axis, source_transform.rotation);
     if (!object || !source_transform.finite() || !pointer_start.finite() ||
         !screen_axis_per_world_unit.finite() || !std::isfinite(projected_scale) ||
-        projected_scale <= 1.0e-18 ||
-        (axis != ViewportTranslateAxis::world_x &&
-            axis != ViewportTranslateAxis::world_z &&
-            axis != ViewportTranslateAxis::world_y)) {
+        projected_scale <= 1.0e-18 || !direction) {
         return core::Result<void>::failure(invalid(
             "viewport transform source, axis, or pointer scale is invalid"));
     }
-    state_ = State{object, source_transform, source_revision, axis,
+    state_ = State{object, source_transform, source_revision, *direction,
         pointer_start, screen_axis_per_world_unit};
     return core::Result<void>::success();
 }
@@ -419,13 +434,7 @@ core::Result<core::Transform> ViewportTransformSession::preview(
         return core::Result<core::Transform>::failure(invalid(
             "viewport transform preview produced a non-finite projected delta"));
     }
-    if (state_->axis == ViewportTranslateAxis::world_x) {
-        result.translation.x += world_delta;
-    } else if (state_->axis == ViewportTranslateAxis::world_y) {
-        result.translation.y += world_delta;
-    } else {
-        result.translation.z += world_delta;
-    }
+    result.translation = result.translation + state_->direction * world_delta;
     if (!result.finite()) {
         return core::Result<core::Transform>::failure(invalid(
             "viewport transform preview produced a non-finite transform"));
@@ -451,21 +460,45 @@ core::Result<void> ViewportTransformSession::cancel() {
     return core::Result<void>::success();
 }
 
+namespace {
+
+std::optional<core::Vec3d> numeric_local_axis(
+    ViewportNumericAxisLock axis, const core::Transform& source) noexcept {
+    switch (axis) {
+    case ViewportNumericAxisLock::local_x:
+        return viewport_translation_direction(ViewportTranslateAxis::local_x, source.rotation);
+    case ViewportNumericAxisLock::local_y:
+        return viewport_translation_direction(ViewportTranslateAxis::local_y, source.rotation);
+    case ViewportNumericAxisLock::local_z:
+        return viewport_translation_direction(ViewportTranslateAxis::local_z, source.rotation);
+    default: return std::nullopt;
+    }
+}
+
+bool numeric_axis_valid(ViewportNumericAxisLock axis, const core::Transform& source,
+                        ViewportNumericOperation operation) noexcept {
+    if (operation == ViewportNumericOperation::scale) {
+        return axis == ViewportNumericAxisLock::uniform || numeric_local_axis(axis, source).has_value();
+    }
+    return (operation == ViewportNumericOperation::move || operation == ViewportNumericOperation::rotate) &&
+        (axis == ViewportNumericAxisLock::world_x || axis == ViewportNumericAxisLock::world_y ||
+         axis == ViewportNumericAxisLock::world_z || numeric_local_axis(axis, source).has_value());
+}
+
+} // namespace
+
 core::Result<void> ViewportNumericTransformSession::begin(
     scene::ObjectId object, core::Transform source_transform,
-    core::Revision source_revision, ViewportNumericAxisLock axis) {
+    core::Revision source_revision, ViewportNumericAxisLock axis, ViewportNumericOperation operation) {
     if (state_.has_value()) {
         return core::Result<void>::failure(invalid_state(
             "numeric viewport transform already owns a modal session"));
     }
-    if (!object || !source_transform.finite() ||
-        (axis != ViewportNumericAxisLock::world_x &&
-            axis != ViewportNumericAxisLock::world_y &&
-            axis != ViewportNumericAxisLock::world_z)) {
+    if (!object || !source_transform.finite() || !numeric_axis_valid(axis, source_transform, operation)) {
         return core::Result<void>::failure(invalid(
             "numeric viewport transform source or axis lock is invalid"));
     }
-    state_ = State{object, source_transform, source_revision, axis};
+    state_ = State{object, source_transform, source_revision, axis, operation};
     return core::Result<void>::success();
 }
 
@@ -479,6 +512,41 @@ core::Result<core::Transform> ViewportNumericTransformSession::preview(
         return core::Result<core::Transform>::failure(stale(
             "numeric viewport transform source revision changed"));
     }
+    if (state_->operation == ViewportNumericOperation::rotate) {
+        auto degrees = resolve_numeric_value(expression, 0.0, NumericUnit::angle_degrees);
+        if (!degrees) return core::Result<core::Transform>::failure(degrees.error());
+        core::Transform result = state_->source_transform;
+        const double half_angle = std::remainder(degrees.value(), 360.0) * (std::numbers::pi / 360.0);
+        if (half_angle == 0.0) return core::Result<core::Transform>::success(result);
+        const double sine = std::sin(half_angle);
+        const double cosine = std::cos(half_angle);
+        const auto axis = state_->axis;
+        const core::Quaternion delta{
+            axis == ViewportNumericAxisLock::local_x || axis == ViewportNumericAxisLock::world_x ? sine : 0.0,
+            axis == ViewportNumericAxisLock::local_y || axis == ViewportNumericAxisLock::world_y ? sine : 0.0,
+            axis == ViewportNumericAxisLock::local_z || axis == ViewportNumericAxisLock::world_z ? sine : 0.0,
+            cosine};
+        result.rotation = (axis >= ViewportNumericAxisLock::local_x
+            ? result.rotation * delta : delta * result.rotation).normalized();
+        if (!result.finite()) return core::Result<core::Transform>::failure(invalid("numeric rotation is non-finite"));
+        return core::Result<core::Transform>::success(result);
+    }
+    if (state_->operation == ViewportNumericOperation::scale) {
+        const auto factor = resolve_numeric_value(expression, 1.0, NumericUnit::scale_factor);
+        if (!factor) return core::Result<core::Transform>::failure(factor.error());
+        if (factor.value() <= 0.0) {
+            return core::Result<core::Transform>::failure(invalid("numeric scale needs a positive factor"));
+        }
+        core::Transform result = state_->source_transform;
+        const auto axis = state_->axis;
+        if (axis == ViewportNumericAxisLock::uniform || axis == ViewportNumericAxisLock::local_x) result.scale.x *= factor.value();
+        if (axis == ViewportNumericAxisLock::uniform || axis == ViewportNumericAxisLock::local_y) result.scale.y *= factor.value();
+        if (axis == ViewportNumericAxisLock::uniform || axis == ViewportNumericAxisLock::local_z) result.scale.z *= factor.value();
+        if (!result.finite() || std::min({std::abs(result.scale.x), std::abs(result.scale.y), std::abs(result.scale.z)}) < 1.0e-9) {
+            return core::Result<core::Transform>::failure(invalid("numeric scale produced a degenerate transform"));
+        }
+        return core::Result<core::Transform>::success(result);
+    }
     double base = 0.0;
     switch (state_->axis) {
     case ViewportNumericAxisLock::world_x:
@@ -489,6 +557,11 @@ core::Result<core::Transform> ViewportNumericTransformSession::preview(
         break;
     case ViewportNumericAxisLock::world_z:
         base = state_->source_transform.translation.z;
+        break;
+    case ViewportNumericAxisLock::local_x:
+    case ViewportNumericAxisLock::local_y:
+    case ViewportNumericAxisLock::local_z:
+    case ViewportNumericAxisLock::uniform:
         break;
     }
     const auto resolved = resolve_numeric_value(expression, base);
@@ -504,12 +577,60 @@ core::Result<core::Transform> ViewportNumericTransformSession::preview(
     case ViewportNumericAxisLock::world_z:
         result.translation.z = resolved.value();
         break;
+    case ViewportNumericAxisLock::local_x:
+    case ViewportNumericAxisLock::local_y:
+    case ViewportNumericAxisLock::local_z:
+        if (const auto local = numeric_local_axis(state_->axis, state_->source_transform); local) {
+            result.translation = result.translation + *local * resolved.value();
+        } else {
+            return core::Result<core::Transform>::failure(invalid("numeric local axis is unavailable"));
+        }
+        break;
+    case ViewportNumericAxisLock::uniform:
+        return core::Result<core::Transform>::failure(invalid("numeric move needs one axis"));
     }
     if (!result.finite()) {
         return core::Result<core::Transform>::failure(invalid(
             "numeric viewport transform preview is non-finite"));
     }
     return core::Result<core::Transform>::success(result);
+}
+
+std::optional<double> ViewportNumericTransformSession::axis_value(core::Vec3d world_position) const noexcept {
+    if (!state_ || state_->operation != ViewportNumericOperation::move || !world_position.finite()) return std::nullopt;
+    switch (state_->axis) {
+    case ViewportNumericAxisLock::world_x: return world_position.x;
+    case ViewportNumericAxisLock::world_y: return world_position.y;
+    case ViewportNumericAxisLock::world_z: return world_position.z;
+    case ViewportNumericAxisLock::local_x:
+    case ViewportNumericAxisLock::local_y:
+    case ViewportNumericAxisLock::local_z:
+        if (const auto local = numeric_local_axis(state_->axis, state_->source_transform); local) {
+            const double value = core::dot(world_position - state_->source_transform.translation, *local);
+            if (std::isfinite(value)) return value;
+        }
+        break;
+    case ViewportNumericAxisLock::uniform: break;
+    }
+    return std::nullopt;
+}
+
+core::Result<void> ViewportNumericTransformSession::set_axis(
+    ViewportNumericAxisLock axis, core::Revision current_revision) {
+    if (!state_.has_value()) {
+        return core::Result<void>::failure(invalid_state(
+            "numeric viewport transform has no active modal session"));
+    }
+    if (current_revision != state_->source_revision) {
+        return core::Result<void>::failure(stale(
+            "numeric viewport transform source revision changed"));
+    }
+    if (!numeric_axis_valid(axis, state_->source_transform, state_->operation)) {
+        return core::Result<void>::failure(invalid(
+            "numeric viewport transform axis lock is invalid"));
+    }
+    state_->axis = axis;
+    return core::Result<void>::success();
 }
 
 core::Result<core::Transform> ViewportNumericTransformSession::confirm(
@@ -577,10 +698,13 @@ core::Result<ViewportTransformSnapResult> snap_viewport_transform_preview(
     SnapSession& session,
     std::optional<scene::ObjectId> excluded_object,
     double perpendicular_tolerance,
-    SnapHiddenAxis hidden_axis) {
-    if (!preview.finite() || (axis != ViewportTranslateAxis::world_x &&
-            axis != ViewportTranslateAxis::world_z &&
-            axis != ViewportTranslateAxis::world_y) ||
+    SnapHiddenAxis hidden_axis,
+    std::span<const scene::ObjectId> excluded_hierarchy,
+    std::optional<core::Vec3d> local_grid_origin) {
+    const bool local = is_viewport_local_axis(axis);
+    const auto direction = viewport_translation_direction(axis, preview.rotation);
+    if (!preview.finite() || !direction ||
+        (local && grid_snap && (!local_grid_origin || !local_grid_origin->finite())) ||
         (excluded_object.has_value() && !static_cast<bool>(*excluded_object)) ||
         !std::isfinite(perpendicular_tolerance) ||
         perpendicular_tolerance < 0.0 || perpendicular_tolerance > 0.5) {
@@ -596,19 +720,24 @@ core::Result<ViewportTransformSnapResult> snap_viewport_transform_preview(
         settings.enabled = true;
         settings.kind = SnapKind::increment;
         settings.increment = 0.25;
-        const double value = axis == ViewportTranslateAxis::world_x
-            ? preview.translation.x : axis == ViewportTranslateAxis::world_y
-                ? preview.translation.y : preview.translation.z;
+        const double value = local ? core::dot(preview.translation - *local_grid_origin, *direction)
+            : axis == ViewportTranslateAxis::world_x ? preview.translation.x
+            : axis == ViewportTranslateAxis::world_y ? preview.translation.y : preview.translation.z;
         const auto snapped = snap_scalar(value, settings);
         if (!snapped) {
             return core::Result<ViewportTransformSnapResult>::failure(snapped.error());
         }
-        if (axis == ViewportTranslateAxis::world_x) {
+        if (local) {
+            result.transform.translation = *local_grid_origin + *direction * snapped.value();
+        } else if (axis == ViewportTranslateAxis::world_x) {
             result.transform.translation.x = snapped.value();
         } else if (axis == ViewportTranslateAxis::world_y) {
             result.transform.translation.y = snapped.value();
         } else {
             result.transform.translation.z = snapped.value();
+        }
+        if (!result.transform.finite()) {
+            return core::Result<ViewportTransformSnapResult>::failure(invalid("viewport grid snap produced an invalid transform"));
         }
         return core::Result<ViewportTransformSnapResult>::success(std::move(result));
     }
@@ -627,23 +756,20 @@ core::Result<ViewportTransformSnapResult> snap_viewport_transform_preview(
         ? SnapHiddenAxis::x : axis == ViewportTranslateAxis::world_y
             ? SnapHiddenAxis::y : SnapHiddenAxis::z;
     const auto query_hidden_axis =
-        hidden_axis == moving_axis ? SnapHiddenAxis::none : hidden_axis;
+        local || hidden_axis == moving_axis ? SnapHiddenAxis::none : hidden_axis;
+    const double query_radius = local
+        ? std::hypot(profile.break_radius, perpendicular_tolerance) : profile.break_radius;
     auto candidates = find_snap_candidates(scene, preview.translation, kSnapKinds,
-        source_revision, profile.break_radius, query_hidden_axis);
+        source_revision, query_radius, query_hidden_axis, excluded_object, excluded_hierarchy);
     if (!candidates) {
         return core::Result<ViewportTransformSnapResult>::failure(candidates.error());
     }
-    if (excluded_object.has_value()) {
-        std::erase_if(candidates.value(), [excluded_object](const auto& candidate) {
-            return candidate.object == excluded_object;
-        });
-    }
-    const auto constraint = axis == ViewportTranslateAxis::world_x
+    const auto constraint = local ? SnapConstraintAxis::none : axis == ViewportTranslateAxis::world_x
         ? SnapConstraintAxis::world_x : axis == ViewportTranslateAxis::world_y
             ? SnapConstraintAxis::world_y : SnapConstraintAxis::world_z;
     const auto decision = acquire_snap(candidates.value(), preview.translation,
         source_revision, profile, session,
-        {constraint, perpendicular_tolerance, hidden_axis});
+        {constraint, perpendicular_tolerance, hidden_axis, local ? direction : std::nullopt});
     if (!decision) {
         return core::Result<ViewportTransformSnapResult>::failure(decision.error());
     }
@@ -655,12 +781,19 @@ core::Result<ViewportTransformSnapResult> snap_viewport_transform_preview(
             return core::Result<ViewportTransformSnapResult>::failure(invalid(
                 "viewport geometry snap target has incomplete source identity"));
         }
-        if (axis == ViewportTranslateAxis::world_x) {
+        if (local) {
+            const double along = core::dot(result.candidate->position - preview.translation, *direction);
+            result.transform.translation = preview.translation + *direction * along;
+        } else if (axis == ViewportTranslateAxis::world_x) {
             result.transform.translation.x = result.candidate->position.x;
         } else if (axis == ViewportTranslateAxis::world_y) {
             result.transform.translation.y = result.candidate->position.y;
         } else {
             result.transform.translation.z = result.candidate->position.z;
+        }
+        if (!result.transform.finite()) {
+            session.reset();
+            return core::Result<ViewportTransformSnapResult>::failure(invalid("viewport geometry snap produced an invalid transform"));
         }
     }
     return core::Result<ViewportTransformSnapResult>::success(std::move(result));
