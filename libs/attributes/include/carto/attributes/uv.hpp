@@ -1,7 +1,9 @@
 #pragma once
 
 #include <carto/attributes/set.hpp>
+#include <carto/core/math.hpp>
 
+#include <array>
 #include <cstdint>
 #include <map>
 #include <optional>
@@ -12,6 +14,12 @@
 namespace carto::attributes {
 
 using UvSetId = std::uint64_t;
+inline constexpr double kUvInspectionSeamToleranceSquared = 1.0e-20;
+inline constexpr double kDegenerateUvTwiceArea = 1.0e-12;
+
+// Positive-area intersection of two finite, nondegenerate UV triangles.
+[[nodiscard]] bool uv_triangles_overlap_with_area(const std::array<core::Vec2d, 3U>& first,
+    const std::array<core::Vec2d, 3U>& second) noexcept;
 
 [[nodiscard]] inline std::string uv_seam_attribute_id(UvSetId id) {
     return "cartographer.uv_seam." + std::to_string(id);

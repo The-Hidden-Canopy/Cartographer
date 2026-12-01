@@ -85,6 +85,10 @@ struct UvIslandPackArtifact {
     double texels_per_world_unit = 0.0;
     std::vector<UvIslandPackCorner> corners;
     std::vector<UvIslandPackTileReceipt> tiles;
+    // Present only when the source has an explicit seam layer. Binds the
+    // stable edge identities and all authored boolean values for transfer.
+    assets::Sha256Digest source_seam_digest{};
+    std::uint64_t explicit_seam_mark_count{};
 
     [[nodiscard]] core::Result<void> validate(
         const geometry::EditableMesh& current_source) const;

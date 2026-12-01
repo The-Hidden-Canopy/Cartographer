@@ -1,5 +1,7 @@
 #include <carto/production/uv_relax.hpp>
 
+#include "uv_surface.hpp"
+
 #include <algorithm>
 #include <array>
 #include <cmath>
@@ -31,7 +33,8 @@ bool same(core::Vec2d a, core::Vec2d b) { return a.x == b.x && a.y == b.y; }
 core::Result<geometry::EditableMesh>
 relax_uv_triangles(const geometry::EditableMesh &source, attributes::UvSetId source_uv_set,
                    attributes::UvSetId output_uv_set, std::string output_name,
-                   std::string output_layer_id, std::uint32_t iterations, double strength) {
+                   std::string output_layer_id, std::uint32_t iterations, double strength,
+                   std::span<const geometry::CornerId> pins) {
     using Result = core::Result<geometry::EditableMesh>;
     auto fail = [](std::string message) { return Result::failure(invalid(std::move(message))); };
     if (iterations == 0 || iterations > 100 || !std::isfinite(strength) || strength <= 0 ||
@@ -50,6 +53,9 @@ relax_uv_triangles(const geometry::EditableMesh &source, attributes::UvSetId sou
     if (corners.empty() || corners.size() > 100000 ||
         corners.size() * static_cast<std::uint64_t>(iterations) > 2000000)
         return fail("UV relaxation work exceeds its supported bound");
+    if (pins.size() > kMaxUvRelaxationPins || !std::ranges::is_sorted(pins) ||
+        std::adjacent_find(pins.begin(), pins.end()) != pins.end())
+        return fail("UV relaxation requires distinct ordered pin corners within its pin limit");
     const auto *set = source.uv_sets().find(source_uv_set);
     const auto *layer = set ? source.attributes().find(set->layer_id) : nullptr;
     if (!layer || layer->descriptor.domain != attributes::AttributeDomain::corner ||
@@ -75,46 +81,59 @@ relax_uv_triangles(const geometry::EditableMesh &source, attributes::UvSetId sou
             return fail("invalid or ambiguous UV corner");
         uv.push_back(*value);
     }
-    std::map<Edge, std::vector<Use>> uses;
+    const auto faces = source.faces_sorted();
+    if (!detail::uv_triangulation_work_allowed(faces))
+        return fail("UV relaxation polygon triangulation exceeds its work limit");
+    const auto compiled = source.compile();
+    if (!compiled)
+        return Result::failure(compiled.error());
+    const auto &mesh = compiled.value();
+    if (mesh.triangle_faces.empty())
+        return fail("UV relaxation requires compiled surface triangles");
     std::vector<std::array<std::size_t, 3>> triangles;
     std::vector<double> original_area;
-    for (const auto &face : source.faces_sorted()) {
-        if (face.vertices.size() != 3)
-            return fail("UV relaxation supports triangles only");
+    triangles.reserve(mesh.triangle_faces.size());
+    original_area.reserve(mesh.triangle_faces.size());
+    for (std::size_t i = 0; i < mesh.triangle_faces.size(); ++i) {
+        const auto face = mesh.triangle_faces[i];
         std::array<std::size_t, 3> tri{};
         for (std::size_t j = 0; j < 3; ++j) {
-            auto it = lookup.find({face.id, face.vertices[j]});
+            const auto it = lookup.find({face, mesh.vertex_ids[mesh.indices[i * 3 + j]]});
             if (it == lookup.end())
-                return fail("UV relaxation face corner is missing");
+                return fail("UV relaxation compiled face corner is missing");
             tri[j] = it->second;
         }
         const double signed_area = area(uv[tri[0]], uv[tri[1]], uv[tri[2]]);
         if (!std::isfinite(signed_area) || std::abs(signed_area) <= 1e-14)
             return fail("UV relaxation rejects degenerate source UV triangles");
-        const auto *a = source.find_vertex(face.vertices[0]);
-        const auto *b = source.find_vertex(face.vertices[1]);
-        const auto *c = source.find_vertex(face.vertices[2]);
-        if (!a || !b || !c)
-            return fail("UV relaxation face vertex is missing");
-        const auto x = b->position.x - a->position.x, y = b->position.y - a->position.y,
-                   z = b->position.z - a->position.z;
-        const auto u = c->position.x - a->position.x, v = c->position.y - a->position.y,
-                   w = c->position.z - a->position.z;
-        const double cx = y * w - z * v, cy = z * u - x * w, cz = x * v - y * u;
-        const double world_area2 = cx * cx + cy * cy + cz * cz;
+        if (i != 0 && mesh.triangle_faces[i - 1] == face &&
+            ((signed_area > 0) != (original_area.back() > 0)))
+            return fail("UV relaxation rejects mixed winding within a source UV polygon");
+        const auto &a = mesh.positions[mesh.indices[i * 3]];
+        const auto &b = mesh.positions[mesh.indices[i * 3 + 1]];
+        const auto &c = mesh.positions[mesh.indices[i * 3 + 2]];
+        const auto normal = core::cross(b - a, c - a);
+        const double world_area2 = core::dot(normal, normal);
         if (!std::isfinite(world_area2) || world_area2 <= 1e-28)
             return fail("UV relaxation rejects degenerate world triangles");
         triangles.push_back(tri);
         original_area.push_back(signed_area);
-        for (std::size_t j = 0; j < 3; ++j) {
-            const auto from = face.vertices[j], to = face.vertices[(j + 1) % 3];
-            const bool forward = from < to;
-            uses[forward ? Edge{from, to} : Edge{to, from}].push_back(
-                forward ? Use{tri[j], tri[(j + 1) % 3]} : Use{tri[(j + 1) % 3], tri[j]});
+    }
+    // Only authored face boundaries can connect charts or carry seam marks.
+    std::map<Edge, std::vector<Use>> uses;
+    for (const auto &face : faces) {
+        for (std::size_t j = 0; j < face.vertices.size(); ++j) {
+            auto from = face.vertices[j];
+            auto to = face.vertices[(j + 1) % face.vertices.size()];
+            if (to < from)
+                std::swap(from, to);
+            const auto a = lookup.find({face.id, from});
+            const auto b = lookup.find({face.id, to});
+            if (a == lookup.end() || b == lookup.end())
+                return fail("UV relaxation face corner is missing");
+            uses[{from, to}].push_back({a->second, b->second});
         }
     }
-    if (triangles.empty())
-        return fail("UV relaxation requires triangles");
     std::set<Edge> marked;
     if (seams)
         for (std::size_t i = 0; i < topology.value().edges.size(); ++i) {
@@ -155,6 +174,12 @@ relax_uv_triangles(const geometry::EditableMesh &source, attributes::UvSetId sou
     for (const auto &edge : boundary) {
         fixed[root(edge.a)] = true;
         fixed[root(edge.b)] = true;
+    }
+    for (const auto pin : pins) {
+        const auto corner = std::ranges::lower_bound(corners, pin, {}, &geometry::CornerRecord::id);
+        if (!pin || corner == corners.end() || corner->id != pin)
+            return fail("UV relaxation pin does not belong to the source corners");
+        fixed[root(static_cast<std::size_t>(corner - corners.begin()))] = true;
     }
     std::vector<std::set<std::size_t>> neighbors(corners.size());
     for (const auto &tri : triangles)

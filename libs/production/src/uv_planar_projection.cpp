@@ -1,5 +1,7 @@
 #include <carto/production/uv_planar_projection.hpp>
 
+#include "uv_surface.hpp"
+
 #include <cmath>
 #include <map>
 #include <utility>
@@ -63,18 +65,28 @@ core::Result<geometry::EditableMesh> project_uv_planar(const geometry::EditableM
         projected.emplace(corner.vertex, uv);
     }
     const auto faces = source.faces_sorted();
-    if (faces.empty())
-        return fail("UV projection requires triangles");
-    for (const auto &face : faces) {
-        if (face.vertices.size() != 3U)
-            return fail("UV projection supports triangles only");
-        const auto a = projected.find(face.vertices[0]), b = projected.find(face.vertices[1]),
-                   c = projected.find(face.vertices[2]);
+    if (!detail::uv_triangulation_work_allowed(faces))
+        return fail("UV projection polygon triangulation exceeds its work limit");
+    const auto compiled = source.compile();
+    if (!compiled)
+        return Result::failure(compiled.error());
+    const auto &mesh = compiled.value();
+    if (mesh.triangle_faces.empty())
+        return fail("UV projection requires compiled surface triangles");
+    bool prior_positive = false;
+    for (std::size_t i = 0; i < mesh.triangle_faces.size(); ++i) {
+        const auto a = projected.find(mesh.vertex_ids[mesh.indices[i * 3]]);
+        const auto b = projected.find(mesh.vertex_ids[mesh.indices[i * 3 + 1]]);
+        const auto c = projected.find(mesh.vertex_ids[mesh.indices[i * 3 + 2]]);
         if (a == projected.end() || b == projected.end() || c == projected.end())
-            return fail("UV projection face vertex is missing");
+            return fail("UV projection compiled face vertex is missing");
         const double area = signed_area(a->second, b->second, c->second);
         if (!std::isfinite(area) || std::abs(area) <= 1e-14)
             return fail("UV projection would produce a degenerate triangle");
+        const bool positive = area > 0.0;
+        if (i != 0 && mesh.triangle_faces[i - 1] == mesh.triangle_faces[i] && prior_positive != positive)
+            return fail("UV projection would fold triangles within a polygon");
+        prior_positive = positive;
     }
     std::vector<attributes::AttributeValue> values;
     values.reserve(topology.value().corners.size());

@@ -3,7 +3,9 @@
 #include <carto/geometry/mesh.hpp>
 #include <carto/production/bake_graph.hpp>
 
+#include <cstddef>
 #include <cstdint>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -83,7 +85,7 @@ struct UniqueLightmapUvArtifact {
     std::uint32_t padding_texels,
     std::uint32_t maximum_udim_tiles = 1U);
 
-// Reference generator uses one planar chart per convex face and deterministically
+// Reference generator uses one planar chart per face and deterministically
 // packs across bounded UDIM tiles. It never changes the source mesh; unsupported
 // face geometry and tile budgets that cannot fit fail.
 [[nodiscard]] core::Result<UniqueLightmapUvArtifact> compile_unique_lightmap_uv(
@@ -106,5 +108,42 @@ struct UniqueLightmapUvArtifact {
 
 [[nodiscard]] std::string lightmap_uv_transaction_operation(
     const UniqueLightmapUvArtifact& artifact);
+
+struct DegenerateUvRepairSettings {
+    struct OverlapPair {
+        geometry::FaceId relocate;
+        geometry::FaceId keep;
+        bool relocate_island{};
+
+        [[nodiscard]] bool operator==(const OverlapPair&) const noexcept = default;
+    };
+    static constexpr std::size_t kMaxSourceCorners = 262'144U;
+    std::string project_namespace;
+    std::uint64_t mesh_asset{};
+    attributes::UvSetId source_uv_set{};
+    attributes::UvSetId output_uv_set{};
+    std::uint32_t resolution{};
+    std::uint32_t padding_texels{};
+    std::uint32_t maximum_tiles{};
+    // When supplied, rechart one face from the exact pair after verifying overlap.
+    std::optional<OverlapPair> overlap_pair;
+};
+
+struct DegenerateUvRepairProduct {
+    geometry::EditableMesh mesh;
+    std::vector<geometry::FaceId> repaired_faces;
+    std::vector<std::uint32_t> tiles;
+};
+
+// Edge-connected membership with authored seams and corner discontinuities.
+[[nodiscard]] core::Result<std::vector<geometry::FaceId>> uv_island_faces(
+    const geometry::EditableMesh& source, attributes::UvSetId uv_set, geometry::FaceId seed,
+    std::size_t max_source_corners);
+
+// Rechart collapsed or folded faces, or the specified member of an overlapping pair.
+// Repaired charts must preserve the compiled triangles without overlap within a face.
+// Other face coordinates and the original set are carried forward.
+[[nodiscard]] core::Result<DegenerateUvRepairProduct> repair_degenerate_uv_faces(
+    const geometry::EditableMesh& source, const DegenerateUvRepairSettings& settings);
 
 } // namespace carto::production

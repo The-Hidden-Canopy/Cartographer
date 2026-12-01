@@ -1,5 +1,8 @@
 #include <carto/attributes/uv.hpp>
 
+#include <algorithm>
+#include <cmath>
+#include <limits>
 #include <string>
 #include <utility>
 
@@ -23,6 +26,40 @@ core::Result<void> not_found(std::string message) {
 }
 
 } // namespace
+
+bool uv_triangles_overlap_with_area(const std::array<core::Vec2d, 3U>& first,
+    const std::array<core::Vec2d, 3U>& second) noexcept {
+    constexpr double kTolerance = 1.0e-12;
+    const auto separated = [&](const auto& axis_triangle) {
+        for (std::size_t edge = 0U; edge < axis_triangle.size(); ++edge) {
+            const auto delta = axis_triangle[(edge + 1U) % axis_triangle.size()] - axis_triangle[edge];
+            const core::Vec2d axis{-delta.y, delta.x};
+            if (!axis.finite() || axis.length_squared() <= 1.0e-24) continue;
+            double first_minimum = std::numeric_limits<double>::infinity();
+            double first_maximum = -std::numeric_limits<double>::infinity();
+            double second_minimum = std::numeric_limits<double>::infinity();
+            double second_maximum = -std::numeric_limits<double>::infinity();
+            for (const auto point : first) {
+                const auto projected = core::dot(point, axis);
+                first_minimum = std::min(first_minimum, projected);
+                first_maximum = std::max(first_maximum, projected);
+            }
+            for (const auto point : second) {
+                const auto projected = core::dot(point, axis);
+                second_minimum = std::min(second_minimum, projected);
+                second_maximum = std::max(second_maximum, projected);
+            }
+            if (!std::isfinite(first_minimum) || !std::isfinite(first_maximum) ||
+                !std::isfinite(second_minimum) || !std::isfinite(second_maximum)) return true;
+            const auto tolerance = kTolerance * std::max({1.0, std::abs(first_minimum), std::abs(first_maximum),
+                std::abs(second_minimum), std::abs(second_maximum)});
+            if (first_maximum <= second_minimum + tolerance || second_maximum <= first_minimum + tolerance)
+                return true;
+        }
+        return false;
+    };
+    return !separated(first) && !separated(second);
+}
 
 core::Result<void> UvSetDescriptor::validate() const {
     if (id == 0U || name.empty() || layer_id.empty()) {

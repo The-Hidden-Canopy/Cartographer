@@ -1,5 +1,7 @@
 #include <carto/production/lightmap_uv.hpp>
 
+#include "uv_surface.hpp"
+
 #include <carto/project/project.hpp>
 #include <carto/project/transaction.hpp>
 
@@ -9,6 +11,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <iterator>
 #include <limits>
 #include <map>
 #include <set>
@@ -126,6 +129,88 @@ struct FaceChart {
     double height = 0.0;
 };
 
+struct FaceUvCoverage {
+    geometry::FaceId face;
+    std::size_t pair_checks{};
+    std::vector<std::array<core::Vec2d, 3U>> triangles;
+
+    [[nodiscard]] core::Result<void> admit(geometry::FaceId face_id,
+        const std::array<core::Vec2d, 3U>& coordinates) {
+        const auto a = coordinates[1] - coordinates[0];
+        const auto b = coordinates[2] - coordinates[0];
+        const double area = a.x * b.y - a.y * b.x;
+        if (!std::isfinite(area) || area <= attributes::kDegenerateUvTwiceArea)
+            return core::Result<void>::failure(validation("A UV chart has a collapsed or inverted triangle"));
+        if (face_id != face) {
+            face = face_id;
+            triangles.clear();
+        }
+        for (const auto& prior : triangles) {
+            if (pair_checks++ == 1'000'000U)
+                return core::Result<void>::failure(validation("UV chart triangle coverage exceeds the pair check limit"));
+            if (attributes::uv_triangles_overlap_with_area(prior, coordinates))
+                return core::Result<void>::failure(validation("A UV chart overlaps within its source face"));
+        }
+        triangles.push_back(coordinates);
+        return core::Result<void>::success();
+    }
+};
+
+core::Result<void> validate_chart_padding(std::span<const LightmapUvCorner> corners, double padding) {
+    struct Rectangle {
+        std::uint32_t tile{};
+        core::Vec2d minimum{};
+        core::Vec2d maximum{};
+    };
+    std::map<geometry::FaceId, Rectangle> chart_bounds;
+    for (const auto& corner : corners) {
+        auto& box = chart_bounds.try_emplace(corner.face,
+            Rectangle{corner.udim_tile, corner.uv, corner.uv}).first->second;
+        box.minimum.x = std::min(box.minimum.x, corner.uv.x);
+        box.minimum.y = std::min(box.minimum.y, corner.uv.y);
+        box.maximum.x = std::max(box.maximum.x, corner.uv.x);
+        box.maximum.y = std::max(box.maximum.y, corner.uv.y);
+    }
+    constexpr double tolerance = 1.0e-12;
+    std::map<std::uint32_t, std::vector<Rectangle>> tile_bounds;
+    for (auto& [face, box] : chart_bounds) {
+        static_cast<void>(face);
+        const std::uint32_t tile_index = box.tile - 1001U;
+        const core::Vec2d origin{static_cast<double>(tile_index % 10U), static_cast<double>(tile_index / 10U)};
+        box.minimum = box.minimum - core::Vec2d{padding, padding};
+        box.maximum = box.maximum + core::Vec2d{padding, padding};
+        if (box.minimum.x < origin.x - tolerance || box.minimum.y < origin.y - tolerance ||
+            box.maximum.x > origin.x + 1.0 + tolerance || box.maximum.y > origin.y + 1.0 + tolerance) {
+            return core::Result<void>::failure(validation("A lightmap chart crosses its tile padding"));
+        }
+        tile_bounds[box.tile].push_back(box);
+    }
+    for (auto& [tile, boxes] : tile_bounds) {
+        static_cast<void>(tile);
+        std::ranges::sort(boxes, {}, [](const Rectangle& box) { return box.minimum.x; });
+        using VerticalKey = std::pair<double, std::size_t>;
+        std::map<VerticalKey, double> active_y;
+        std::multimap<double, VerticalKey> ends;
+        for (std::size_t i = 0U; i < boxes.size(); ++i) {
+            const auto& box = boxes[i];
+            while (!ends.empty() && ends.begin()->first <= box.minimum.x + tolerance) {
+                active_y.erase(ends.begin()->second);
+                ends.erase(ends.begin());
+            }
+            const VerticalKey key{box.minimum.y, i};
+            const auto next = active_y.lower_bound(key);
+            // Earlier active intervals are already disjoint within tolerance.
+            if ((next != active_y.end() && next->first.first < box.maximum.y - tolerance) ||
+                (next != active_y.begin() && std::prev(next)->second > box.minimum.y + tolerance)) {
+                return core::Result<void>::failure(validation("Lightmap chart padding overlaps another chart"));
+            }
+            active_y.emplace_hint(next, key, box.maximum.y);
+            ends.emplace(box.maximum.x, key);
+        }
+    }
+    return core::Result<void>::success();
+}
+
 struct Placement {
     std::uint32_t tile_index = 0U;
     std::uint32_t x = 0U;
@@ -202,6 +287,11 @@ std::uint32_t udim_number(std::uint32_t tile_index) {
     return 1001U + tile_index;
 }
 
+bool valid_uv_tile_settings(std::uint32_t resolution, std::uint32_t padding, std::uint32_t maximum_tiles) {
+    return resolution >= 16U && resolution <= kMaxBakeTextureExtent && padding > 0U &&
+        padding <= resolution / 8U && maximum_tiles > 0U && maximum_tiles <= kMaxUniqueLightmapUdimTiles;
+}
+
 } // namespace
 
 core::Result<void> UniqueLightmapUvRecipe::validate() const {
@@ -216,10 +306,7 @@ core::Result<void> UniqueLightmapUvRecipe::validate() const {
         return core::Result<void>::failure(invalid(
             "lightmap UV recipe requires a new UV-set identity, name, and layer id"));
     }
-    if (resolution < 16U || resolution > kMaxBakeTextureExtent ||
-        padding_texels == 0U || padding_texels > resolution / 8U ||
-        static_cast<std::uint64_t>(padding_texels) * 2ULL >= resolution ||
-        maximum_udim_tiles == 0U || maximum_udim_tiles > kMaxUniqueLightmapUdimTiles) {
+    if (!valid_uv_tile_settings(resolution, padding_texels, maximum_udim_tiles)) {
         return core::Result<void>::failure(invalid(
             "lightmap UV resolution, texel padding, or UDIM tile budget is outside the supported bounds"));
     }
@@ -390,24 +477,25 @@ core::Result<void> UniqueLightmapUvArtifact::validate(
     }
     const auto topology = current_source.topology();
     if (!topology) return core::Result<void>::failure(topology.error());
-    if (topology.value().corners.size() != corners.size()) {
+    if (topology.value().corners.size() != corners.size() || corners.size() > kMaxUniqueLightmapUvCorners) {
         return core::Result<void>::failure(validation(
             "unique-lightmap UV artifact corner count differs from its source mesh"));
     }
-    std::map<geometry::CornerId, geometry::FaceId> expected_faces_by_corner;
+    std::map<geometry::CornerId, const geometry::CornerRecord*> expected_by_corner;
     for (const geometry::CornerRecord& corner : topology.value().corners) {
-        expected_faces_by_corner.emplace(corner.id, corner.face);
+        expected_by_corner.emplace(corner.id, &corner);
     }
+    std::map<std::pair<geometry::FaceId, geometry::VertexId>, core::Vec2d> coordinates_by_vertex;
     for (const LightmapUvCorner& corner : corners) {
-        const auto expected_face = expected_faces_by_corner.find(corner.corner);
-        if (expected_face == expected_faces_by_corner.end() ||
-            expected_face->second != corner.face) {
+        const auto expected = expected_by_corner.find(corner.corner);
+        if (expected == expected_by_corner.end() || expected->second->face != corner.face ||
+            !coordinates_by_vertex.emplace(std::pair{corner.face, expected->second->vertex}, corner.uv).second) {
             return core::Result<void>::failure(validation(
                 "unique-lightmap UV artifact contains an unknown corner or mismatched face identity"));
         }
-        expected_faces_by_corner.erase(expected_face);
+        expected_by_corner.erase(expected);
     }
-    if (!expected_faces_by_corner.empty()) {
+    if (!expected_by_corner.empty()) {
         return core::Result<void>::failure(validation(
             "unique-lightmap UV artifact omits source corner identities"));
     }
@@ -415,9 +503,29 @@ core::Result<void> UniqueLightmapUvArtifact::validate(
     if (auto result = rebuilt.refresh_digests(); !result) return result;
     if (rebuilt.settings_digest != settings_digest ||
         rebuilt.output_digest != output_digest || rebuilt.artifact_digest != artifact_digest ||
-        rebuilt.tiles != tiles) {
+        rebuilt.tiles != tiles || rebuilt.byte_size != byte_size) {
         return core::Result<void>::failure(validation(
             "unique-lightmap UV artifact digest does not match its recipe and coordinates"));
+    }
+    if (auto padding = validate_chart_padding(corners, static_cast<double>(recipe.padding_texels) / recipe.resolution);
+        !padding) return padding;
+    if (!detail::uv_triangulation_work_allowed(current_source.faces_sorted()))
+        return core::Result<void>::failure(validation("Lightmap UV polygon triangulation exceeds its work limit"));
+    const auto compiled = current_source.compile();
+    if (!compiled) return core::Result<void>::failure(compiled.error());
+    const auto& surface = compiled.value();
+    FaceUvCoverage coverage;
+    for (std::size_t i = 0; i < surface.triangle_faces.size(); ++i) {
+        const auto face = surface.triangle_faces[i];
+        std::array<core::Vec2d, 3U> coordinates;
+        for (std::size_t j = 0; j < coordinates.size(); ++j) {
+            const auto vertex = surface.vertex_ids[surface.indices[i * 3 + j]];
+            const auto found = coordinates_by_vertex.find({face, vertex});
+            if (found == coordinates_by_vertex.end())
+                return core::Result<void>::failure(validation("Compiled lightmap triangle lost a source corner"));
+            coordinates[j] = found->second;
+        }
+        if (auto accepted = coverage.admit(face, coordinates); !accepted) return accepted;
     }
     return core::Result<void>::success();
 }
@@ -455,9 +563,9 @@ core::Result<UniqueLightmapUvRecipe> make_unique_lightmap_uv_recipe(
     return core::Result<UniqueLightmapUvRecipe>::success(std::move(recipe));
 }
 
-core::Result<UniqueLightmapUvArtifact> compile_unique_lightmap_uv(
+static core::Result<UniqueLightmapUvArtifact> compile_planar_face_charts(
     const UniqueLightmapUvRecipe& recipe,
-    const geometry::EditableMesh& source) {
+    const geometry::EditableMesh& source, bool rechart_existing_faces) {
     if (auto result = recipe.validate(); !result) {
         return core::Result<UniqueLightmapUvArtifact>::failure(result.error());
     }
@@ -494,8 +602,9 @@ core::Result<UniqueLightmapUvArtifact> compile_unique_lightmap_uv(
 
     std::vector<FaceChart> charts;
     charts.reserve(source.face_count());
+    const auto faces = source.faces_sorted();
     std::uint64_t total_corners = 0U;
-    for (const geometry::Face& face : source.faces_sorted()) {
+    for (const geometry::Face& face : faces) {
         if (face.vertices.size() < 3U) {
             return core::Result<UniqueLightmapUvArtifact>::failure(validation(
                 "unique-lightmap UV source contains a face with fewer than three vertices"));
@@ -541,12 +650,14 @@ core::Result<UniqueLightmapUvArtifact> compile_unique_lightmap_uv(
                 "unique-lightmap UV source contains a degenerate planar face"));
         }
         const core::Vec3d anchor = positions.front();
-        for (const core::Vec3d position : positions) {
-            if (std::abs(core::dot(position - anchor, face_normal)) >
-                kPlanarityRelativeTolerance * scale) {
-                return core::Result<UniqueLightmapUvArtifact>::failure(core::Diagnostic(
-                    core::ErrorCode::unsupported,
-                    "unique-lightmap UV generation currently requires planar faces"));
+        if (!rechart_existing_faces) {
+            for (const core::Vec3d position : positions) {
+                if (std::abs(core::dot(position - anchor, face_normal)) >
+                    kPlanarityRelativeTolerance * scale) {
+                    return core::Result<UniqueLightmapUvArtifact>::failure(core::Diagnostic(
+                        core::ErrorCode::unsupported,
+                        "unique-lightmap UV generation currently requires planar faces"));
+                }
             }
         }
 
@@ -593,20 +704,6 @@ core::Result<UniqueLightmapUvArtifact> compile_unique_lightmap_uv(
             kGeometryEpsilon * scale * scale) {
             return core::Result<UniqueLightmapUvArtifact>::failure(validation(
                 "unique-lightmap UV face has zero projected area"));
-        }
-        const double winding = signed_area > 0.0 ? 1.0 : -1.0;
-        const double turn_epsilon = kGeometryEpsilon * scale * scale;
-        for (std::size_t index = 0U; index < chart.local_uvs.size(); ++index) {
-            const core::Vec2d a = chart.local_uvs[index];
-            const core::Vec2d b = chart.local_uvs[(index + 1U) % chart.local_uvs.size()];
-            const core::Vec2d c = chart.local_uvs[(index + 2U) % chart.local_uvs.size()];
-            const double turn = (b.x - a.x) * (c.y - b.y) -
-                (b.y - a.y) * (c.x - b.x);
-            if (!std::isfinite(turn) || winding * turn <= turn_epsilon) {
-                return core::Result<UniqueLightmapUvArtifact>::failure(core::Diagnostic(
-                    core::ErrorCode::unsupported,
-                    "unique-lightmap UV generation currently requires strictly convex faces"));
-            }
         }
         charts.push_back(std::move(chart));
     }
@@ -720,6 +817,309 @@ core::Result<UniqueLightmapUvArtifact> compile_unique_lightmap_uv(
         return core::Result<UniqueLightmapUvArtifact>::failure(result.error());
     }
     return core::Result<UniqueLightmapUvArtifact>::success(std::move(artifact));
+}
+
+core::Result<UniqueLightmapUvArtifact> compile_unique_lightmap_uv(
+    const UniqueLightmapUvRecipe& recipe, const geometry::EditableMesh& source) {
+    return compile_planar_face_charts(recipe, source, false);
+}
+
+core::Result<std::vector<geometry::FaceId>> uv_island_faces(
+    const geometry::EditableMesh& source, attributes::UvSetId uv_set, geometry::FaceId seed,
+    std::size_t max_source_corners) {
+    using Result = core::Result<std::vector<geometry::FaceId>>;
+    using Domain = attributes::AttributeDomain;
+    using Type = attributes::AttributeType;
+    const auto* descriptor = source.uv_sets().find(uv_set);
+    const auto* uv = descriptor ? source.attributes().find(descriptor->layer_id) : nullptr;
+    if (!source.find_face(seed) || !uv || uv->descriptor.domain != Domain::corner || uv->descriptor.type != Type::vec2)
+        return Result::failure(validation("UV island requires a source face and authored corner UVs"));
+    if (uv->values.size() > max_source_corners)
+        return Result::failure({core::ErrorCode::unsupported, "UV island exceeds the source corner limit"});
+    const auto topology = source.topology();
+    if (!topology) return Result::failure(topology.error());
+    const auto& shape = topology.value();
+    if (uv->values.size() != shape.corners.size())
+        return Result::failure(validation("UV island requires UV values on all source corners"));
+    const auto* seams = source.attributes().find(attributes::uv_seam_attribute_id(uv_set));
+    if (seams) {
+        if (seams->descriptor.domain != Domain::edge || seams->descriptor.type != Type::boolean)
+            return Result::failure(validation("UV island requires a boolean edge seam layer"));
+        if (auto valid = seams->validate(shape.edges.size()); !valid)
+            return Result::failure(valid.error().with_context("UV island seam layer"));
+    }
+
+    std::map<std::pair<geometry::FaceId, geometry::VertexId>, core::Vec2d> coordinates;
+    for (std::size_t i = 0U; i < shape.corners.size(); ++i) {
+        const auto& corner = shape.corners[i];
+        const auto* point = std::get_if<core::Vec2d>(&uv->values[i]);
+        if (!point || !point->finite() || !coordinates.emplace(std::pair{corner.face, corner.vertex}, *point).second)
+            return Result::failure(validation("UV island has invalid corner data"));
+    }
+    const auto face_for_half = [&shape](geometry::HalfEdgeId id) {
+        const auto side = std::lower_bound(shape.half_edges.begin(), shape.half_edges.end(), id,
+            [](const auto& half, auto key) { return half.id < key; });
+        return side != shape.half_edges.end() && side->id == id ? side->face : geometry::FaceId{};
+    };
+    std::map<geometry::FaceId, std::vector<geometry::FaceId>> adjacent;
+    for (std::size_t i = 0U; i < shape.edges.size(); ++i) {
+        const auto& edge = shape.edges[i];
+        if (!edge.second_half_edge || (seams && std::get<bool>(seams->values[i]))) continue;
+        const auto first = face_for_half(edge.first_half_edge);
+        const auto second = face_for_half(*edge.second_half_edge);
+        if (!first || !second) return Result::failure(validation("UV island lost a shared edge side"));
+        const auto matches = [&](geometry::VertexId vertex) {
+            const auto a = coordinates.find({first, vertex}), b = coordinates.find({second, vertex});
+            return a != coordinates.end() && b != coordinates.end() &&
+                (a->second - b->second).length_squared() <= attributes::kUvInspectionSeamToleranceSquared;
+        };
+        if (matches(edge.first) && matches(edge.second)) {
+            adjacent[first].push_back(second);
+            adjacent[second].push_back(first);
+        }
+    }
+    std::vector<geometry::FaceId> island{seed};
+    std::set<geometry::FaceId> visited{seed};
+    for (std::size_t i = 0U; i < island.size(); ++i) {
+        const auto links = adjacent.find(island[i]);
+        if (links == adjacent.end()) continue;
+        for (const auto neighbor : links->second) {
+            if (visited.insert(neighbor).second) island.push_back(neighbor);
+        }
+    }
+    std::sort(island.begin(), island.end());
+    return Result::success(std::move(island));
+}
+
+core::Result<DegenerateUvRepairProduct> repair_degenerate_uv_faces(
+    const geometry::EditableMesh& source, const DegenerateUvRepairSettings& settings) {
+    using Result = core::Result<DegenerateUvRepairProduct>;
+    using Domain = attributes::AttributeDomain;
+    using Type = attributes::AttributeType;
+    const auto* descriptor = source.uv_sets().find(settings.source_uv_set);
+    const auto* uv = descriptor ? source.attributes().find(descriptor->layer_id) : nullptr;
+    if (!uv || uv->descriptor.domain != Domain::corner || uv->descriptor.type != Type::vec2 ||
+        uv->values.empty() || uv->values.size() > DegenerateUvRepairSettings::kMaxSourceCorners)
+        return Result::failure(validation("UV repair requires a bounded authored corner UV set"));
+    const auto suffix = std::to_string(settings.output_uv_set);
+    const auto output_layer = "uv.repaired." + suffix;
+    const auto output_seams = attributes::uv_seam_attribute_id(settings.output_uv_set);
+    if (settings.output_uv_set == 0U || source.uv_sets().find(settings.output_uv_set) ||
+        source.attributes().find(output_layer) || source.attributes().find(output_seams) ||
+        settings.maximum_tiles == 0U || settings.maximum_tiles > kMaxUniqueLightmapUdimTiles)
+        return Result::failure(validation("UV repair requires a new output identity and a valid tile bound"));
+    if (!safe_text(settings.project_namespace, 1024U) || settings.mesh_asset == 0U ||
+        !valid_uv_tile_settings(settings.resolution, settings.padding_texels, settings.maximum_tiles))
+        return Result::failure(validation("UV repair requires valid source scope and tile settings"));
+    const auto topology = source.topology();
+    if (!topology) return Result::failure(topology.error());
+    const auto& corners = topology.value().corners;
+    if (uv->values.size() != corners.size()) return Result::failure(validation("UV repair source corners changed"));
+    const auto compiled = source.compile();
+    if (!compiled) return Result::failure(compiled.error());
+
+    std::map<std::pair<geometry::FaceId, geometry::VertexId>, std::size_t> coordinate_slots;
+    for (std::size_t i = 0U; i < corners.size(); ++i) {
+        const auto* point = std::get_if<core::Vec2d>(&uv->values[i]);
+        if (!point || !point->finite() || !coordinate_slots.emplace(std::pair{corners[i].face, corners[i].vertex}, i).second)
+            return Result::failure(validation("UV repair source has malformed or ambiguous corners"));
+    }
+    const auto& triangles = compiled.value();
+    const auto triangle_uv = [&](const auto& values, std::size_t triangle) {
+        const auto face = triangles.triangle_faces[triangle];
+        const auto point = [&](std::size_t edge) {
+            const auto vertex = triangles.vertex_ids[triangles.indices[triangle * 3U + edge]];
+            return std::get<core::Vec2d>(values[coordinate_slots.at({face, vertex})]);
+        };
+        return std::array{point(0U), point(1U), point(2U)};
+    };
+    const auto area_twice = [](const std::array<core::Vec2d, 3U>& triangle) {
+        const auto a = triangle[1U] - triangle[0U];
+        const auto b = triangle[2U] - triangle[0U];
+        return a.x * b.y - a.y * b.x;
+    };
+    const auto& pair = settings.overlap_pair;
+    const bool move_island = pair && pair->relocate_island;
+    if (pair && (!pair->relocate || !pair->keep || pair->relocate == pair->keep))
+        return Result::failure(validation("UV overlap repair requires two distinct source faces"));
+    std::set<geometry::FaceId> affected;
+    std::vector<std::array<core::Vec2d, 3U>> relocated_uv, retained_uv;
+    geometry::FaceId winding_face;
+    double previous_uv_area = 0.0;
+    for (std::size_t i = 0U; i < triangles.triangle_faces.size(); ++i) {
+        const auto face = triangles.triangle_faces[i];
+        if (pair && face != pair->relocate && face != pair->keep) continue;
+        if (face != winding_face) {
+            winding_face = face;
+            previous_uv_area = 0.0;
+        }
+        const auto coordinates = triangle_uv(uv->values, i);
+        const double area = area_twice(coordinates);
+        if (!std::isfinite(area)) return Result::failure(validation("UV repair cannot measure a source triangle"));
+        if (std::abs(area) <= attributes::kDegenerateUvTwiceArea) {
+            if (!pair) affected.insert(face);
+        } else if (pair) {
+            auto& destination = face == pair->relocate ? relocated_uv : retained_uv;
+            destination.push_back(coordinates);
+        } else {
+            if (previous_uv_area != 0.0 && (previous_uv_area > 0.0) != (area > 0.0))
+                affected.insert(face);
+            previous_uv_area = area;
+        }
+    }
+    if (pair) {
+        constexpr std::size_t max_pair_checks = 1'000'000U;
+        std::size_t checks = 0U;
+        bool observed = false;
+        for (const auto& first : relocated_uv) {
+            for (const auto& second : retained_uv) {
+                if (checks++ == max_pair_checks)
+                    return Result::failure(validation("UV overlap repair reached its pair check limit"));
+                if (attributes::uv_triangles_overlap_with_area(first, second)) {
+                    observed = true;
+                    break;
+                }
+            }
+            if (observed) break;
+        }
+        if (!observed) return Result::failure(validation("The requested faces have no positive-area UV overlap"));
+        if (move_island) {
+            const auto island = uv_island_faces(source, settings.source_uv_set, pair->relocate,
+                DegenerateUvRepairSettings::kMaxSourceCorners);
+            if (!island) return Result::failure(island.error());
+            if (std::binary_search(island.value().begin(), island.value().end(), pair->keep))
+                return Result::failure(validation("An overlap within one island requires moving a face"));
+            affected.insert(island.value().begin(), island.value().end());
+        } else {
+            affected.insert(pair->relocate);
+        }
+    }
+    if (affected.empty()) return Result::failure(validation("The source set has no collapsed or folded UV faces"));
+
+    struct Box { core::Vec2d minimum, maximum; };
+    const auto expand = [](Box& box, core::Vec2d point) {
+        box.minimum.x = std::min(box.minimum.x, point.x);
+        box.minimum.y = std::min(box.minimum.y, point.y);
+        box.maximum.x = std::max(box.maximum.x, point.x);
+        box.maximum.y = std::max(box.maximum.y, point.y);
+    };
+    std::optional<Box> island_bounds;
+    std::map<geometry::FaceId, Box> preserved;
+    for (std::size_t i = 0U; i < corners.size(); ++i) {
+        const auto point = std::get<core::Vec2d>(uv->values[i]);
+        if (affected.contains(corners[i].face)) {
+            if (move_island) {
+                if (!island_bounds) island_bounds = Box{point, point};
+                else expand(*island_bounds, point);
+            }
+            continue;
+        }
+        expand(preserved.try_emplace(corners[i].face, Box{point, point}).first->second, point);
+    }
+    std::vector<std::uint32_t> empty_tiles;
+    for (std::uint32_t i = 0U; i < kMaxUniqueLightmapUdimTiles && empty_tiles.size() < settings.maximum_tiles; ++i) {
+        const double u = i % 10U;
+        const double v = i / 10U;
+        const bool occupied = std::any_of(preserved.begin(), preserved.end(), [&](const auto& face) {
+            const auto& box = face.second;
+            return box.maximum.x >= u && box.minimum.x <= u + 1.0 &&
+                box.maximum.y >= v && box.minimum.y <= v + 1.0;
+        });
+        if (!occupied) empty_tiles.push_back(i);
+    }
+    if (empty_tiles.empty()) return Result::failure(validation("No empty standard UDIM tile can hold repaired charts"));
+
+    std::vector<geometry::FaceId> faces(affected.begin(), affected.end());
+    const auto output_name = "Repaired UV " + suffix;
+    auto output_uvs = uv->values;
+    std::vector<std::uint32_t> tiles;
+    if (move_island) {
+        if (!island_bounds) return Result::failure(validation("UV island has no source coordinates"));
+        const double pad = static_cast<double>(settings.padding_texels) / settings.resolution;
+        const auto size = island_bounds->maximum - island_bounds->minimum;
+        if (!size.finite() || size.x > 1.0 - 2.0 * pad || size.y > 1.0 - 2.0 * pad)
+            return Result::failure(validation("UV island cannot fit in one tile at its authored scale and requested padding"));
+        const auto tile = empty_tiles.front();
+        const core::Vec2d origin{static_cast<double>(tile % 10U) + pad, static_cast<double>(tile / 10U) + pad};
+        for (std::size_t i = 0U; i < corners.size(); ++i) {
+            if (affected.contains(corners[i].face))
+                output_uvs[i] = (std::get<core::Vec2d>(uv->values[i]) - island_bounds->minimum) + origin;
+        }
+        tiles.push_back(1001U + tile);
+    } else {
+        auto subset = source.copy_face_topology(faces);
+        if (!subset) return Result::failure(subset.error());
+        auto binding = bind_bake_source(mesh_identity(settings.project_namespace, settings.mesh_asset), subset.value());
+        if (!binding) return Result::failure(binding.error());
+        const UniqueLightmapUvRecipe recipe{
+            .project_namespace = settings.project_namespace,
+            .mesh_asset = settings.mesh_asset,
+            .source = std::move(binding).value(),
+            .output_uv_set = settings.output_uv_set,
+            .output_name = output_name,
+            .output_layer_id = output_layer,
+            .resolution = settings.resolution,
+            .padding_texels = settings.padding_texels,
+            .maximum_udim_tiles = static_cast<std::uint32_t>(empty_tiles.size())};
+        const auto charts = compile_planar_face_charts(recipe, subset.value(), true);
+        if (!charts) return Result::failure(charts.error().with_context("UV repair charts"));
+        for (const auto& corner : charts.value().corners) {
+            const auto slot = std::lower_bound(corners.begin(), corners.end(), corner.corner,
+                [](const auto& record, auto key) { return record.id < key; });
+            const auto chart_tile = corner.udim_tile - 1001U;
+            if (slot == corners.end() || slot->id != corner.corner || slot->face != corner.face ||
+                chart_tile >= empty_tiles.size())
+                return Result::failure(validation("Repaired chart lost its source corner or tile"));
+            const auto tile = empty_tiles[chart_tile];
+            output_uvs[static_cast<std::size_t>(slot - corners.begin())] = corner.uv + core::Vec2d{
+                static_cast<double>(tile % 10U) - static_cast<double>(chart_tile % 10U),
+                static_cast<double>(tile / 10U) - static_cast<double>(chart_tile / 10U)};
+        }
+        for (const auto& tile : charts.value().tiles)
+            tiles.push_back(1001U + empty_tiles[tile.udim_tile - 1001U]);
+    }
+    FaceUvCoverage coverage;
+    for (std::size_t i = 0U; i < triangles.triangle_faces.size(); ++i) {
+        const auto face = triangles.triangle_faces[i];
+        if (!affected.contains(face)) continue;
+        const auto coordinates = triangle_uv(output_uvs, i);
+        if (move_island) {
+            const double area = area_twice(coordinates);
+            const double original = area_twice(triangle_uv(uv->values, i));
+            constexpr auto epsilon = attributes::kDegenerateUvTwiceArea;
+            if (!std::isfinite(area) || !std::isfinite(original) || std::abs(area - original) > epsilon ||
+                (std::abs(area) <= epsilon) != (std::abs(original) <= epsilon))
+                return Result::failure(validation("UV island translation would change the triangle layout"));
+            continue;
+        }
+        if (const auto accepted = coverage.admit(face, coordinates); !accepted)
+            return Result::failure(accepted.error());
+    }
+
+    auto attribute_set = source.attributes();
+    if (auto added = attribute_set.add_layer({{output_layer, Domain::corner, Type::vec2}, std::move(output_uvs)}); !added)
+        return Result::failure(added.error());
+    if (const auto* seam = source.attributes().find(attributes::uv_seam_attribute_id(settings.source_uv_set))) {
+        if (seam->descriptor.domain != Domain::edge || seam->descriptor.type != Type::boolean)
+            return Result::failure(validation("UV repair source seam layer has an invalid type"));
+        auto carried = *seam;
+        carried.descriptor.id = output_seams;
+        if (auto added = attribute_set.add_layer(std::move(carried)); !added) return Result::failure(added.error());
+    }
+    auto uv_sets = source.uv_sets();
+    if (auto added = uv_sets.add({settings.output_uv_set, output_name, output_layer, false, false, false, 2U}); !added)
+        return Result::failure(added.error());
+    auto mesh = source;
+    if (auto set = mesh.set_attribute_payload(std::move(attribute_set), std::move(uv_sets)); !set)
+        return Result::failure(set.error());
+    if (move_island) {
+        const auto moved = uv_island_faces(mesh, settings.output_uv_set, pair->relocate,
+            DegenerateUvRepairSettings::kMaxSourceCorners);
+        if (!moved) return Result::failure(moved.error());
+        if (moved.value() != faces)
+            return Result::failure(validation("UV island translation would change seam connectivity"));
+    }
+    return Result::success({std::move(mesh), std::move(faces), std::move(tiles)});
 }
 
 core::Result<void> apply_unique_lightmap_uv(
