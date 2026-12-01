@@ -56,6 +56,11 @@ public:
     // budget cannot honor the requested spacing.
     [[nodiscard]] core::Result<std::vector<CurveSample>> sample_arc_length(
         double target_spacing) const;
+    // Distributes stations by approximate arc length over the entire path.
+    // Segment joints do not force extra stations. The end station is included
+    // even when it closes the path; callers can discard the coincident seam.
+    [[nodiscard]] core::Result<std::vector<CurveSample>> sample_continuous_arc_length(
+        double target_spacing, std::size_t max_samples) const;
     [[nodiscard]] std::string serialize() const;
     [[nodiscard]] static core::Result<CurvePath> deserialize(std::string_view text);
 };

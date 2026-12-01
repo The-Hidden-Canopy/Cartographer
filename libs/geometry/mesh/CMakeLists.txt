@@ -1,9 +1,12 @@
 add_library(carto_geometry STATIC
+    src/boolean.cpp
+    src/bridge.cpp
     src/curve_path.cpp
     src/mesh.cpp
     src/primitives.cpp
     src/road_surface.cpp
     src/sign.cpp
+    src/subdivision.cpp
     src/sweep.cpp
     src/topology_edit.cpp
 )
