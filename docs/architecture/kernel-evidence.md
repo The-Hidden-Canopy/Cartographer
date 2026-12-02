@@ -56,3 +56,7 @@ authority. Full IBL and production render-graph scheduling/parity, final output
 encoding, input/DPI behavior, GPU timing, throughput, power, 8K
 frame/readback performance, training, promotion, and outbound telemetry remain
 unclaimed.
+
+## Evidence review dimensions
+
+See [Canopy evidence review dimensions](../CANOPY_EVIDENCE_REVIEW.md) for optional human-reviewed annotations. Existing runtime contracts and ownership remain unchanged.
