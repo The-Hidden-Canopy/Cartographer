@@ -18,3 +18,5 @@ The companion [metadata schema](CANOPY_EVIDENCE_REVIEW_V1.schema.json) is a decl
 ## Product evidence boundary
 
 Creative authoring evidence: distinguish source, artifact, receipt and independently reviewed combined result. Existing local evidence ledger, operation descriptors and verification reports remain authoritative for their own scope. No telemetry export or ABI change.
+
+See the [v2 depth proposal](CANOPY_EVIDENCE_REVIEW_V2.md) for optional structured identities, time, scope, relationships and review metadata. V1 and existing runtime contracts remain unchanged.
