@@ -53,3 +53,7 @@ Verification: `cartographer_verification_capability_ledger_tests`,
 semantics, explicit non-claims, stale-source fail-closed publication, payload
 corruption rejection, gate drift detection, report determinism, and
 hostile-input rejection.
+
+## Evidence review dimensions
+
+See [Canopy evidence review dimensions](../CANOPY_EVIDENCE_REVIEW.md) for optional human-reviewed annotations. Existing runtime contracts and ownership remain unchanged.
