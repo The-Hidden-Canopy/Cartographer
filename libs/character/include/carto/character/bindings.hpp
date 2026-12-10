@@ -28,8 +28,8 @@ struct PinnedSourceRef {
 
 // What a seam or guide attaches to: one joint or one control.
 struct BindingAttachment {
-    kinematic::JointId joint;
-    ControlId control;
+    kinematic::JointId joint{};
+    ControlId control{};
 
     [[nodiscard]] bool is_joint() const noexcept { return joint.value != 0U; }
     [[nodiscard]] core::Result<void> validate() const;

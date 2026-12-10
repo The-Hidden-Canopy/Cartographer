@@ -17,7 +17,7 @@ class KinematicGraph;
 
 // One weighted joint influence on a mesh vertex.
 struct JointInfluence {
-    JointId joint;
+    JointId joint{};
     double weight = 0.0;
 };
 

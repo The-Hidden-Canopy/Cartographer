@@ -76,7 +76,7 @@ struct AuthoringViewportRequest {
     std::map<scene::ObjectId, core::Transform> transform_overrides;
     // Decoded digest-bound source pixels are derived data, never project truth.
     // Hosts populate this library from the saved project's content-addressed store.
-    std::shared_ptr<const AuthoringTextureLibrary> textures;
+    std::shared_ptr<const AuthoringTextureLibrary> textures{};
     // Derived viewport quality, not a second authored light source. The saved
     // light's casts_shadows flag still owns whether it casts a shadow.
     struct Shadows {

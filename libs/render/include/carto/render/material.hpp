@@ -162,7 +162,7 @@ using MaterialId = std::uint64_t;
 
 struct MaterialAsset {
     MaterialId id = 0U;
-    std::string name;
+    std::string name{};
     StandardMaterial definition;
     core::Revision revision{};
 

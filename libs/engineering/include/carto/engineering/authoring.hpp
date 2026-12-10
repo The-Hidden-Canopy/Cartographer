@@ -84,7 +84,7 @@ struct EngineeringSource {
 struct EngineeringPart {
     Id id = 0U;
     std::string external_id;
-    std::string name;
+    std::string name{};
     std::string revision;
     std::string material;
     std::optional<double> nominal_mass;
@@ -221,7 +221,7 @@ struct InspectionTarget {
 struct WorkcellEntity {
     Id id = 0U;
     WorkcellEntityKind kind = WorkcellEntityKind::fixture;
-    std::string name;
+    std::string name{};
     core::Transform transform = core::Transform::identity();
     std::string source;
     bool enabled = true;

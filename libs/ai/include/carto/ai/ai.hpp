@@ -47,7 +47,7 @@ enum class ParameterUnit : std::uint8_t {
 };
 
 struct ParameterDefinition {
-    std::string name;
+    std::string name{};
     ParameterType type = ParameterType::scalar;
     ParameterUnit unit = ParameterUnit::none;
     std::optional<double> minimum;

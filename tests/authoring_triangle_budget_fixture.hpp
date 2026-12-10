@@ -13,7 +13,7 @@ inline Fixture triangle_budget_fixture() {
     constexpr std::uint64_t requested_scene_triangles = 4'194'304;
     static_assert(requested_scene_triangles % instance_triangles == 0);
     constexpr auto instance_count = requested_scene_triangles / instance_triangles;
-    std::vector<geometry::Vertex> vertices;
+    std::vector<geometry::Vertex> vertices{};
     std::vector<geometry::Face> faces;
     for (std::uint64_t y = 0; y <= cells; ++y)
         for (std::uint64_t x = 0; x <= cells; ++x)

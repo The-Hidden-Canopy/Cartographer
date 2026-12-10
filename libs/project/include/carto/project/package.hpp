@@ -18,7 +18,7 @@ struct PackageManifest {
     static constexpr std::uint32_t kCurrentFormatVersion = 2U;
 
     std::string project_id;
-    std::string name;
+    std::string name{};
     std::string units = "meter";
     std::string up_axis = "z";
     std::optional<assets::Sha256Digest> evaluation_graph_blob = std::nullopt;

@@ -45,8 +45,8 @@ enum class ArbitrationRule : std::uint8_t {
 
 // A referent a constraint acts on: one joint or one control, never both.
 struct ConstraintTargetRef {
-    kinematic::JointId joint;
-    ControlId control;
+    kinematic::JointId joint{};
+    ControlId control{};
 
     [[nodiscard]] bool is_joint() const noexcept { return joint.value != 0U; }
     [[nodiscard]] bool is_control() const noexcept { return control.value != 0U; }

@@ -55,8 +55,8 @@ struct EventRef {
 
 // A joint or control this document is allowed to address, exactly one set.
 struct MotionTargetRef {
-    kinematic::JointId joint;
-    ControlId control;
+    kinematic::JointId joint{};
+    ControlId control{};
 
     [[nodiscard]] core::Result<void> validate() const;
     [[nodiscard]] bool operator==(const MotionTargetRef&) const noexcept = default;

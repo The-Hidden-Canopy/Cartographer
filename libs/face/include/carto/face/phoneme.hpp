@@ -70,7 +70,7 @@ public:
     static constexpr std::size_t kMaxSerializedBytes = 64U * 1024U;
 
     std::uint32_t schema_version = kSchemaVersion;
-    std::string name; // e.g. "english-basic-16"
+    std::string name{}; // e.g. "english-basic-16"
     std::string locale;
     assets::Sha256Digest inventory_digest{};
     std::vector<VisemeMappingEntry> entries; // sorted by phoneme, unique

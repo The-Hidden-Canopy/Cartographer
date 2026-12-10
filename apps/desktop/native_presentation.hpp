@@ -14,7 +14,7 @@ namespace carto::studio {
 
 enum class AdapterClass { other, cpu, virtual_gpu, integrated_gpu, discrete_gpu };
 struct PresentationAdapter {
-    std::string name;
+    std::string name{};
     AdapterClass kind = AdapterClass::other;
     std::uint32_t vendor = 0, device = 0;
     std::uint64_t local_memory = 0;

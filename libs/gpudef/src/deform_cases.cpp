@@ -21,8 +21,8 @@ core::Diagnostic refused(std::string message) {
     return core::Diagnostic(core::ErrorCode::unsupported, std::move(message));
 }
 
-std::set<std::uint32_t> referenced_joints(const SkinInputView& skin) {
-    std::set<std::uint32_t> joints;
+std::set<std::uint64_t> referenced_joints(const SkinInputView& skin) {
+    std::set<std::uint64_t> joints;
     for (const kinematic::JointInfluence& influence : skin.influences) {
         joints.insert(influence.joint.value);
     }
@@ -228,7 +228,7 @@ core::Vec3d dqs_deform_position(
 // quaternions for the skinning cases (empty otherwise).
 core::Result<std::vector<deform::DualQuaternion>> prepare_case(
     const CaseParityInput& input,
-    std::set<std::uint32_t>& joints_out) {
+    std::set<std::uint64_t>& joints_out) {
     switch (input.deformation_case) {
     case DeformationCase::linear_blend_skinning:
     case DeformationCase::dual_quaternion_skinning: {
@@ -245,7 +245,7 @@ core::Result<std::vector<deform::DualQuaternion>> prepare_case(
             return core::Result<std::vector<deform::DualQuaternion>>::failure(invalid(
                 "skin influence references a joint without a skin matrix"));
         }
-        for (const std::uint32_t joint : joints_out) {
+        for (const std::uint64_t joint : joints_out) {
             if (!input.skin_matrices[joint].finite()) {
                 return core::Result<std::vector<deform::DualQuaternion>>::failure(invalid(
                     "skin matrices must be finite"));
@@ -255,7 +255,7 @@ core::Result<std::vector<deform::DualQuaternion>> prepare_case(
             return core::Result<std::vector<deform::DualQuaternion>>::success({});
         }
         std::vector<deform::DualQuaternion> joint_dq(input.skin_matrices.size());
-        for (const std::uint32_t joint : joints_out) {
+        for (const std::uint64_t joint : joints_out) {
             auto rigid = rigid_transform_from_mat34(input.skin_matrices[joint]);
             if (!rigid) {
                 return core::Result<std::vector<deform::DualQuaternion>>::failure(
@@ -527,7 +527,7 @@ namespace {
 core::Result<std::vector<core::Vec3d>> evaluate_case_lane(
     const CaseParityInput& input,
     bool source_lane) {
-    std::set<std::uint32_t> referenced_joints;
+    std::set<std::uint64_t> referenced_joints;
     auto prepared = prepare_case(input, referenced_joints);
     if (!prepared) {
         return core::Result<std::vector<core::Vec3d>>::failure(prepared.error());
@@ -904,7 +904,7 @@ core::Result<CaseParityReceipt> run_case_parity(const CaseParityInput& input) {
     context.max_skin_scale = 0.0;
     if (input.deformation_case == DeformationCase::linear_blend_skinning ||
         input.deformation_case == DeformationCase::dual_quaternion_skinning) {
-        for (const std::uint32_t joint : referenced_joints(input.skin)) {
+        for (const std::uint64_t joint : referenced_joints(input.skin)) {
             const Mat34& matrix = input.skin_matrices[joint];
             const double scale = std::max({
                 std::abs(matrix.rows[0]) + std::abs(matrix.rows[1]) +

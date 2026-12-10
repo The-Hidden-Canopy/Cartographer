@@ -549,6 +549,18 @@ gpudef::CaseParityInput make_lbs_case_input(
     return input;
 }
 
+// A joint id past 32 bits must not wrap onto a small matrix index and skin with the wrong joint.
+void test_case_refuses_joint_ids_beyond_the_matrix_palette() {
+    FixtureSkin skin = make_skin();
+    skin.influences[2U].joint = kinematic::JointId{(std::uint64_t{1U} << 32U) + 1U};
+    const std::vector<gpudef::Mat34> matrices = rigid_skin_matrices();
+    const gpudef::CaseParityInput input =
+        make_lbs_case_input(skin, matrices, gpudef::QuantizationMode::fp32);
+    require(!gpudef::run_case_reference(input), "reference lane refuses a joint id beyond the palette");
+    require(!gpudef::run_case_emulation(input), "emulation lane refuses a joint id beyond the palette");
+    require(!gpudef::run_case_parity(input), "parity run refuses a joint id beyond the palette");
+}
+
 void test_case_parity_lbs_exact_and_deterministic() {
     const FixtureSkin skin = make_skin();
     const std::vector<gpudef::Mat34> matrices = rigid_skin_matrices();
@@ -1101,6 +1113,7 @@ int main() {
     test_hostile_inputs();
     test_half_codec_known_values();
     test_case_parity_lbs_exact_and_deterministic();
+    test_case_refuses_joint_ids_beyond_the_matrix_palette();
     test_case_parity_dqs();
     test_case_parity_morph_stage();
     test_case_parity_corrective_driver();

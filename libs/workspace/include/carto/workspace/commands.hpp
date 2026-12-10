@@ -36,7 +36,7 @@ namespace carto::workspace {
 
 struct RigAddJoint {
     core::Revision expected_source_revision;
-    kinematic::JointId joint;
+    kinematic::JointId joint{};
     std::optional<kinematic::JointId> parent;
     core::Transform rest = core::Transform::identity();
     kinematic::JointKind kind = kinematic::JointKind::fixed;
@@ -45,39 +45,39 @@ struct RigAddJoint {
 
 struct RigRemoveJoint {
     core::Revision expected_source_revision;
-    kinematic::JointId joint;
+    kinematic::JointId joint{};
 };
 
 struct RigSetRest {
     core::Revision expected_source_revision;
-    kinematic::JointId joint;
+    kinematic::JointId joint{};
     core::Transform rest = core::Transform::identity();
 };
 
 struct RigAddControl {
     core::Revision expected_source_revision;
-    character::ControlId control;
+    character::ControlId control{};
     character::ControlShape shape = character::ControlShape::locator;
     core::Transform rest = core::Transform::identity();
-    std::vector<kinematic::JointId> affected_joints;
+    std::vector<kinematic::JointId> affected_joints{};
     std::uint8_t allowed_axes = 0U;
     std::string control_set;
 };
 
 struct RigRemoveControl {
     core::Revision expected_source_revision;
-    character::ControlId control;
+    character::ControlId control{};
 };
 
 struct RigSetControlAxes {
     core::Revision expected_source_revision;
-    character::ControlId control;
+    character::ControlId control{};
     std::uint8_t allowed_axes = 0U;
 };
 
 struct RigBindAttachment {
     core::Revision expected_source_revision;
-    kinematic::JointId joint;
+    kinematic::JointId joint{};
     character::MeshAssetRef mesh;
     core::Transform offset = core::Transform::identity();
     std::string role;
@@ -85,7 +85,7 @@ struct RigBindAttachment {
 
 struct RigUnbindAttachment {
     core::Revision expected_source_revision;
-    kinematic::JointId joint;
+    kinematic::JointId joint{};
     std::uint64_t mesh_asset = 0U;
 };
 
@@ -132,7 +132,7 @@ struct AnimateRemoveKey {
 // An insert or exact erase on an existing raw control-axis track. For erase,
 // key carries the exact stored key, including tangents and signed values.
 struct ControlTrackKeyEdit {
-    character::ControlId control;
+    character::ControlId control{};
     std::uint8_t axis = 0U;
     assets::Sha256Digest expected_curve_digest;
     motion::CurveKey key;

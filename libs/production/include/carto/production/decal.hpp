@@ -50,7 +50,7 @@ struct DecalProjectedVertex {
 struct DecalProjectedPolygon {
     geometry::FaceId source_face;
     std::uint32_t source_triangle = 0U;
-    std::vector<DecalProjectedVertex> vertices;
+    std::vector<DecalProjectedVertex> vertices{};
 };
 
 struct DecalProjection {

@@ -129,7 +129,7 @@ struct PreparationOperationRequest {
     const PreparedLinkedSceneInput* linked = nullptr;
     // Explicitly describes the source geometry when a legacy project label
     // does not. It never changes the editable document or its local transforms.
-    std::optional<PreparedCoordinateConvention> coordinate_override;
+    std::optional<PreparedCoordinateConvention> coordinate_override{};
 };
 
 struct PreparationOperationReport {

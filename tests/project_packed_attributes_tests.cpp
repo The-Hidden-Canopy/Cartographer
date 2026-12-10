@@ -67,8 +67,8 @@ int main() {
         std::size_t faces = 0U;
         for (int z = 0; z < n; ++z)
             for (int x = 0; x < n; ++x) {
-                const auto a = ids[z * (n + 1) + x], b = ids[z * (n + 1) + x + 1];
-                const auto c = ids[(z + 1) * (n + 1) + x + 1], d = ids[(z + 1) * (n + 1) + x];
+                const auto a = ids[static_cast<std::size_t>(z * (n + 1) + x)], b = ids[static_cast<std::size_t>(z * (n + 1) + x + 1)];
+                const auto c = ids[static_cast<std::size_t>((z + 1) * (n + 1) + x + 1)], d = ids[static_cast<std::size_t>((z + 1) * (n + 1) + x)];
                 require(bool(mesh.add_face({a, b, c})), "face a");
                 require(bool(mesh.add_face({a, c, d})), "face b");
                 faces += 2U;

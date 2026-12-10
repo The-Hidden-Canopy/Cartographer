@@ -205,7 +205,7 @@ struct VariantEdit {
 
 struct VariantLayer {
     VariantLayerId id;
-    std::string name;
+    std::string name{};
     core::Revision base_project_revision;
     std::vector<VariantEdit> edits;
 

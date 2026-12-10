@@ -437,7 +437,7 @@ struct AgentGhostRecomputeReceipt {
 };
 
 struct ObjectStateDetail {
-    std::string name;
+    std::string name{};
     core::Transform local_transform = core::Transform::identity();
     std::optional<scene::ObjectId> parent;
     std::optional<std::uint64_t> mesh_asset;
@@ -996,7 +996,7 @@ struct WorldVariantEditSourceSummary {
 };
 
 struct WorldVariantLayerSourceSummary {
-    std::string name;
+    std::string name{};
     std::uint64_t base_project_revision = 0U;
     std::size_t edit_count = 0U;
     std::vector<WorldVariantEditSourceSummary> edit_sample;
@@ -1525,7 +1525,7 @@ struct MeshChange {
     std::size_t after_vertices = 0U;
     std::size_t before_faces = 0U;
     std::size_t after_faces = 0U;
-    std::vector<VertexValueChange> vertices;
+    std::vector<VertexValueChange> vertices{};
     std::vector<FaceTopologyChange> faces;
     std::vector<AttributeLayerChange> attribute_layers;
     std::vector<UvSetChange> uv_sets;
@@ -1818,7 +1818,7 @@ private:
 struct AgentDemonstrationRecipe {
     static constexpr std::uint32_t kFormatVersion = 1U;
 
-    std::string name;
+    std::string name{};
     AgentDemonstrationTrace trace;
 
     [[nodiscard]] core::Result<void> validate() const;

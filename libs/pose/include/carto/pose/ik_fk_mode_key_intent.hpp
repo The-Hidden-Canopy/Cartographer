@@ -32,7 +32,7 @@ struct ModeIntentCrosswalk {
     motion::AnimationLayerId layer;
     motion::MotionCurveId curve;
     assets::Sha256Digest curve_digest;
-    character::ControlId control;
+    character::ControlId control{};
     std::uint8_t axis = 0U;
     [[nodiscard]] core::Result<void> validate() const;
 };

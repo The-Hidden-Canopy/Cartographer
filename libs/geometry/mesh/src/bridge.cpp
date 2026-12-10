@@ -201,8 +201,8 @@ struct Belt {
             box.min = {std::min(box.min.x, point->x), std::min(box.min.y, point->y)};
             box.max = {std::max(box.max.x, point->x), std::max(box.max.y, point->y)};
         }
-        for (const auto& entry : faces) {
-            const auto& box = entry.second;
+        for (const auto& face_entry : faces) {
+            const auto& box = face_entry.second;
             const auto first_u = tile_bound(std::floor(box.min.x));
             const auto last_u = tile_bound(std::ceil(box.max.x));
             const auto first_v = tile_bound(std::floor(box.min.y));
@@ -363,10 +363,10 @@ bool material(const attributes::AttributeLayerDescriptor& layer) {
 }
 
 struct SurfaceTriangle {
-    FaceId face;
-    std::array<VertexId, 3U> vertices;
-    std::array<Vec3d, 3U> points;
-    core::Bounds3d bounds;
+    FaceId face{};
+    std::array<VertexId, 3U> vertices{};
+    std::array<Vec3d, 3U> points{};
+    core::Bounds3d bounds{};
 };
 
 bool overlaps(const core::Bounds3d& a, const core::Bounds3d& b, double tolerance) {

@@ -120,7 +120,7 @@ struct SculptStroke {
 
 struct SculptLayer {
     std::string identity;
-    std::string name;
+    std::string name{};
     bool visible = true;
     double weight = 1.0;
     std::vector<SculptStroke> strokes;

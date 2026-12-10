@@ -63,7 +63,7 @@ struct AutorigLandmarkConstraint final {
 struct AutorigAllowedRegionConstraint final {
     std::string id;
     std::string part_id;
-    std::vector<geometry::VertexId> vertices;
+    std::vector<geometry::VertexId> vertices{};
     AutorigConstraintProvenance provenance;
 
     [[nodiscard]] core::Result<void> validate() const;

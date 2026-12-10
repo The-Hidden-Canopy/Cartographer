@@ -43,7 +43,7 @@ enum class SelectionExpansion {
 struct ComponentSelectionGroup {
     scene::ObjectId object;
     core::Revision mesh_revision;
-    std::vector<geometry::VertexId> vertices;
+    std::vector<geometry::VertexId> vertices{};
     std::vector<geometry::VertexId> vertex_selection_order;
     std::vector<geometry::EdgeId> edges;
     std::vector<geometry::FaceId> faces;

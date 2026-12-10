@@ -11,7 +11,7 @@ namespace carto::kinematic {
 // derived from a normalized control position and authored limits; it is not
 // current pose, simulation state, or serialized project truth.
 struct HingePosePreview {
-    JointId joint;
+    JointId joint{};
     core::Vec3d pivot_in_root;
     core::Vec3d axis_in_root;
     double angle_radians = 0.0;

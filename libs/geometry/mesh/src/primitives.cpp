@@ -709,7 +709,7 @@ core::Result<EditableMesh> make_turned_solid_stair(
         return id;
     };
     const auto position = [&](GridPoint point, std::uint32_t elevation) {
-        return core::Vec3d{across[point.x] - center_x, elevation * parameters.riser, forward[point.z] - center_z};
+        return core::Vec3d{across[static_cast<std::size_t>(point.x)] - center_x, elevation * parameters.riser, forward[static_cast<std::size_t>(point.z)] - center_z};
     };
     const auto vertex = [&](GridPoint point, std::uint32_t elevation) {
         auto [found, inserted] = grid_vertices.try_emplace({point.x, point.z, elevation});
@@ -731,8 +731,8 @@ core::Result<EditableMesh> make_turned_solid_stair(
                     const auto p = corners[top ? corners.size() - i - 1U : i];
                     ids.push_back(vertex(p, top ? height : 0U));
                     if (parameters.generate_uv) {
-                        const double u = (across[p.x] - across.front()) / extent_x;
-                        const double v = forward[p.z] / forward.back();
+                        const double u = (across[static_cast<std::size_t>(p.x)] - across.front()) / extent_x;
+                        const double v = forward[static_cast<std::size_t>(p.z)] / forward.back();
                         uvs.emplace_back(core::Vec2d{(top ? 0.5 : 0.0) + 0.015 + (top ? 1.0 - u : u) * 0.47,
                             0.015 + v * 0.47});
                     }

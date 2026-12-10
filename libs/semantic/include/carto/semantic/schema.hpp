@@ -39,7 +39,7 @@ enum class SchemaValueKind : std::uint8_t {
 struct SchemaField {
     static constexpr std::size_t kMaxFieldNameBytes = 256U;
 
-    std::string name;
+    std::string name{};
     SchemaValueKind value_kind = SchemaValueKind::opaque;
     FieldOwnership ownership = FieldOwnership::game_owned;
 

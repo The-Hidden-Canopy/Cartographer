@@ -282,7 +282,7 @@ struct SceneRenderRequest {
     std::vector<SceneRenderLocalLight> local_lights;
     core::Vec3d background_linear{};
     std::vector<SceneRenderObject> objects;
-    std::vector<SceneRenderTexture> textures;
+    std::vector<SceneRenderTexture> textures{};
     // Sampler ID zero uses the renderer's default linear-clamp sampler. Each
     // nonzero entry is an exact descriptor required by a visible material.
     std::map<render::SamplerId, gpu::SamplerDesc> samplers;

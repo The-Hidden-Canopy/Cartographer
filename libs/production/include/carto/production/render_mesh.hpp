@@ -37,7 +37,7 @@ struct RenderMeshVertex {
     std::optional<core::Vec4d> color;
     std::optional<core::Vec4d> tangent;
     // Additional authored UV streams, ordered by RenderMeshArtifact metadata.
-    std::vector<core::Vec2d> additional_uvs;
+    std::vector<core::Vec2d> additional_uvs{};
 };
 
 struct RenderMeshSubmesh {
@@ -62,7 +62,7 @@ struct RenderMeshArtifact {
     core::Revision source_revision;
     core::Revision mesh_revision;
     assets::Sha256Digest source_digest;
-    std::vector<RenderMeshVertex> vertices;
+    std::vector<RenderMeshVertex> vertices{};
     std::vector<std::uint32_t> indices;
     std::vector<geometry::FaceId> triangle_faces;
     std::vector<RenderMeshSubmesh> submeshes;
@@ -101,7 +101,7 @@ struct RenderMeshCompileOptions {
     std::optional<std::string> normal_layer;
     // Additional authored corner-domain UV sets beyond uv_set and uv1_set.
     // The compiler canonicalizes these identities into sorted order.
-    std::vector<attributes::UvSetId> additional_uv_sets;
+    std::vector<attributes::UvSetId> additional_uv_sets{};
 };
 
 // Shared fidelity gate for explicit UV projections such as native upload and
@@ -130,7 +130,7 @@ struct PbrMeshUpload {
     core::Revision source_revision;
     core::Revision mesh_revision;
     assets::Sha256Digest source_digest;
-    std::vector<PbrUploadVertex> vertices;
+    std::vector<PbrUploadVertex> vertices{};
     std::vector<std::uint32_t> indices;
     std::vector<RenderMeshSubmesh> submeshes;
 

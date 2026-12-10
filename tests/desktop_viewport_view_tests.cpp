@@ -24,7 +24,6 @@ using carto::studio::ViewportSpatialMode;
 using carto::studio::ViewportViewKind;
 using carto::studio::ViewportViewSettings;
 
-constexpr double kEpsilon = 1.0e-9;
 
 void require_near(double actual, double expected, double epsilon = 1.0e-9) {
     if (std::abs(actual - expected) > epsilon) {

@@ -12,8 +12,8 @@ namespace carto::geometry {
 
 struct SurfaceContactTriangle {
     FaceId face;
-    std::array<VertexId, 3U> vertices;
-    std::array<core::Vec3d, 3U> points;
+    std::array<VertexId, 3U> vertices{};
+    std::array<core::Vec3d, 3U> points{};
 };
 
 // Points sharing a stable vertex ID must have the same position. Admits

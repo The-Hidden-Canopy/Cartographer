@@ -1048,7 +1048,7 @@ struct EngineeringPathProjectionPoint {
 struct EngineeringPathProjectionMarker {
     std::uint64_t id = 0U;
     std::string kind;
-    std::string name;
+    std::string name{};
     core::Vec3d position;
     bool reference_frame = false;
 };
@@ -1066,7 +1066,7 @@ struct EngineeringPathProjectionKeepOut {
 // Bounded presentation-only projection of imported path samples. Coordinates
 // remain in the authored workcell frame; no feasibility is inferred here.
 struct EngineeringPathProjection {
-    std::vector<EngineeringPathProjectionPoint> points;
+    std::vector<EngineeringPathProjectionPoint> points{};
     std::vector<EngineeringPathProjectionMarker> workcell_markers;
     std::vector<EngineeringPathProjectionKeepOut> keep_outs;
     double minimum_x = 0.0;

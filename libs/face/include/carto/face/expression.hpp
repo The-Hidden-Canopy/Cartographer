@@ -62,7 +62,7 @@ struct MorphBlendTerm {
 // validate_expression_controls); offsets on masked axes must be finite and
 // within kMaxControlOffsetMagnitude and the control's per-axis limits.
 struct ControlOffsetTerm {
-    character::ControlId control;
+    character::ControlId control{};
     std::uint8_t axes_mask = 0U;
     std::array<double, character::kAxisCount> offsets{};
 
@@ -87,7 +87,7 @@ struct Expression {
     static constexpr std::size_t kMaxSerializedBytes = 256U * 1024U;
 
     std::uint32_t schema_version = kSchemaVersion;
-    std::string name;
+    std::string name{};
     ExpressionSumPolicy sum_policy = ExpressionSumPolicy::normalized;
     // Sorted by target id, unique.
     std::vector<MorphBlendTerm> morph_terms;

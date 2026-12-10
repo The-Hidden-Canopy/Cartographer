@@ -90,7 +90,7 @@ struct MeshThumbnailView {
 enum class MeshThumbnailScope { library_card, reimport_comparison };
 
 struct MeshThumbnailProjection {
-    std::vector<core::Vec2d> vertices;
+    std::vector<core::Vec2d> vertices{};
     std::vector<MeshThumbnailTriangle> triangles;
     // Keep source-plane bounds so review pairs can render at one mesh-unit scale.
     core::Vec2d projected_minimum{};

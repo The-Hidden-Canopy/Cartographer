@@ -73,7 +73,7 @@ struct MipLevel {
 
 struct TextureAsset {
     TextureAssetId id = 0U;
-    std::string name;
+    std::string name{};
     std::uint32_t width = 0U;
     std::uint32_t height = 0U;
     TextureDimension dimension = TextureDimension::texture_2d;

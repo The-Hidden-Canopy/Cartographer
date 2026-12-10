@@ -40,7 +40,7 @@ struct MeshRevisionBinding {
 // survive mesh revisions, reimports and topology changes; display names are
 // never identity. The binding history is the lineage that proves survival.
 struct JointIdentityRecord {
-    JointId joint;
+    JointId joint{};
     // Authored stable name. Games may add meaning through it but cannot use it
     // to redefine correspondence.
     std::string stable_name;

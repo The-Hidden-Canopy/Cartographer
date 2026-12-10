@@ -25,7 +25,7 @@ using MaterialVariantId = std::uint64_t;
 // path at runtime.
 struct TextureSourceRecord {
     assets::TextureAssetId id = 0U;
-    std::string name;
+    std::string name{};
     std::string relative_locator;
     assets::Sha256Digest content_digest;
     assets::TextureSourceFormat format = assets::TextureSourceFormat::png;
@@ -56,7 +56,7 @@ enum class SamplerFilter : std::uint8_t {
 // this record into their own native sampler representations.
 struct SamplerIntent {
     render::SamplerId id = 0U;
-    std::string name;
+    std::string name{};
     SamplerAddressMode address_u = SamplerAddressMode::repeat;
     SamplerAddressMode address_v = SamplerAddressMode::repeat;
     SamplerAddressMode address_w = SamplerAddressMode::repeat;
@@ -112,7 +112,7 @@ struct MaterialVariantOverride {
 
 struct MaterialVariant {
     MaterialVariantId id = 0U;
-    std::string name;
+    std::string name{};
     render::MaterialId base_material = 0U;
     MaterialVariantOverride overrides;
     // Empty means the variant is not restricted to specific mesh assets.

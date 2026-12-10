@@ -32,7 +32,7 @@ struct DriverInput {
     };
 
     Kind kind = Kind::control;
-    ControlId control;
+    ControlId control{};
     std::string pose_parameter;
     CorrectiveDriverId driver;
 

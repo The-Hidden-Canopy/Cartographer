@@ -60,7 +60,7 @@ struct KinematicCapabilityCheck {
 // One joint in a deforming subgraph, destined for a downstream consumer skeletal asset. The
 // stable joint id is the correspondence anchor back to authoring truth.
 struct SkeletalJointDescriptor {
-    JointId joint;
+    JointId joint{};
     // Parent within the descriptor; unset for the descriptor root. Ancestors
     // of skinned joints are always included so the chain to the root is whole.
     std::optional<JointId> parent;
@@ -95,7 +95,7 @@ struct SkeletalAssetDescriptor {
 // One rigid articulated node, destined for the downstream consumer archetype/entity
 // hierarchy. Rigid subgraphs lower to archetype nodes instead of a skeleton.
 struct ArchetypeNodeDescriptor {
-    JointId joint;
+    JointId joint{};
     // Traces the node to its authored scene object identity. Zero when the
     // caller has not bound it to a scene object yet.
     scene::ObjectId source_object;

@@ -131,7 +131,7 @@ struct ObjectView {
 struct SelectionView {
     editor::SelectionMode mode = editor::SelectionMode::object;
     std::vector<scene::ObjectId> objects;
-    std::vector<geometry::VertexId> vertices;
+    std::vector<geometry::VertexId> vertices{};
     std::vector<geometry::EdgeId> edges;
     std::vector<geometry::FaceId> faces;
     std::optional<scene::ObjectId> component_object;
@@ -299,7 +299,7 @@ struct NativeOperationTraceEntry {
 
 struct SculptLayerView {
     std::string identity;
-    std::string name;
+    std::string name{};
     bool visible = true;
     double weight = 1.0;
     std::size_t stroke_count = 0U;
@@ -597,7 +597,7 @@ struct EngineeringAuthoringView {
     struct WorkcellEntity {
         std::uint64_t id = 0U;
         std::string kind;
-        std::string name;
+        std::string name{};
         std::string source;
         core::Transform transform = core::Transform::identity();
         bool enabled = false;
@@ -727,7 +727,7 @@ struct ConditionAuthoringView {
     };
     struct Prefab {
         std::uint64_t id = 0U;
-        std::string name;
+        std::string name{};
         std::vector<std::uint64_t> asset_ids;
         std::vector<std::string> sockets;
         std::vector<std::uint64_t> variant_ids;
@@ -736,7 +736,7 @@ struct ConditionAuthoringView {
     struct PrefabInstance {
         std::uint64_t id = 0U;
         std::uint64_t prefab_id = 0U;
-        std::string name;
+        std::string name{};
         std::uint64_t root_object_id = 0U;
         std::size_t member_count = 0U;
         bool current = false;
@@ -751,14 +751,14 @@ struct ConditionAuthoringView {
     };
     struct Collection {
         std::uint64_t id = 0U;
-        std::string name;
+        std::string name{};
         std::vector<std::uint64_t> asset_ids;
         std::vector<std::uint64_t> child_collection_ids;
         std::string semantic_class;
     };
     struct RegionKit {
         std::uint64_t id = 0U;
-        std::string name;
+        std::string name{};
         std::vector<std::uint64_t> asset_ids;
         std::vector<std::uint64_t> prefab_ids;
         std::vector<std::string> required_classes;
@@ -770,7 +770,7 @@ struct ConditionAuthoringView {
     struct Variant {
         std::uint64_t id = 0U;
         std::uint64_t asset_id = 0U;
-        std::string name;
+        std::string name{};
         std::string kind;
         std::string semantic_id;
     };
@@ -833,7 +833,7 @@ struct ConditionAuthoringView {
     struct StateBranch {
         std::uint64_t id = 0U;
         std::uint64_t parent_branch_id = 0U;
-        std::string name;
+        std::string name{};
         std::string applicability;
         std::size_t delta_count = 0U;
     };
@@ -1080,7 +1080,7 @@ struct RecoveryInspection {
 
 struct AffectedSet {
     std::vector<scene::ObjectId> objects;
-    std::vector<geometry::VertexId> vertices;
+    std::vector<geometry::VertexId> vertices{};
     std::vector<geometry::EdgeId> edges;
     std::vector<geometry::FaceId> faces;
     // Mesh identities can remain relevant after their scene objects are
@@ -1120,7 +1120,7 @@ struct DispatchReceipt {
 };
 
 struct NewProjectAction {
-    std::string name;
+    std::string name{};
     bool discard_dirty = false;
 };
 
@@ -2197,7 +2197,7 @@ struct CreateEngineeringWorkcellFrameAction {
     core::Revision expected_authoring_revision;
     std::string expected_workcell_revision;
     std::string new_workcell_revision;
-    std::string name;
+    std::string name{};
     core::Transform transform = core::Transform::identity();
     std::string justification;
 };
@@ -2236,7 +2236,7 @@ struct InstantiateConditionPrefabAction {
     core::Revision expected_project_revision;
     core::Revision expected_authoring_revision;
     condition::Id prefab_id = 0U;
-    std::string name;
+    std::string name{};
     core::Vec3d world_position{};
 };
 enum class ConditionPrefabRebaseMeshChoice : std::uint8_t {
@@ -2379,7 +2379,7 @@ struct PaintSpatialFieldAction {
 
 struct CreateMaterialAction {
     core::Revision expected_project_revision;
-    std::string name;
+    std::string name{};
     render::StandardMaterial definition;
 };
 
@@ -2653,7 +2653,7 @@ struct ImportMaterialTextureSourceAction {
     assets::TextureSourceFormat format = assets::TextureSourceFormat::png;
     std::uint32_t width = 0U;
     std::uint32_t height = 0U;
-    std::string name;
+    std::string name{};
 };
 
 // Explicit adoption of a published single-tile CPU bake. The receipt and exact

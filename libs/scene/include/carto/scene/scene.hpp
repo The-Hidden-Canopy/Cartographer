@@ -23,7 +23,7 @@ struct ObjectId {
 
 struct SceneObject {
     ObjectId id;
-    std::string name;
+    std::string name{};
     core::Transform local_transform = core::Transform::identity();
     std::optional<ObjectId> parent;
     std::optional<std::uint64_t> mesh_asset;
