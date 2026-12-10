@@ -44,11 +44,11 @@ inline constexpr std::size_t kAxisCount = 6U;
 // rest transform, which joints it drives, and what motion it admits. Current
 // control offsets and evaluated poses are runtime-owned and absent here.
 struct ControlDefinition {
-    ControlId id;
+    ControlId id{};
     ControlShape shape = ControlShape::locator;
     core::Transform transform = core::Transform::identity();
     // Joints this control affects, sorted and unique by stable JointId.
-    std::vector<kinematic::JointId> affected_joints;
+    std::vector<kinematic::JointId> affected_joints{};
     std::uint8_t allowed_axes = 0U;
     // Per-axis value limits in the same axis order as the bitmask; a control
     // may only restrict axes it allows.
@@ -56,10 +56,10 @@ struct ControlDefinition {
     std::array<double, kAxisCount> axis_maximum{};
     // Optional follow-space: this control inherits motion from another
     // control in the same graph. Must not introduce a dependency cycle.
-    std::optional<ControlId> follow_space;
+    std::optional<ControlId> follow_space{};
     // Control-set membership ("face.primary", "body.core"), a bounded safe
     // token; empty means unassigned.
-    std::string control_set;
+    std::string control_set{};
 
     [[nodiscard]] core::Result<void> validate() const;
 };

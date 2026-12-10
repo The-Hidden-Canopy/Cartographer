@@ -181,7 +181,7 @@ struct ProposalReview {
 // ---- Typed proposal payloads from local generators ----
 
 struct RigCandidateJoint {
-    kinematic::JointId joint;
+    kinematic::JointId joint{};
     std::optional<kinematic::JointId> parent;
     core::Transform rest = core::Transform::identity();
     kinematic::JointKind kind = kinematic::JointKind::ball;

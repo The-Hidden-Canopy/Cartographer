@@ -7,7 +7,7 @@ struct Pixels {
     std::vector<std::uint8_t> encoded;
 };
 // Independent, uncompressed, top-left RGBA TGA fixtures; no repository assets.
-Pixels pixels(std::uint64_t id, std::uint16_t width, std::uint16_t height,
+[[maybe_unused]] Pixels pixels(std::uint64_t id, std::uint16_t width, std::uint16_t height,
               std::initializer_list<std::array<std::uint8_t, 4>> colors) {
     Pixels p;
     p.encoded.resize(18);

@@ -38,7 +38,7 @@ struct Vertex {
 
 struct Face {
     FaceId id;
-    std::vector<VertexId> vertices;
+    std::vector<VertexId> vertices{};
 };
 
 struct EdgeRecord {
@@ -106,7 +106,7 @@ struct UnreferencedVertexRemovalPatch {
     static constexpr std::size_t kMaxSerializedBytes = 512U * 1024U;
 
     core::Revision expected_revision;
-    std::vector<VertexId> vertices;
+    std::vector<VertexId> vertices{};
 
     [[nodiscard]] core::Result<void> validate() const;
     [[nodiscard]] std::string serialize() const;

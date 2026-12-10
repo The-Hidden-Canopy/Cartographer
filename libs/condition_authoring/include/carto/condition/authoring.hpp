@@ -264,7 +264,7 @@ struct ViewCondition {
 struct VariantCandidate {
     Id id = 0U;
     Id asset_id = 0U;
-    std::string name;
+    std::string name{};
     VariantKind kind = VariantKind::morph;
     core::Revision base_revision;
     double maximum_transform_delta = 0.0;
@@ -490,7 +490,7 @@ struct AuthoredStateDelta {
 // the immutable baseline and is never serialized as an authored branch.
 struct AuthoredStateBranch {
     Id id = 0U;
-    std::string name;
+    std::string name{};
     Id parent_branch_id = 0U;
     std::string applicability;
     std::vector<AuthoredStateDelta> deltas;
@@ -500,7 +500,7 @@ struct AuthoredStateBranch {
 
 struct CollectionRecord {
     Id id = 0U;
-    std::string name;
+    std::string name{};
     std::vector<Id> asset_ids;
     std::vector<Id> child_collection_ids;
     std::string semantic_class;
@@ -510,7 +510,7 @@ struct CollectionRecord {
 
 struct PrefabRecord {
     Id id = 0U;
-    std::string name;
+    std::string name{};
     std::vector<Id> asset_ids;
     std::vector<std::string> sockets;
     std::vector<Id> variant_ids;
@@ -547,7 +547,7 @@ struct PrefabInstanceMember {
 struct PrefabInstanceRecord {
     Id id = 0U;
     Id prefab_id = 0U;
-    std::string name;
+    std::string name{};
     std::uint64_t root_object_id = 0U;
     core::Revision captured_project_revision;
     core::Revision source_authoring_revision;
@@ -601,7 +601,7 @@ struct PrefabRebaseReceipt {
 
 struct RegionKitManifest {
     Id id = 0U;
-    std::string name;
+    std::string name{};
     std::vector<Id> asset_ids;
     std::vector<Id> prefab_ids;
     std::vector<AssetClass> required_classes;

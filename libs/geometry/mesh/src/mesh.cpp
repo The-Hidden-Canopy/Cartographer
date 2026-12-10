@@ -5452,8 +5452,8 @@ core::Result<TopologyEditReceipt> EditableMesh::bevel_edge(
         }
     }
     for (const EdgeId created : receipt.created_edges) {
-        const auto& edge = edges_.at(created);
-        const auto parent = shortened_edges.find(undirected(edge.first, edge.second));
+        const auto& created_edge = edges_.at(created);
+        const auto parent = shortened_edges.find(undirected(created_edge.first, created_edge.second));
         if (parent == shortened_edges.end()) {
             add_origin(receipt.edge_origins, created, OriginKind::generated_from_edge, {id.value});
         } else {

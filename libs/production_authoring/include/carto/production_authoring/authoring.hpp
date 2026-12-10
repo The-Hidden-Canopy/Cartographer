@@ -188,7 +188,7 @@ struct FabricIntent {
     static constexpr std::size_t kMaxFamilyBytes = 128U;
 
     FabricIntentId id;
-    std::string family;
+    std::string family{};
     assets::Sha256Digest weave_field_digest;
     double areal_density = 0.0;
     double thickness = 0.0;

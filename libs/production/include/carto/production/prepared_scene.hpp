@@ -119,7 +119,7 @@ struct PreparedProductReference {
 
 struct PreparedAssetDefinition {
     std::uint64_t id = 0U;
-    std::string name;
+    std::string name{};
     std::string render_mesh_product;
     std::optional<std::string> lookdev_product;
     std::uint32_t channel_mask = 0U;
@@ -130,7 +130,7 @@ struct PreparedAssetDefinition {
 
 struct PreparedSceneNode {
     std::uint64_t id = 0U;
-    std::string name;
+    std::string name{};
     std::optional<std::uint64_t> parent;
     std::optional<std::uint64_t> asset;
     core::Transform local_transform = core::Transform::identity();
@@ -317,7 +317,7 @@ struct PreparedLinkedPartInput {
     render::MaterialAsset material;
     // Texture source records referenced by `material`; locators are relative
     // to the parent preparation's source root and are digest-verified there.
-    std::vector<project::TextureSourceRecord> textures;
+    std::vector<project::TextureSourceRecord> textures{};
 };
 
 struct PreparedLinkedSceneInput {

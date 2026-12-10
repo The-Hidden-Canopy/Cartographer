@@ -83,7 +83,7 @@ struct ClusterOverlayDrawPlan {
     std::string source_object_identity;
     core::Revision source_revision;
     OverlayViewport viewport;
-    std::vector<ClusterOverlayVertex> vertices;
+    std::vector<ClusterOverlayVertex> vertices{};
     std::vector<ClusterOverlayDrawRange> draws;
 
     [[nodiscard]] core::Result<void> validate() const;

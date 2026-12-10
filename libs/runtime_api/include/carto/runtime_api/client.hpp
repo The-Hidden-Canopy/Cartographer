@@ -76,7 +76,7 @@ struct JobReceipt final {
     std::string organization_scope;
     // The approved origin that accepted the job. Jobs and artifacts live only
     // there, so polling and download never fail over. Ephemeral as above.
-    std::string service_origin;
+    std::string service_origin{};
 };
 
 class Client final {

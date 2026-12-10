@@ -29,7 +29,7 @@ enum class FieldOwnership : std::uint8_t {
 // donor schema's authority segment, not a filesystem path or runtime handle.
 struct SchemaIdentity {
     std::string name_space;
-    std::string name;
+    std::string name{};
 
     [[nodiscard]] auto operator<=>(const SchemaIdentity&) const noexcept = default;
     [[nodiscard]] core::Result<void> validate() const;

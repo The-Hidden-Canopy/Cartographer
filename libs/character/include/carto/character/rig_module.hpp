@@ -45,7 +45,7 @@ struct RigModuleTemplate {
 
     std::uint32_t schema_version = kSchemaVersion;
     // Bounded safe token naming the module ("finger.index", "ear.left").
-    std::string name;
+    std::string name{};
     // Fragment joints. Exactly one node carries std::nullopt parent: the
     // attachment root, grafted onto the target root at instantiation. Every
     // other parent must resolve inside the fragment.

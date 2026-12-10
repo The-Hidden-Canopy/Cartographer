@@ -297,18 +297,18 @@ struct LayerRecord {
     static constexpr std::size_t kMaxSemanticBytes = 128U;
     static constexpr std::size_t kMaxUncertaintyBytes = 512U;
 
-    LayerId id;
+    LayerId id{};
     LayerKind kind = LayerKind::microstructure;
-    StructureId owner;
-    std::optional<LayerId> parent;
+    StructureId owner{};
+    std::optional<LayerId> parent{};
     std::uint32_t order = 0U;
-    std::string semantic_type;
-    std::vector<FieldId> fields;
-    std::optional<LayerFamily> family;
+    std::string semantic_type{};
+    std::vector<FieldId> fields{};
+    std::optional<LayerFamily> family{};
     // A separate content digest and explicit uncertainty note are mandatory
     // for typed family layers. They do not assert that an estimate is true.
-    std::optional<assets::Sha256Digest> uncertainty_digest;
-    std::string uncertainty_statement;
+    std::optional<assets::Sha256Digest> uncertainty_digest{};
+    std::string uncertainty_statement{};
 
     [[nodiscard]] core::Result<void> validate() const;
 };
@@ -320,7 +320,7 @@ struct StageRecord {
     static constexpr std::size_t kMaxOverrides = 4096U;
 
     StageId id;
-    std::string name;
+    std::string name{};
     double normalized_position = 0.0;
     std::vector<FieldId> field_overrides;
 

@@ -48,7 +48,7 @@ enum class PipelineStage {
 };
 
 struct ResourceDesc {
-    std::string name;
+    std::string name{};
     ResourceKind kind = ResourceKind::buffer;
     bool imported = false;
     std::uint32_t alias_group = 0U;
@@ -68,7 +68,7 @@ struct ResourceUsage {
 };
 
 struct PassDesc {
-    std::string name;
+    std::string name{};
     std::vector<ResourceUsage> usages;
 };
 

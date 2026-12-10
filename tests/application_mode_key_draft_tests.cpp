@@ -310,7 +310,8 @@ int main() {
     const std::string payload_text(payload.begin(), payload.end());
     constexpr char digits[] = "0123456789abcdef";
     std::string reason_hex;
-    for (const unsigned char byte : draft.justification) {
+    for (const char raw : draft.justification) {
+        const auto byte = static_cast<unsigned char>(raw);
         reason_hex.push_back(digits[byte >> 4U]); reason_hex.push_back(digits[byte & 15U]);
     }
     require(payload_text.find("operation=Store Unadmitted Mode-Key Draft acknowledge_unadmitted_assertions=1 justification_hex=" +

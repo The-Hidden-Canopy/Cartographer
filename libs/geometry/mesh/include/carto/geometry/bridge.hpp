@@ -32,13 +32,13 @@ struct BoundaryBridgeObstacleTriangle {
     FaceId face;
     // Positions use the bridge's source-mesh coordinates. IDs from another
     // mesh never establish shared contact with a bridge rim.
-    std::array<core::Vec3d, 3U> points;
+    std::array<core::Vec3d, 3U> points{};
 };
 
 struct BoundaryBridgeRealization {
     struct PanelTriangle {
         FaceId face;
-        std::array<core::Vec3d, 3U> points;
+        std::array<core::Vec3d, 3U> points{};
     };
     struct StripUvPreview {
         attributes::UvSetId set;

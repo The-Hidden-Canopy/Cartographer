@@ -584,6 +584,7 @@ int main() {
         compatible_endpoint_pair_returns_source_bound_deterministic_evidence();
         stale_or_mismatched_bindings_refuse_before_compatibility();
         incompatible_and_duplicate_endpoint_pairs_fail_closed();
+        owner_bound_sweeps_require_ports_from_the_same_scene_object();
         same_source_endpoints_require_one_exact_revision_and_recipe();
         malformed_binding_records_fail_closed_at_identity_boundaries();
         second_endpoint_validation_cannot_be_bypassed_by_compatible_tags();

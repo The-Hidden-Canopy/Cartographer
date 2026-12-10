@@ -80,7 +80,7 @@ struct AutorigFeatureAnalysis final {
     assets::Sha256Digest mesh_geometry_digest;
     assets::Sha256Digest analysis_digest;
     std::vector<AutorigComponentFeature> components;
-    std::vector<AutorigVertexFeature> vertices;
+    std::vector<AutorigVertexFeature> vertices{};
     std::vector<AutorigGeodesicField> geodesic_fields;
     std::vector<AutorigSymmetryPair> symmetry_pairs;
     std::vector<geometry::VertexId> centerline_vertices;

@@ -205,7 +205,7 @@ struct Load {
 
 struct Parameter {
     ParameterId id;
-    std::string name;
+    std::string name{};
     std::string units;
     double value = 0.0;
     std::optional<double> lower_bound;
@@ -262,7 +262,7 @@ struct Field {
 
 struct Probe {
     ProbeId id;
-    std::string name;
+    std::string name{};
     std::optional<RegionId> region;
     std::optional<FieldId> field;
     std::string location_reference;
@@ -332,7 +332,7 @@ struct MorphologyAttachment {
 
 struct MorphologyLandmark {
     LandmarkId id;
-    std::string name;
+    std::string name{};
     std::optional<StructureId> structure;
     core::Vec3d position;
     std::string coordinate_frame;
@@ -651,7 +651,7 @@ struct EvolutionaryMorphospacePreview {
     std::string coordinate_frame;
     std::string signature_normalization;
     std::vector<std::string> component_labels;
-    std::vector<EvolutionaryMorphospacePoint> points;
+    std::vector<EvolutionaryMorphospacePoint> points{};
     std::vector<EvolutionaryMorphospaceEdge> trajectories;
 
     [[nodiscard]] core::Result<void> validate() const;
@@ -688,7 +688,7 @@ private:
 
 struct FunctionalGene {
     GeneId id;
-    std::string name;
+    std::string name{};
     std::string group;
     std::string type;
     double value = 0.0;
@@ -746,7 +746,7 @@ private:
 
 struct SequenceContig {
     ContigId id;
-    std::string name;
+    std::string name{};
     std::string sequence;
     std::optional<assets::Sha256Digest> content_digest;
     Provenance provenance;
@@ -1314,7 +1314,7 @@ struct FieldStreamlinePoint {
 };
 
 struct FieldStreamline {
-    std::vector<FieldStreamlinePoint> points;
+    std::vector<FieldStreamlinePoint> points{};
     bool terminated_by_boundary = false;
 };
 
@@ -1530,7 +1530,7 @@ public:
 
 struct PhenotypeCapability {
     CapabilityId id;
-    std::string name;
+    std::string name{};
     std::string category;
     std::string state;
     std::optional<double> value;
@@ -1583,7 +1583,7 @@ private:
 struct RegulatoryElement {
     RegulatoryElementId id;
     GeneId gene;
-    std::string name;
+    std::string name{};
     std::string kind;
     std::string source_reference;
     Provenance provenance;
@@ -1655,7 +1655,7 @@ private:
 struct DevelopmentStage {
     StageId id;
     std::uint64_t ordinal = 0U;
-    std::string name;
+    std::string name{};
     std::string condition;
     Provenance provenance;
 

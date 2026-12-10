@@ -37,7 +37,7 @@ enum class IndexFormat {
 using ResourceHandle = std::variant<gpu::BufferHandle, gpu::TextureHandle>;
 
 struct CmdBeginLabel {
-    std::string name;
+    std::string name{};
 };
 
 struct CmdEndLabel {};

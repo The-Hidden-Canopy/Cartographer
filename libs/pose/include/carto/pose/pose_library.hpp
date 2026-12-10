@@ -51,7 +51,7 @@ private:
 };
 
 struct PoseApplyRequest {
-    std::string name;
+    std::string name{};
     // Blend from the current pose (0) to the stored pose (1), inside [0, 1].
     double weight = 1.0;
     // Restricts the blend to these joints; nullopt applies every joint the
@@ -91,7 +91,7 @@ struct MotionPathSample {
 struct MotionPath {
     static constexpr std::size_t kMaxSamples = 10'000U;
 
-    kinematic::JointId joint;
+    kinematic::JointId joint{};
     std::vector<MotionPathSample> samples;
     // Total polyline length through the samples.
     double length = 0.0;

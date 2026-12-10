@@ -17,7 +17,7 @@ class KinematicGraph;
 // velocity and transition state are runtime/game-owned motion state and are
 // never part of this record (see require_no_motion_state).
 struct JointLimit {
-    JointId joint;
+    JointId joint{};
     bool angular_enabled = false;
     // Radians about the joint-local x/y/z axes. Disabled axes must be zero so
     // the canonical form is unambiguous.

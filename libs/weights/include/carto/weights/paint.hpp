@@ -112,7 +112,7 @@ struct PaintReceipt {
     core::Vec3d center;
     double radius = 0.0;
     double strength = 0.0;
-    kinematic::JointId joint;
+    kinematic::JointId joint{};
     // Zero digests mean "no mask"/"no locks" for that stroke.
     assets::Sha256Digest mask_digest;
     assets::Sha256Digest locks_digest;
@@ -166,7 +166,7 @@ struct SourceVertexPaintStroke {
     static constexpr std::size_t kMaxVertexSamples = 4U * 1024U * 1024U;
 
     std::vector<geometry::VertexId> centers;
-    kinematic::JointId joint;
+    kinematic::JointId joint{};
     double radius = 0.0;
     double strength = 0.0;
     BrushFalloff falloff = BrushFalloff::spherical;
@@ -203,14 +203,14 @@ enum class MirrorDirection : std::uint8_t {
 [[nodiscard]] std::string_view mirror_direction_name(MirrorDirection direction) noexcept;
 
 struct FloodRequest {
-    kinematic::JointId joint;
+    kinematic::JointId joint{};
     // add or set only; smoothing is a brush operation.
     PaintOp op = PaintOp::set;
     // Finite, inside [0, 1].
     double value = 0.0;
     // Canonical mesh vertex indices, unique. Each must already carry an
     // influence; flooding never invents coverage for rigid vertices.
-    std::vector<std::uint32_t> vertices;
+    std::vector<std::uint32_t> vertices{};
 
     [[nodiscard]] core::Result<void> validate() const;
 };
@@ -250,7 +250,7 @@ struct WeightEditReceipt {
 
     WeightEditKind kind = WeightEditKind::flood;
     // flood: target joint, op, value. prune: value is the threshold.
-    kinematic::JointId joint;
+    kinematic::JointId joint{};
     PaintOp op = PaintOp::set;
     double value = 0.0;
     // mirror only.

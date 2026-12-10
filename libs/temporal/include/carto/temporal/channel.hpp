@@ -80,7 +80,7 @@ struct TransformKeyframe {
 struct EventMarker {
     EventId id;
     double time = 0.0;
-    std::string name;
+    std::string name{};
 
     [[nodiscard]] core::Result<void> validate() const;
 };

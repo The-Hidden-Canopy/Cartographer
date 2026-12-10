@@ -35,7 +35,7 @@ enum class ControlTrackRole : std::uint8_t { raw_axis, ik_target, ik_pole, ik_fk
 enum class ControlTrackSpace : std::uint8_t { raw_control_value };
 
 struct ControlAxisTrack {
-    character::ControlId control;
+    character::ControlId control{};
     std::uint8_t axis = 0U;
     ControlTrackRole role = ControlTrackRole::raw_axis;
     ControlTrackSpace space = ControlTrackSpace::raw_control_value;
@@ -54,7 +54,7 @@ struct ControlAxisTrack {
 // joint, with a joint-local offset and a role token. Attachments are keyed and
 // sorted by (joint, mesh asset id); a duplicate key is a validation error.
 struct AttachmentBinding {
-    kinematic::JointId joint;
+    kinematic::JointId joint{};
     character::MeshAssetRef mesh;
     core::Transform offset = core::Transform::identity();
     std::string role;

@@ -358,7 +358,8 @@ int main() {
     const std::string clear_text(clear_payload.begin(), clear_payload.end());
     constexpr char test_hex_digits[] = "0123456789abcdef";
     std::string clear_reason_hex;
-    for (const unsigned char byte : clear.justification) {
+    for (const char raw : clear.justification) {
+        const auto byte = static_cast<unsigned char>(raw);
         clear_reason_hex.push_back(test_hex_digits[byte >> 4U]);
         clear_reason_hex.push_back(test_hex_digits[byte & 15U]);
     }

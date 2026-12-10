@@ -27,7 +27,7 @@ inline constexpr double kDegenerateUvTwiceArea = 1.0e-12;
 
 struct UvSetDescriptor {
     UvSetId id = 0U;
-    std::string name;
+    std::string name{};
     // The coordinate payload remains an existing corner-domain vec2 layer.
     std::string layer_id;
     bool active_for_editing = false;

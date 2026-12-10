@@ -37,7 +37,7 @@ inline constexpr std::size_t kViewshedPerspectiveDepthSampleCount =
 inline constexpr std::size_t kViewshedPerspectiveDepthGridAxisMax = 17U;
 
 struct ViewshedCellDepthSamples {
-    std::vector<core::Vec3d> points;
+    std::vector<core::Vec3d> points{};
 };
 
 [[nodiscard]] inline core::Result<ViewshedCellDepthSamples>
