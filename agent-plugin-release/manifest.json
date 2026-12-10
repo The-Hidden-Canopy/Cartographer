@@ -1,0 +1,11 @@
+{
+  "schema": "hidden-canopy.plugin-release-bundle.v1",
+  "artifacts": [
+    {
+      "slug": "cartographer",
+      "archive": "cartographer-0.3.0.zip",
+      "sha256": "53834187b36f5dffe827bc46f2e99fb38d4e33314c2485970384a8f1155dd74c",
+      "bytes": 24817
+    }
+  ]
+}

@@ -1,0 +1,14 @@
+{
+  "name": "cartographer-release",
+  "owner": {
+    "name": "The Hidden Canopy LLC"
+  },
+  "plugins": [
+    {
+      "name": "cartographer-assets",
+      "source": "./plugins/cartographer",
+      "description": "Cartographer public asset workflows"
+    }
+  ],
+  "description": "Free public agent plugin integration."
+}

@@ -1,0 +1,202 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Canopy evidence review metadata v1 (proposed)",
+  "description": "Optional human-reviewed administrative metadata. This is not a runtime telemetry schema, executable decision rule, benchmark answer, or authority grant.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version",
+    "claim_id",
+    "claim_revision",
+    "evidence_status",
+    "scope",
+    "provenance"
+  ],
+  "properties": {
+    "schema_version": {
+      "const": "canopy.evidence_review.v1"
+    },
+    "claim_id": {
+      "type": "string"
+    },
+    "claim_revision": {
+      "type": "string"
+    },
+    "evidence_status": {
+      "enum": [
+        "observed",
+        "reported",
+        "inferred",
+        "projected",
+        "unknown",
+        "not_applicable",
+        "conflicting",
+        "invalid"
+      ]
+    },
+    "scope": {
+      "type": "object",
+      "properties": {
+        "population": {
+          "type": "string"
+        },
+        "unit": {
+          "type": "string"
+        },
+        "measurement_boundary": {
+          "type": "string"
+        },
+        "time_window": {
+          "type": "string"
+        },
+        "location_context": {
+          "type": "string"
+        },
+        "coverage": {
+          "type": "string"
+        },
+        "limitations": {
+          "type": "string"
+        }
+      },
+      "additionalProperties": false
+    },
+    "provenance": {
+      "type": "object",
+      "properties": {
+        "source_revision": {
+          "type": "string"
+        },
+        "artifact_identity": {
+          "type": "string"
+        },
+        "observation_time": {
+          "type": "string"
+        },
+        "record_time": {
+          "type": "string"
+        },
+        "source_attribution": {
+          "type": "string"
+        }
+      },
+      "additionalProperties": false
+    },
+    "continuity": {
+      "type": "object",
+      "properties": {
+        "prior_revision": {
+          "type": "string"
+        },
+        "valid_from": {
+          "type": "string"
+        },
+        "valid_until": {
+          "type": "string"
+        },
+        "invalidation_reason": {
+          "type": "string"
+        }
+      },
+      "additionalProperties": false
+    },
+    "relationships": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": [
+          "relation",
+          "subject",
+          "object"
+        ],
+        "properties": {
+          "relation": {
+            "enum": [
+              "related_to",
+              "derived_from",
+              "depends_on",
+              "compares_with",
+              "supersedes",
+              "part_of"
+            ]
+          },
+          "subject": {
+            "type": "string"
+          },
+          "object": {
+            "type": "string"
+          },
+          "evidence_reference": {
+            "type": "string"
+          }
+        },
+        "additionalProperties": false
+      }
+    },
+    "comparison": {
+      "type": "object",
+      "properties": {
+        "baseline_reference": {
+          "type": "string"
+        },
+        "conditions": {
+          "type": "string"
+        },
+        "scope_match": {
+          "enum": [
+            "matched",
+            "not_matched",
+            "unknown"
+          ]
+        },
+        "limitations": {
+          "type": "string"
+        }
+      },
+      "additionalProperties": false
+    },
+    "review": {
+      "type": "object",
+      "properties": {
+        "decision_owner_role": {
+          "type": "string"
+        },
+        "rule_reference": {
+          "type": "string"
+        },
+        "decision_scope": {
+          "type": "string"
+        },
+        "review_time": {
+          "type": "string"
+        },
+        "expiry": {
+          "type": "string"
+        },
+        "review_status": {
+          "enum": [
+            "pending",
+            "reviewed",
+            "not_applicable"
+          ]
+        },
+        "reference_identity": {
+          "type": "string"
+        },
+        "instrument_identity": {
+          "type": "string"
+        },
+        "independence_limitations": {
+          "type": "string"
+        },
+        "unverified_items": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        }
+      },
+      "additionalProperties": false
+    }
+  }
+}
