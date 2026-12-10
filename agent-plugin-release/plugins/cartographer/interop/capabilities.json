@@ -1,0 +1,21 @@
+{
+  "schema": "hidden-canopy.plugin-capabilities.v1",
+  "plugin": "cartographer",
+  "version": "0.3.0",
+  "operations": [
+    {
+      "id": "asset.metadata.describe",
+      "input_schema": "cartographer.assets.receipt.v1",
+      "output_schema": "hidden-canopy.plugin-receipt.v1",
+      "side_effects": "none"
+    },
+    {
+      "id": "evidence.export",
+      "input_schema": "hidden-canopy.plugin-receipt.v1",
+      "output_schema": "hidden-canopy.plugin-handoff.v1",
+      "side_effects": "none"
+    }
+  ],
+  "network": false,
+  "execution": false
+}

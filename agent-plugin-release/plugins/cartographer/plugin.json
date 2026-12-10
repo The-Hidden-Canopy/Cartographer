@@ -1,0 +1,23 @@
+{
+  "$schema": "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
+  "name": "cartographer-assets",
+  "version": "0.3.0",
+  "description": "Validate projects and convert supported 3D mesh formats using the public Cartographer CLI.",
+  "author": {
+    "name": "The Hidden Canopy LLC"
+  },
+  "repository": "https://github.com/The-Hidden-Canopy/Cartographer",
+  "license": "Apache-2.0",
+  "extensions": {
+    "com.openai": {
+      "interface": {
+        "displayName": "Cartographer Assets",
+        "shortDescription": "Validate projects and convert supported 3D mesh formats using the public Cartographer CLI.",
+        "developerName": "The Hidden Canopy LLC",
+        "category": "Developer Tools",
+        "websiteURL": "https://github.com/The-Hidden-Canopy/Cartographer",
+        "brandColor": "#334155"
+      }
+    }
+  }
+}

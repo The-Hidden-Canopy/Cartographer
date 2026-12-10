@@ -1,0 +1,20 @@
+{
+  "name": "cartographer-release",
+  "interface": {
+    "displayName": "Cartographer public asset workflows"
+  },
+  "plugins": [
+    {
+      "name": "cartographer-assets",
+      "source": {
+        "source": "local",
+        "path": "./plugins/cartographer"
+      },
+      "policy": {
+        "installation": "AVAILABLE",
+        "authentication": "ON_INSTALL"
+      },
+      "category": "Productivity"
+    }
+  ]
+}
