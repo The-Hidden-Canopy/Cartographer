@@ -74,6 +74,41 @@ Diagnostic validation(std::string message) {
     return Diagnostic(ErrorCode::validation_failed, std::move(message));
 }
 
+constexpr std::string_view kLegacyConditionSlotLayer = "condition.native.material_slot";
+
+core::Result<void> validate_legacy_condition_slots(const geometry::EditableMesh& mesh,
+                                                  const attributes::AttributeLayer& legacy,
+                                                  bool export_materials) {
+    using Result = core::Result<void>;
+    const auto face_slots = [&](const attributes::AttributeLayer& layer) {
+        return layer.descriptor.domain == attributes::AttributeDomain::face &&
+            layer.descriptor.type == attributes::AttributeType::uint32 &&
+            layer.values.size() == mesh.face_count();
+    };
+    if (!face_slots(legacy))
+        return Result::failure(validation("legacy CONDITION slots need one uint32 per face"));
+
+    const auto layer = production::authoring_material_slot_layer(mesh);
+    if (!layer) return Result::failure(layer.error());
+    const auto* canonical = layer.value() ? mesh.attributes().find(*layer.value()) : nullptr;
+    if (canonical && (!face_slots(*canonical) || !std::ranges::equal(
+        legacy.values, canonical->values, [](const auto& first, const auto& second) {
+            const auto* legacy_slot = std::get_if<std::uint32_t>(&first);
+            const auto* canonical_slot = std::get_if<std::uint32_t>(&second);
+            return legacy_slot && canonical_slot && *legacy_slot == *canonical_slot;
+        }))) {
+        return Result::failure(validation("legacy CONDITION slots differ from the canonical face regions"));
+    }
+
+    const bool unassigned = std::ranges::all_of(legacy.values, [](const auto& value) {
+        const auto* slot = std::get_if<std::uint32_t>(&value);
+        return slot && *slot == 0U;
+    });
+    if (!unassigned && (!canonical || !export_materials))
+        return Result::failure(validation("nonzero legacy CONDITION slots need matching canonical face regions and material bindings"));
+    return Result::success();
+}
+
 Diagnostic io_error(std::string message) {
     return Diagnostic(ErrorCode::io_error, std::move(message));
 }
@@ -1142,9 +1177,16 @@ static core::Result<GltfExportReport> export_interchange(const project::ProjectD
     // One authored color4 layer per mesh travels as COLOR_0 (linear RGBA).
     std::map<std::uint64_t, std::string> color_layers;
     bool has_edge_sharp_marks = false;
+    bool has_legacy_condition_slots = false;
     for (const auto& [mesh_id, source_mesh] : document.meshes()) {
         if (!scope.mesh_assets.contains(mesh_id)) continue;
         const auto& mesh = effective_mesh(mesh_id, source_mesh);
+        if (const auto* legacy = mesh.attributes().find(kLegacyConditionSlotLayer)) {
+            const auto checked = validate_legacy_condition_slots(mesh, *legacy, export_materials);
+            if (!checked) return core::Result<GltfExportReport>::failure(
+                checked.error().with_context("glTF mesh " + std::to_string(mesh_id)));
+            has_legacy_condition_slots = true;
+        }
         for (const auto& [id, layer] : mesh.attributes().layers()) {
             if (id.starts_with("cartographer.tangent.") || id.starts_with("cartographer.tangent_uv.")) {
                 const auto descriptor = std::find_if(mesh.uv_sets().descriptors().begin(),
@@ -1218,6 +1260,7 @@ static core::Result<GltfExportReport> export_interchange(const project::ProjectD
                 id.starts_with("cartographer.tangent_uv.");
             const bool supported = id == "cartographer.normal0" ||
                 id == "condition.material_region" || edge_sharp_marks ||
+                id == kLegacyConditionSlotLayer ||
                 (id == "cartographer.material_slot" && export_materials) ||
                 declared_uv || authored_tangent ||
                 (color_layers.contains(mesh_id) && color_layers.at(mesh_id) == id);
@@ -1259,6 +1302,8 @@ static core::Result<GltfExportReport> export_interchange(const project::ProjectD
             "glTF/GLB exports the resolved corner normals.");
     }
     if (has_aging) report.warnings.push_back("Aging is exported as its supported baked material appearance; editable cause recipes and seed/operation identity remain in the .carto source, not glTF/GLB.");
+    if (has_legacy_condition_slots) report.warnings.push_back(
+        "Legacy CONDITION slot markers stay in the source project. glTF uses validated canonical material bindings.");
     if (!color_layers.empty()) report.warnings.push_back(
         "Vertex colors export as linear float32 COLOR_0; layer names, original domains and unreferenced vertex colors remain in the source project.");
     if (!sculpt_meshes.empty()) report.warnings.push_back(
@@ -2007,7 +2052,7 @@ static core::Result<GltfExportReport> export_interchange(const project::ProjectD
          << ",\"project_schema\":" << document.schema_version()
          << ",\"project_revision\":" << document.revision().value();
     if (export_materials) json << ",\"material_regions_version\":1";
-    if (export_materials || subtree_export)
+    if (export_materials || subtree_export || has_legacy_condition_slots)
         json << ",\"canonical_project_sha256\":\"" << source_identity.content_digest.hex() << "\"";
     if (subtree_export) json << ",\"source_subtree_root\":" << export_options.subtree_root->value;
     json << ",\"project_name\":\"" << json_escape(document.name()) << "\"}}\n"

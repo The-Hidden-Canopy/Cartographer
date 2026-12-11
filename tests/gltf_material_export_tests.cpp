@@ -577,6 +577,67 @@ void transmissive_ior_and_f0_are_not_conflated(const std::filesystem::path &root
     check(doc.serialize() == original, "optical export does not mutate its authoring source");
 }
 
+void check_legacy_condition_slots(const std::filesystem::path& root,
+                                  const project::MaterialCatalog& materials,
+                                  const io::GltfExportOptions& options,
+                                  const std::vector<std::uint8_t>& pixels) {
+    const auto with_legacy = [](geometry::EditableMesh mesh, attributes::AttributeType type,
+                                 std::vector<attributes::AttributeValue> slots) {
+        auto attributes = mesh.attributes();
+        okay(attributes.add_layer({{"condition.native.material_slot", attributes::AttributeDomain::face, type},
+                                   std::move(slots)}));
+        okay(mesh.set_attribute_payload(std::move(attributes), mesh.uv_sets()));
+        return mesh;
+    };
+    const auto plain = material_scene({}, root / "legacy-plain.carto", false);
+    const auto zero = material_scene({}, root / "legacy-zero.carto", with_legacy(
+        mesh_fixture(false), attributes::AttributeType::uint32, {std::uint32_t{0}, std::uint32_t{0}}));
+    const auto zero_original = zero.serialize();
+    const auto plain_path = root / "legacy-plain.glb";
+    const auto zero_path = root / "legacy-zero.glb";
+    const auto plain_result = take(io::export_glb(plain, plain_path));
+    const auto zero_result = take(io::export_glb(zero, zero_path));
+    const Payload plain_payload(plain_path);
+    const Payload zero_payload(zero_path);
+    check(zero_result.triangles == 2 && zero_result.materials == plain_result.materials &&
+          zero_result.images == 0 && zero_payload.bytes == plain_payload.bytes &&
+          member(zero_payload.json, "materials") == member(plain_payload.json, "materials"),
+          "all-zero legacy face markers preserve geometry without a material assignment");
+    const auto zero_digest = assets::sha256({
+        reinterpret_cast<const std::uint8_t*>(zero_original.data()), zero_original.size()});
+    const auto receipt = member(member(zero_payload.json, "extras"), "cartographer");
+    check(take(core::json::decode_string(member(receipt, "canonical_project_sha256"))) == zero_digest.hex(),
+          "legacy-only geometry export binds its exact project digest for preview pairing");
+    check(zero.serialize() == zero_original, "legacy source remains unchanged after export");
+
+    const auto textured = material_scene(materials, root / "legacy-bound.carto", with_legacy(
+        mesh_fixture(), attributes::AttributeType::uint32, {std::uint32_t{1}, std::uint32_t{2}}));
+    const auto textured_original = textured.serialize();
+    const auto output = root / "legacy-bound.glb";
+    take(io::export_glb(textured, output, options));
+    inspect(Payload(output), pixels);
+    check(textured.serialize() == textured_original, "bound legacy source remains unchanged after export");
+    const auto previous = read(output);
+
+    const auto unresolved = material_scene({}, root / "legacy-unresolved.carto", with_legacy(
+        mesh_fixture(false), attributes::AttributeType::uint32, {std::uint32_t{1}, std::uint32_t{2}}));
+    const auto missing = io::export_glb(unresolved, output, options);
+    check(!missing && missing.error().message.find("need matching canonical") != std::string::npos &&
+          read(output) == previous, "unresolved nonzero legacy material slots preserve the existing output");
+
+    const auto conflict = material_scene(materials, root / "legacy-conflict.carto", with_legacy(
+        mesh_fixture(), attributes::AttributeType::uint32, {std::uint32_t{2}, std::uint32_t{1}}));
+    const auto different = io::export_glb(conflict, output, options);
+    check(!different && different.error().message.find("differ from the canonical") != std::string::npos &&
+          read(output) == previous, "conflicting legacy slots preserve the existing output");
+
+    const auto malformed = material_scene({}, root / "legacy-malformed.carto", with_legacy(
+        mesh_fixture(false), attributes::AttributeType::boolean, {false, false}));
+    const auto mistyped = io::export_glb(malformed, output, options);
+    check(!mistyped && mistyped.error().message.find("need one uint32 per face") != std::string::npos &&
+          read(output) == previous, "mistyped legacy slots preserve the existing output");
+}
+
 int main(int argc, char **argv) {
     try {
         auto root = std::filesystem::temp_directory_path() /
@@ -672,6 +733,7 @@ int main(int argc, char **argv) {
         Payload gltf(root / "material.gltf"), glb(root / "material.glb");
         inspect(gltf, decoded.pixels);
         inspect(glb, decoded.pixels);
+        check_legacy_condition_slots(root, c, options, decoded.pixels);
         material_v5_round_trips_through_gltf(root);
         transmissive_ior_and_f0_are_not_conflated(root);
         {
