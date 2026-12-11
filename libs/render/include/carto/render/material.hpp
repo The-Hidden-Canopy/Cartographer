@@ -182,7 +182,7 @@ struct PbrSurface {
     std::array<double, 2U> brdf_lut{1.0, 0.0};
     // World-space tangent in the final shading frame, with handedness in W.
     std::optional<core::Vec4d> anisotropy_tangent{};
-    std::optional<core::Vec3d> clearcoat_normal;
+    std::optional<core::Vec3d> clearcoat_normal{};
 };
 
 struct PbrEvaluation {

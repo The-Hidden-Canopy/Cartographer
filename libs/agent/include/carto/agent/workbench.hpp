@@ -1528,7 +1528,7 @@ struct MeshChange {
     std::vector<VertexValueChange> vertices{};
     std::vector<FaceTopologyChange> faces;
     std::vector<AttributeLayerChange> attribute_layers;
-    std::vector<UvSetChange> uv_sets;
+    std::vector<UvSetChange> uv_sets{};
 };
 
 struct ProjectMetadataChange {

@@ -36,12 +36,12 @@ struct MaterialGraphNode {
     std::uint64_t texture_asset = 0U;
     std::uint64_t uv_set = 1U;
     MaterialSurfaceInput surface_input = MaterialSurfaceInput::unknown;
-    std::string parameter_name;
-    std::string unsupported_identity;
+    std::string parameter_name{};
+    std::string unsupported_identity{};
     // Input order is semantic: arithmetic=(a,b), mix=(a,b,weight),
     // texture sample=(u,v), color channel=(color). A color channel node uses
     // constants[0] as the explicit RGBA component index (0..3).
-    std::vector<std::uint64_t> inputs;
+    std::vector<std::uint64_t> inputs{};
 
     [[nodiscard]] core::Result<void> validate() const;
 };

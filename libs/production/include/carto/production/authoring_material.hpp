@@ -60,7 +60,7 @@ class AuthoringTextureLibrary final {
 struct AuthoringSurfaceSample {
     core::Vec2d uv, uv_dx, uv_dy;
     // Coordinates for secondary_uv_set(), including screen derivatives.
-    std::optional<core::Vec2d> uv1, uv1_dx, uv1_dy;
+    std::optional<core::Vec2d> uv1{}, uv1_dx{}, uv1_dy{};
 };
 struct AuthoringMaterialSample {
     render::StandardMaterial material;
@@ -71,9 +71,9 @@ struct AuthoringMaterialSample {
     double ambient_occlusion = 1;
     // Mapped linear texels before scalar factors: transmission, thickness,
     // anisotropy. Retaining them avoids losing authored maps when factors are 0.
-    std::array<std::optional<std::array<double, 4>>, 3> optical_texels;
+    std::array<std::optional<std::array<double, 4>>, 3> optical_texels{};
     // Linear strength/roughness texels before factors, including when zero.
-    std::array<std::optional<std::array<double, 4>>, 2> clearcoat_texels;
+    std::array<std::optional<std::array<double, 4>>, 2> clearcoat_texels{};
     // Graph-resolved clearcoat factors before their texture multipliers.
     std::array<double, 2> clearcoat_factors{0.0, 0.1};
 };

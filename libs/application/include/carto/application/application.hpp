@@ -293,7 +293,7 @@ struct NativeOperationTraceEntry {
     // exemplar after a topology edit has replaced its original component.
     std::optional<assets::Sha256Digest> result_object_structure_signature;
     double edge_fraction = 0.0;
-    std::variant<std::monostate, geometry::EdgeId, geometry::VertexId> edge_reference;
+    std::variant<std::monostate, geometry::EdgeId, geometry::VertexId> edge_reference{};
     std::optional<core::Vec3d> normal_direction = std::nullopt;
 };
 
@@ -403,7 +403,7 @@ struct MaterialGraphBindingView {
     core::Revision source_revision;
     assets::Sha256Digest source_digest;
     bool source_current = false;
-    project::MaterialGraphEvaluationInputs inputs;
+    project::MaterialGraphEvaluationInputs inputs{};
 };
 
 // Ephemeral road authoring output. Both source receipts are required before a
@@ -1098,7 +1098,7 @@ struct ParameterPayload {
     std::optional<std::uint32_t> segments;
     std::optional<core::Vec3d> normal;
     std::optional<bool> edge_sharp;
-    std::optional<double> bevel_profile;
+    std::optional<double> bevel_profile{};
     std::optional<bool> preserve_face_deletion_attributes{};
 };
 
@@ -2524,7 +2524,7 @@ struct RelaxUvTrianglesAction {
     std::uint32_t iterations = 10U;
     double strength = 0.5;
     assets::Sha256Digest reviewed_mesh_digest{};
-    std::vector<geometry::CornerId> pinned_corners;
+    std::vector<geometry::CornerId> pinned_corners{};
 
     [[nodiscard]] bool operator==(const RelaxUvTrianglesAction&) const noexcept = default;
 };
@@ -2644,7 +2644,7 @@ struct SetMaterialGraphInputsAction {
     std::string graph_identity;
     core::Revision expected_graph_revision;
     assets::Sha256Digest expected_graph_digest;
-    project::MaterialGraphEvaluationInputs inputs;
+    project::MaterialGraphEvaluationInputs inputs{};
 };
 
 struct ImportMaterialTextureSourceAction {
@@ -2672,7 +2672,7 @@ struct AdoptBakedMaterialMapAction {
     production::ProductionArtifactReceipt receipt;
     std::vector<std::uint8_t> artifact_bytes;
     std::string justification;
-    std::optional<PaddingInput> padding_input;
+    std::optional<PaddingInput> padding_input{};
 };
 
 inline constexpr std::size_t kMaxBakeCageVertexEdits = 512U;
@@ -2747,7 +2747,7 @@ struct FurCoatMaterialRequest {
     double relief_strength = 0.0;
     std::uint32_t gutter_texels = 0U;
     std::optional<FurLayerRoughness> layer_roughness;
-    std::optional<biological::FurLayerRelief> layer_relief;
+    std::optional<biological::FurLayerRelief> layer_relief{};
     std::optional<biological::FurLayerOcclusion> layer_occlusion;
     std::optional<biological::FurLayerAnisotropy> layer_anisotropy{};
     std::vector<std::uint16_t> skin_rgba16{};
@@ -2763,7 +2763,7 @@ struct ApplyFurCoatMaterialAction {
 struct FurCoatMaterialReview {
     biological::FurCoatTexture texture;
     assets::Sha256Digest review_digest;
-    std::vector<std::uint8_t> region_coverage;
+    std::vector<std::uint8_t> region_coverage{};
     std::optional<assets::Sha256Digest> skin_source_texture;
     std::vector<geometry::FaceId> region_faces;
     std::vector<std::uint8_t> sampled_base_normal_png16;
@@ -2824,7 +2824,7 @@ private:
 
     struct CoatedView {
         project::ProjectDocument document;
-        std::shared_ptr<const production::AuthoringTextureLibrary> textures;
+        std::shared_ptr<const production::AuthoringTextureLibrary> textures{};
     };
     struct ViewSources {
         std::shared_ptr<const production::AuthoringTextureLibrary> original_textures;

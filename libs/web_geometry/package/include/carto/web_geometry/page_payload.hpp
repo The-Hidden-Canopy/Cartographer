@@ -36,7 +36,7 @@ struct RuntimeClusterPointerHit {
 };
 
 struct RuntimeClusterPointerResult {
-    std::optional<RuntimeClusterPointerHit> hit;
+    std::optional<RuntimeClusterPointerHit> hit{};
     bool ambiguous = false;
 };
 

@@ -151,7 +151,7 @@ struct SceneRenderObject {
 struct SceneRenderMaterialGraphInputBinding {
     core::Revision graph_revision;
     assets::Sha256Digest graph_digest;
-    project::MaterialGraphEvaluationInputs inputs;
+    project::MaterialGraphEvaluationInputs inputs{};
 };
 
 using SceneRenderMaterialGraphInputs =

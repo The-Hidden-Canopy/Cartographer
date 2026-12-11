@@ -33,7 +33,7 @@ struct RenderMeshVertex {
     core::Vec3d normal;
     // uv remains the primary/render stream (UV0) for source compatibility.
     std::optional<core::Vec2d> uv;
-    std::optional<core::Vec2d> uv1;
+    std::optional<core::Vec2d> uv1{};
     std::optional<core::Vec4d> color;
     std::optional<core::Vec4d> tangent;
     // Additional authored UV streams, ordered by RenderMeshArtifact metadata.
