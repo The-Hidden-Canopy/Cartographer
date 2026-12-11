@@ -2747,21 +2747,36 @@ core::Result<TopologyEditReceipt> EditableMesh::split_edge(EdgeId id, double fac
             }
         }
         if (split) {
-            const auto anchor = std::find_if(
-                split_vertices.begin(), split_vertices.end(),
-                [edge, created_vertex](VertexId vertex) {
-                    return vertex != edge.first && vertex != edge.second &&
-                        vertex != created_vertex;
-                });
-            if (anchor == split_vertices.end()) {
+            // The compiled mesh currently uses a fan triangulation. Rotate the
+            // authored boundary to an anchor whose whole fan is non-degenerate.
+            // An earlier split of the same face leaves its own collinear vertex
+            // behind, so excluding only this edit's endpoints is not enough.
+            const auto fan_is_valid = [&](std::size_t anchor_index) {
+                const std::size_t count = split_vertices.size();
+                const core::Vec3d origin_position =
+                    vertices_.at(split_vertices[anchor_index]).position;
+                for (std::size_t step = 1U; step + 1U < count; ++step) {
+                    const double area_squared = triangle_area_squared(origin_position,
+                        vertices_.at(split_vertices[(anchor_index + step) % count]).position,
+                        vertices_.at(split_vertices[(anchor_index + step + 1U) % count]).position);
+                    if (!std::isfinite(area_squared) || area_squared <= 1e-24) return false;
+                }
+                return true;
+            };
+            std::optional<std::size_t> anchor;
+            for (std::size_t index = 0U; index < split_vertices.size() && !anchor; ++index) {
+                const VertexId vertex = split_vertices[index];
+                if (vertex != edge.first && vertex != edge.second && vertex != created_vertex &&
+                    fan_is_valid(index))
+                    anchor = index;
+            }
+            if (!anchor) {
                 *this = before;
                 return core::Result<TopologyEditReceipt>::failure(validation(
                     "mesh edge split has no non-collinear face anchor"));
             }
-            // The compiled mesh currently uses a fan triangulation. Rotate the
-            // authored boundary so the fan anchor is not one of the collinear
-            // endpoints/midpoint introduced by this edit.
-            std::rotate(split_vertices.begin(), anchor, split_vertices.end());
+            std::rotate(split_vertices.begin(),
+                split_vertices.begin() + static_cast<std::ptrdiff_t>(*anchor), split_vertices.end());
             ++incident_faces;
             face.vertices = std::move(split_vertices);
         }

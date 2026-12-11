@@ -181,7 +181,7 @@ int main(int argc, char **argv) {
       optical_recipe.uv_set = render::kUv0;
       const auto source_before = optical.serialize();
       const auto refused = production::bake_authoring_aging(optical, optical_recipe);
-      check(!refused && refused.error().message.find("varying optical maps") != std::string::npos,
+      check(!refused && refused.error().message.find("graph-varying optical maps") != std::string::npos,
             "aging explicitly refuses varying optical output it cannot bind");
       check(optical.serialize() == source_before, "refused optical aging preserves source");
     }
