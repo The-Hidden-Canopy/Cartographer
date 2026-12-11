@@ -183,8 +183,12 @@ bake_authoring_aging(const project::ProjectDocument &d,
     const auto metadata = need(program.bake_metadata());
     if (metadata.clearcoat_varies || metadata.clearcoat_roughness_varies)
       throw std::runtime_error("aging cannot preserve a spatially varying clearcoat graph output without a generated output binding");
-    // The 8-bit bake already refuses programs with optical (transmission,
-    // thickness, anisotropy) maps, so its result never carries any.
+    // Aging writes 8-bit maps and has no output binding for optical
+    // (transmission, thickness, anisotropy) maps, so its result never carries any.
+    if (metadata.graph_transmission || metadata.graph_anisotropy ||
+        metadata.optical_maps[0] || metadata.optical_maps[1] || metadata.optical_maps[2])
+      throw std::runtime_error("aging cannot preserve textured or graph-varying optical maps "
+                               "(transmission, thickness, anisotropy)");
     result.material = need(bake_authoring_material(program, r.resolution));
     result.source_dependency_digest = need(aging_source_digest(
         d.material_catalog(), r.source_material, r.source_variant));

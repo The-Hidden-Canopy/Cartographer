@@ -1159,6 +1159,8 @@ void pbr_float32_projection_preserves_triangle_and_uv_orientation() {
         vertex.uv.reset();
         vertex.tangent.reset();
     }
+    // Removing the UV streams removes their identities with them.
+    no_uv.uv_set_id.reset();
     const auto constants = render::pack_material_for_gpu(render::StandardMaterial{});
     require(static_cast<bool>(constants), "texture-free proof is valid");
     const std::array materials{constants.value()};
@@ -1293,8 +1295,9 @@ void render_mesh_artifact_is_deterministic_and_fail_closed() {
     const auto normal_seam_bytes = normal_seam_artifact.value().serialize();
     require(static_cast<bool>(normal_seam_bytes),
             "derived normal seam artifact serializes");
-    require(normal_seam_bytes.value()[12U] == 4U,
-            "authored normal seam semantics use render-mesh artifact v4");
+    require(normal_seam_bytes.value()[12U] >= 4U &&
+                normal_seam_bytes.value()[12U] == carto::production::kRenderMeshArtifactFormatVersion,
+            "authored normal seam semantics use the current render-mesh artifact (v4 or later)");
     const auto reopened_normal_seam =
         RenderMeshArtifact::deserialize(normal_seam_bytes.value());
     require(static_cast<bool>(reopened_normal_seam),
@@ -1526,13 +1529,17 @@ void render_mesh_artifact_is_deterministic_and_fail_closed() {
     auto non_finite_position = encoded.value();
     constexpr std::array<std::uint8_t, 8U> quiet_nan{
         0U, 0U, 0U, 0U, 0U, 0U, 0xf8U, 0x7fU};
-    std::copy(quiet_nan.begin(), quiet_nan.end(), non_finite_position.begin() + 96);
+    // v5 layout: 84-byte header, additional UV-set IDs, the primary and
+    // secondary UV-set IDs (two u64), then 168-byte vertices that begin with
+    // a u64 source vertex followed by the f64 position.
+    const std::size_t first_vertex_byte = 84U +
+        artifact.additional_uv_set_ids.size() * sizeof(std::uint32_t) + 2U * sizeof(std::uint64_t);
+    std::copy(quiet_nan.begin(), quiet_nan.end(), non_finite_position.begin() +
+        static_cast<std::ptrdiff_t>(first_vertex_byte + sizeof(std::uint64_t)));
     require(!RenderMeshArtifact::deserialize(non_finite_position),
             "artifact decoder rejects non-finite vertex data");
     auto out_of_range_index = encoded.value();
-    const std::size_t first_index_byte = 80U + 4U +
-        artifact.additional_uv_set_ids.size() * sizeof(std::uint32_t) +
-        artifact.vertices.size() * 168U;
+    const std::size_t first_index_byte = first_vertex_byte + artifact.vertices.size() * 168U;
     std::fill(out_of_range_index.begin() + static_cast<std::ptrdiff_t>(first_index_byte),
               out_of_range_index.begin() + static_cast<std::ptrdiff_t>(first_index_byte + 4U),
               std::uint8_t{0xffU});
@@ -1590,8 +1597,11 @@ void render_mesh_artifact_is_deterministic_and_fail_closed() {
     auto legacy_bytes = legacy_artifact.value().serialize();
     require(static_cast<bool>(legacy_bytes), "legacy-compatible fixture serializes");
     auto compatible_v3_bytes = legacy_bytes.value();
+    // v3 has neither the additional-UV count nor the v5 UV-set identities.
+    require(legacy_artifact.value().additional_uv_set_ids.empty(),
+            "legacy-compatible fixture has no additional UV streams");
     compatible_v3_bytes.erase(compatible_v3_bytes.begin() + 80,
-        compatible_v3_bytes.begin() + 84);
+        compatible_v3_bytes.begin() + 84 + 2 * static_cast<std::ptrdiff_t>(sizeof(std::uint64_t)));
     compatible_v3_bytes[12U] = 3U;
     const auto compatible_v3_decoded = RenderMeshArtifact::deserialize(
         compatible_v3_bytes);

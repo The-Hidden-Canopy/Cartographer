@@ -58,7 +58,15 @@ void catalog_contract() {
     large.width = 514;
     large.height = 257;
     large.linear_radiance.resize(std::size_t(large.width)*large.height, core::Vec3d{1,1,1});
-    check(!c.set_environment(large), "HDR grid beyond the high-detail bound is rejected");
+    okay(c.set_environment(large));
+    const auto v8 = c.serialize();
+    check(v8.size() <= project::PresentationCatalog::kMaxUltraDetailSerializedBytes &&
+              take(project::PresentationCatalog::deserialize(v8)).serialize() == v8,
+          "an HDR grid above the high-detail bound uses the ultra-detail tier and reloads");
+    large.width = 1026;
+    large.height = 513;
+    large.linear_radiance.resize(std::size_t(large.width)*large.height, core::Vec3d{1,1,1});
+    check(!c.set_environment(large), "HDR grid beyond the ultra-detail bound is rejected");
 }
 void lighting_contract() {
     auto constant = asymmetric_environment();

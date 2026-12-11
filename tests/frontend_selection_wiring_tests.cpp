@@ -381,7 +381,19 @@ void multi_edge_tool_controls_match_authoring_commands() {
     REQUIRE(fixture.ui.dispatch(application::SelectEdgeAction{
         object.id, internal_edges[1], editor::SelectionOperation::add}));
     availability = studio::edge_tool_availability(fixture.session.snapshot().selection);
-    REQUIRE(availability.selected_edges == 2U && !availability.split && availability.bevel && availability.dissolve);
+    REQUIRE(availability.selected_edges == 2U && availability.split && availability.bevel && availability.dissolve);
+    const auto before_split = fixture.session.document_.meshes().at(*object.mesh_asset);
+    // Several edges of one object split in one undoable command.
+    editor::ToolArguments same_object_split;
+    same_object_split.factor = 0.5;
+    const auto split_same = fixture.ui.dispatch(application::InvokeToolAction{"mesh.split-edge", same_object_split});
+    REQUIRE(split_same && split_same.value().affected.edges.size() == 2U);
+    REQUIRE(fixture.session.document_.meshes().at(*object.mesh_asset).vertex_count() == before_split.vertex_count() + 2U);
+    REQUIRE(fixture.ui.dispatch(application::UndoAction{}));
+    REQUIRE(fixture.session.document_.meshes().at(*object.mesh_asset).vertex_count() == before_split.vertex_count());
+    REQUIRE(fixture.ui.dispatch(application::SelectEdgeAction{object.id, internal_edges[0]}));
+    REQUIRE(fixture.ui.dispatch(application::SelectEdgeAction{
+        object.id, internal_edges[1], editor::SelectionOperation::add}));
     const auto source_mesh = fixture.session.document_.meshes().at(*object.mesh_asset);
     const auto result = fixture.ui.dispatch(application::InvokeToolAction{"mesh.dissolve-edge", {}});
     REQUIRE(result && result.value().affected.edges.size() == 2U);
