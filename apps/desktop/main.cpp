@@ -121,6 +121,7 @@ extern IMGUI_IMPL_API LRESULT ImGui_ImplWin32_WndProcHandler(
 #include <carto/editor/viewport_interaction.hpp>
 #include <carto/io/builtin_provider.hpp>
 #include <carto/io/gltf_export.hpp>
+#include <carto/io/condition_preview_source.hpp>
 #include <carto/io/obj.hpp>
 #include <carto/io/ply.hpp>
 #include <carto/io/stl.hpp>
@@ -3486,6 +3487,7 @@ enum class FileDialogKind {
     source_compare,
     gltf,
     glb,
+    condition_preview_source,
     usda,
     obj,
     ply,
@@ -3568,6 +3570,11 @@ carto::studio::FilePickerTheme file_picker_theme = carto::studio::FilePickerThem
     case FileDialogKind::glb:
         dialog.lpstrFilter = L"GLB export (*.glb)\0*.glb\0All Files\0*.*\0";
         dialog.lpstrDefExt = L"glb";
+        break;
+    case FileDialogKind::condition_preview_source:
+        dialog.lpstrFilter = L"Cartographer preview source (*.cartopreview)\0*.cartopreview\0";
+        dialog.lpstrDefExt = L"cartopreview";
+        dialog.lpstrTitle = L"Save a new Cartographer preview source";
         break;
     case FileDialogKind::usda:
         dialog.lpstrFilter = L"Animated OpenUSD (*.usda)\0*.usda\0";
@@ -9187,6 +9194,38 @@ struct DesktopState {
         market_authoring_draft_open = false;
         action_feedback = "Local manifest authored and validated. Review the digest before install.";
         action_feedback_error = false;
+    }
+
+    void save_condition_preview_source(const UiSnapshot& snapshot) {
+        if (!snapshot.project_path || snapshot.dirty) return;
+        const auto output = choose_file(true, FileDialogKind::condition_preview_source);
+        if (!output) return;
+        const auto current = ui.snapshot();
+        if (current.project_path != snapshot.project_path || current.dirty ||
+            current.project_generation != snapshot.project_generation ||
+            current.project_revision != snapshot.project_revision) {
+            action_feedback = "The saved project changed. Start the preview export again.";
+            action_feedback_error = true;
+            return;
+        }
+        const auto preview = carto::io::export_condition_preview_source(
+            *snapshot.project_path, *output, snapshot.project_revision.value());
+        if (!preview) {
+            action_feedback = preview.error().message;
+            action_feedback_error = true;
+            return;
+        }
+        action_feedback = "Saved the preview source for revision " +
+            std::to_string(preview.value().project_revision) + ". Open VANTA Creator to submit the .cartopreview file.";
+        action_feedback_error = false;
+    }
+
+    void open_vanta_creator() {
+        constexpr wchar_t url[] = L"https://vanta-engine.com/vanta/creator/#creator-preview";
+        if (reinterpret_cast<INT_PTR>(ShellExecuteW(window, L"open", url, nullptr, nullptr, SW_SHOWNORMAL)) <= 32) {
+            action_feedback = "The browser could not open VANTA Creator. Visit vanta-engine.com/vanta/creator/.";
+            action_feedback_error = true;
+        }
     }
 
     void review_market_authoring_candidate() {
@@ -16614,6 +16653,12 @@ struct DesktopState {
             }
             if (ImGui::MenuItem("Export GLB", nullptr, false, can_export)) {
                 export_interchange(snapshot, true);
+            }
+            if (ImGui::MenuItem("Export CONDITION preview source...", nullptr, false, can_export)) {
+                save_condition_preview_source(snapshot);
+            }
+            if (ImGui::MenuItem("Open VANTA Creator website")) {
+                open_vanta_creator();
             }
             const bool has_export_root = snapshot.selection.mode == carto::editor::SelectionMode::object &&
                 snapshot.selection.objects.size() == 1U;

@@ -3,6 +3,7 @@
 #include <carto/io/ply.hpp>
 #include <carto/io/stl.hpp>
 #include <carto/io/gltf_export.hpp>
+#include <carto/io/condition_preview_source.hpp>
 #include <carto/io/gltf_scene_import.hpp>
 #include <carto/application/application.hpp>
 #include <carto/ui/ui.hpp>
@@ -9702,6 +9703,7 @@ void usage(std::ostream& output) {
            << "  cartographer_cli export-stl <project.carto> [mesh-asset-id] <mesh.stl>\n"
            << "  cartographer_cli export-gltf <project.carto> <scene.gltf> [explicit-graph-bake-resolution|whole-scene-materials] [--large-graph-bake] [--source-z-up]\n"
            << "  cartographer_cli export-glb <project.carto> <scene.glb> [explicit-graph-bake-resolution|whole-scene-materials] [--large-graph-bake] [--source-z-up]\n"
+           << "  cartographer_cli export-condition-preview-source <project.carto> <new.cartopreview>\n"
            << "    Explicit bake resolution also bakes normal bindings needing a tangent-frame conversion.\n"
            << "  cartographer_cli write-default-preparation-profile <profile.carto-prep>\n"
            << "  cartographer_cli inspect-preparation-profile <profile.carto-prep>\n"
@@ -9900,6 +9902,19 @@ int main(int argc, char** argv) {
             return EXIT_FAILURE;
         }
         return export_stl(argv[2], argv[4], mesh_asset.value());
+    }
+    if (command == "export-condition-preview-source" && argc == 4) {
+        const auto receipt = carto::io::export_condition_preview_source(argv[2], argv[3]);
+        if (!receipt) {
+            print_error(receipt.error());
+            return EXIT_FAILURE;
+        }
+        const auto& info = receipt.value();
+        std::cout << "revision=" << info.project_revision
+                  << " project_sha256=" << info.project_sha256.hex()
+                  << " bundle_sha256=" << info.bundle_sha256.hex()
+                  << " bundle_bytes=" << info.bundle_bytes << '\n';
+        return EXIT_SUCCESS;
     }
     if ((command == "export-gltf" || command == "export-glb") && argc >= 4 && argc <= 7) {
         std::uint32_t bake=0;
