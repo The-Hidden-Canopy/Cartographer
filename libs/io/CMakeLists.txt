@@ -1,5 +1,6 @@
 add_library(carto_io STATIC
     src/builtin_provider.cpp
+    src/condition_preview_source.cpp
     src/generated_mesh.cpp
     src/obj.cpp
     src/ply.cpp
