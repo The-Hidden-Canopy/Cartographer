@@ -711,11 +711,11 @@ core::Result<Rgba16MipChain> generate_rgba16_mips_from_pixels(const BlobRef& sou
     std::uint64_t bytes = 0;
     auto width = source_width, height = source_height;
     while (true) {
-        const std::uint64_t pixels = std::uint64_t(width) * height;
-        if (pixels > kMaxRgba8MipArtifactBytes / 8U ||
-            bytes > kMaxRgba8MipArtifactBytes - pixels * 8U)
+        const std::uint64_t level_pixels = std::uint64_t(width) * height;
+        if (level_pixels > kMaxRgba8MipArtifactBytes / 8U ||
+            bytes > kMaxRgba8MipArtifactBytes - level_pixels * 8U)
             return Result::failure(validation("RGBA16 mip chain exceeds its byte budget"));
-        bytes += pixels * 8U;
+        bytes += level_pixels * 8U;
         if (width == 1 && height == 1) break;
         width = std::max(1U, width / 2U); height = std::max(1U, height / 2U);
     }

@@ -27,8 +27,6 @@ constexpr std::uint64_t kMaxClusters = 1'000'000U;
 constexpr std::uint64_t kMaxSourceTriangles = 10'000'000U;
 constexpr std::uint64_t kMaxTriangleReferences =
     WebGeometryImportBudget::kMaxTriangles;
-constexpr std::uint64_t kMaxPages = 1'000'000U;
-constexpr std::uint64_t kMaxPayload = 256U * 1024U * 1024U;
 
 core::Diagnostic invalid(std::string message) {
     return core::Diagnostic(core::ErrorCode::invalid_argument, std::move(message));

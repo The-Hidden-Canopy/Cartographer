@@ -13,10 +13,10 @@ struct GltfMaterialProjection {
     std::size_t index = 0;
     std::optional<render::UvSetId> uv;
     bool requires_tangent_frame = false;
-    std::optional<std::size_t> baked_texcoord;
-    std::optional<UsdaPreviewSurface> usda_preview;
+    std::optional<std::size_t> baked_texcoord{};
+    std::optional<UsdaPreviewSurface> usda_preview{};
     // glTF TEXCOORD_n order, with the tangent-dependent map UV first.
-    std::vector<render::UvSetId> uv_sets;
+    std::vector<render::UvSetId> uv_sets{};
 };
 class GltfMaterialWriter {
   public:

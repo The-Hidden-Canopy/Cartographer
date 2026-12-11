@@ -85,7 +85,7 @@ struct PreviewParameters {
     std::optional<std::uint32_t> lightmap_maximum_udim_tiles;
 
     std::optional<std::uint32_t> segments;
-    std::optional<double> bevel_profile;
+    std::optional<double> bevel_profile{};
     std::optional<double> factor;
     std::optional<geometry::EdgeId> support_edge;
     std::optional<KnifeChord> knife_chord;

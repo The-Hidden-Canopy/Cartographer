@@ -80,13 +80,13 @@ struct FurCoatTextureRequest {
     std::uint32_t artistic_uv_set = 0U;
     // Optional binary texel coverage of the reviewed mesh region. This belongs
     // to the bake result, so raw CFUR guide identity is independent of it.
-    std::span<const std::uint8_t> region_coverage;
+    std::span<const std::uint8_t> region_coverage{};
     double relief_strength = 0.0;
     // Optional effective tangent normals, linear RGBA8 with positive Y.
     // The relief is composed with these values rather than replacing them.
-    std::span<const std::uint8_t> base_normal_rgba;
+    std::span<const std::uint8_t> base_normal_rgba{};
     // Optional independent strengths. Requires the shared strength to be zero.
-    std::optional<FurLayerRelief> layer_relief;
+    std::optional<FurLayerRelief> layer_relief{};
     // Optional chart identities for color coverage and the relief gradient.
     // Zero marks an uncovered texel.
     std::span<const std::uint32_t> region_islands{};
@@ -122,8 +122,8 @@ struct FurCoatTexture {
     // composites guard hair over underfur over optional skin in linear light.
     std::vector<std::uint8_t> underfur_rgba, guard_hair_rgba, coat_rgba;
     // Canonical UV strand inputs and skin digest, for managed asset lineage.
-    std::vector<std::uint8_t> strand_source_bytes;
-    std::vector<std::uint8_t> relief_normal_rgba;
+    std::vector<std::uint8_t> strand_source_bytes{};
+    std::vector<std::uint8_t> relief_normal_rgba{};
     std::vector<std::uint8_t> anisotropy_rgba{};
     std::vector<std::uint16_t> underfur_rgba16{}, guard_hair_rgba16{}, coat_rgba16{};
     std::vector<std::uint16_t> relief_normal_rgba16{}, anisotropy_rgba16{};

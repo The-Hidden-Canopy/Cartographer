@@ -142,7 +142,7 @@ struct MaterialGraphBinding {
     std::string graph_identity;
     core::Revision source_revision;
     assets::Sha256Digest source_digest;
-    MaterialGraphEvaluationInputs inputs;
+    MaterialGraphEvaluationInputs inputs{};
 };
 
 // Provider-neutral authoring truth owned by ProjectDocument. Compiled

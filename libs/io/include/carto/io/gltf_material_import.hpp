@@ -18,8 +18,8 @@ struct GltfUnrepresentedClearcoatNormal {
     // Present only when the existing UV0/image/sampler/transform reader can
     // decode the descriptor and its non-negative finite scale. IDs are
     // temporary import-catalog IDs; neither value is an admitted binding.
-    std::optional<render::TextureRef> inspected_binding;
-    std::optional<double> inspected_scale;
+    std::optional<render::TextureRef> inspected_binding{};
+    std::optional<double> inspected_scale{};
 };
 // Applies both per encoded image and to all encoded images in one import.
 inline constexpr std::size_t kGltfMaterialMaxEncodedImageBytes = 64U * 1024U * 1024U;

@@ -9676,14 +9676,14 @@ core::Result<ProjectDocument> ProjectDocument::deserialize(std::string_view text
             if (const auto tag = require_line(input, "RETARGET_CLIP"); !tag)
                 return core::Result<ProjectDocument>::failure(tag.error());
             std::string identity, hash, bytes;
-            std::uint64_t revision = 0U;
-            if (!(input >> std::quoted(identity) >> revision >> hash >> std::quoted(bytes)) ||
+            std::uint64_t clip_revision = 0U;
+            if (!(input >> std::quoted(identity) >> clip_revision >> hash >> std::quoted(bytes)) ||
                 bytes.size() > RetargetClip::kMaxBytes || bytes.size() > kMaxRetargetClipBytes - bytes_read)
                 return core::Result<ProjectDocument>::failure(parse_error("invalid or oversized retarget clip record"));
             bytes_read += bytes.size();
             const auto parsed = assets::Sha256Digest::from_hex(hash);
             if (!parsed || !document.retarget_clips_.emplace(std::move(identity),
-                    SerializedRetargetClip{core::Revision{revision}, std::move(bytes), parsed.value()}).second)
+                    SerializedRetargetClip{core::Revision{clip_revision}, std::move(bytes), parsed.value()}).second)
                 return core::Result<ProjectDocument>::failure(parse_error("invalid digest or duplicate retarget clip"));
         }
         if (!(input >> terminal_record)) return core::Result<ProjectDocument>::failure(parse_error("retarget clip table missing END"));

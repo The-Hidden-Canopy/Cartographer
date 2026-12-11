@@ -7951,7 +7951,7 @@ core::Result<BooleanMeshCopyReview> ApplicationSession::review_boolean_mesh_copy
     review.operands.resize(action.additional_cutters.size() + 2U);
     for (const auto sources_for_face : sources) {
         for (auto mask = sources_for_face; mask != 0U; mask &= mask - 1U) {
-            auto& operand = review.operands[std::countr_zero(mask)];
+            auto& operand = review.operands[static_cast<std::size_t>(std::countr_zero(mask))];
             ++operand.face_count;
             if (!std::has_single_bit(sources_for_face)) ++operand.mixed_face_count;
         }
@@ -7970,7 +7970,7 @@ core::Result<BooleanMeshCopyReview> ApplicationSession::review_boolean_mesh_copy
     for (const auto& edge : topology.value().edges) {
         std::optional<std::array<core::Vec3d, 2U>> endpoints;
         for (auto mask = edge_sources.at(edge.id); mask != 0U; mask &= mask - 1U) {
-            auto& operand = review.operands[std::countr_zero(mask)];
+            auto& operand = review.operands[static_cast<std::size_t>(std::countr_zero(mask))];
             ++operand.edge_count;
             if (operand.edges_world.size() == max_operand_preview_edges) continue;
             if (!endpoints) {

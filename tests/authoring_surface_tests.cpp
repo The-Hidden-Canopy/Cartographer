@@ -841,7 +841,7 @@ void authored_anisotropy_map_controls_the_review_highlight() {
               mapped_graph.words[0][1] == plain_graph.words[0][1] &&
               mapped_graph.words.size() >= 56U + instruction_words &&
               plain_graph.words.size() >= 56U + instruction_words &&
-              std::equal(plain_graph.words.begin() + 56U, plain_graph.words.begin() + 56U + instruction_words,
+              std::equal(plain_graph.words.begin() + 56U, plain_graph.words.begin() + static_cast<std::ptrdiff_t>(56U + instruction_words),
                          mapped_graph.words.begin() + 56U),
           "v9 keeps the program instructions intact with an anisotropy map");
 

@@ -146,16 +146,16 @@ static core::Result<Bake> bake_material_impl(
                                            (map == 2 && graph_anisotropy);
                     if (!s.optical_texels[map] && !generated)
                         throw std::runtime_error("material optical sample is missing its authored texture");
-                    auto texel = s.optical_texels[map].value_or(
+                    auto optical_texel = s.optical_texels[map].value_or(
                         map == 2 ? std::array<double, 4>{1, .5, 1, 1}
                                  : std::array<double, 4>{1, 1, 1, 1});
                     // A graph-driven scalar may vary per pixel, so bake its
                     // final product with the source map and export factor 1.
                     // Preserve an anisotropy map's direction independently.
-                    if (map == 0 && graph_transmission) texel[0] = m.transmission;
-                    if (map == 2 && graph_anisotropy) texel[2] = m.anisotropy;
+                    if (map == 0 && graph_transmission) optical_texel[0] = m.transmission;
+                    if (map == 2 && graph_anisotropy) optical_texel[2] = m.anisotropy;
                     for (unsigned c = 0; c < 4; ++c)
-                        result.optical_maps[map]->pixels[p+c] = quantize(texel[c], false);
+                        result.optical_maps[map]->pixels[p+c] = quantize(optical_texel[c], false);
                 }
             }
         }

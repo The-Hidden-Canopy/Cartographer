@@ -52,7 +52,7 @@ struct CorrectiveDriver {
 
     CorrectiveDriverId id;
     // Sorted and unique inputs; domain arrays follow the same order.
-    std::vector<DriverInput> inputs;
+    std::vector<DriverInput> inputs{};
     std::vector<double> domain_minimum;
     std::vector<double> domain_maximum;
     core::Transform basis = core::Transform::identity();

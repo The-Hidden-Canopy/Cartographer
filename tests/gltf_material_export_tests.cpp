@@ -1007,19 +1007,19 @@ int main(int argc, char **argv) {
                   "16-bit material and anisotropy channel quantization is disclosed");
             const auto data=read(root/"optical-graph.gltf");
             const auto imported=take(io::import_gltf_scene({reinterpret_cast<const std::uint8_t*>(data.data()),data.size()}));
-            const auto reopened=take(project::MaterialCatalog::deserialize(imported.materials.catalog.serialize()));
-            const auto& imported_material=reopened.materials().begin()->second.definition;
+            const auto reopened_catalog=take(project::MaterialCatalog::deserialize(imported.materials.catalog.serialize()));
+            const auto& imported_material=reopened_catalog.materials().begin()->second.definition;
             check(imported_material.transmission_map && imported_material.anisotropy_map,
                   "reimport retains both optical texture bindings");
-            check(reopened.serialized_schema_version()==9 &&
+            check(reopened_catalog.serialized_schema_version()==9 &&
                   imported_material.anisotropy_tangent_uv()==render::kUv0 &&
                   imported_material.anisotropy_map.uv_set==7,
                   "reopening the catalog keeps the anisotropy tangent frame independent of the map UV");
             production::AuthoringTextureLibrary imported_pixels;
-            for(const auto& [id,image]:reopened.textures())
-                okay(imported_pixels.admit(image,imported.materials.encoded_images.at(static_cast<std::size_t>(id-1))));
+            for(const auto& [id,texture_image]:reopened_catalog.textures())
+                okay(imported_pixels.admit(texture_image,imported.materials.encoded_images.at(static_cast<std::size_t>(id-1))));
             const auto restored=take(production::compile_authoring_material(
-                reopened,reopened.materials().begin()->first,std::nullopt,&imported_pixels));
+                reopened_catalog,reopened_catalog.materials().begin()->first,std::nullopt,&imported_pixels));
             check(restored.uv_set()==render::kUv0 && restored.secondary_uv_set()==7,
                   "the reopened material compiles with both authored UV streams");
             const auto outside=material_scene(optical_catalog,root/"optical-graph-outside.carto",

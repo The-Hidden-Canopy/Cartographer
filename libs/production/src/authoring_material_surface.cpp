@@ -1226,7 +1226,7 @@ compile_authoring_material(const project::MaterialCatalog &catalog, render::Mate
                 // base-color bindings whose mask predicate is known here.
                 const bool direct_color = slot == 0U && !catalog.material_graph_bindings().contains(id);
                 const auto masked_color_cutoff = direct_color ? direct_color_mask_cutoff(program->base) : std::nullopt;
-                const auto masked_color_cutoff16 = direct_color ? direct_color_mask_cutoff16(program->base) : 0U;
+                const auto masked_color_cutoff16 = direct_color ? direct_color_mask_cutoff16(program->base) : std::uint16_t{0U};
                 program->maps[slot] = static_cast<unsigned>(program->textures.size());
                 program->textures.push_back(prepare_bound_texture(catalog, refs[slot], semantics[slot], library,
                     masked_color_cutoff, masked_color_cutoff16));

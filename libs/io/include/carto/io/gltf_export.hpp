@@ -109,7 +109,7 @@ private:
 
 struct GltfExportOptions {
     std::filesystem::path project_path;
-    std::shared_ptr<const production::AuthoringTextureLibrary> textures;
+    std::shared_ptr<const production::AuthoringTextureLibrary> textures{};
     // Opt-in approximation only; zero preserves strict analytic projection.
     // Explicitly requested baking also lowers normal bindings whose channel or
     // UV-frame transforms cannot be projected directly. One [0,1] UV tile.
@@ -125,7 +125,7 @@ struct GltfExportOptions {
     // Every stored sculpt stack must have one patch, even if it changes no
     // positions. Document and stack digests, source revision, and before values
     // are checked before export so stack-only edits invalidate old products.
-    std::map<std::uint64_t, GltfEvaluatedSculpt> evaluated_sculpt;
+    std::map<std::uint64_t, GltfEvaluatedSculpt> evaluated_sculpt{};
     // Conservative transient allowance for decoding and converting one
     // 16-bit PNG. The texture library and accumulated artifact are separate.
     std::uint64_t high_precision_work_byte_limit = 1024ULL * 1024ULL * 1024ULL;
@@ -137,8 +137,8 @@ struct GltfExportOptions {
 
     // A saved source object and all its descendants. Preserve world
     // placement at the export root and emit only reachable mesh assets.
-    std::optional<scene::ObjectId> subtree_root;
-    std::optional<GltfRigAnimation> rig_animation;
+    std::optional<scene::ObjectId> subtree_root{};
+    std::optional<GltfRigAnimation> rig_animation{};
 };
 
 struct GltfExportScope {
