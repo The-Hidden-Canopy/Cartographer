@@ -1,6 +1,7 @@
 #include "authoring_surface_fixture.hpp"
 #include <algorithm>
 #include <carto/attributes/uv.hpp>
+#include <carto/core/filesystem.hpp>
 #include <carto/io/texture_png.hpp>
 #include <carto/production/authoring_material_bake.hpp>
 #include <carto/ui/ui.hpp>
@@ -1038,7 +1039,10 @@ void fur_coat_review_and_apply_preserve_sub_byte_coverage() {
     check(!foreign && foreign.error().code == core::ErrorCode::stale_data,
         "a different session cannot render the cached review");
 
-    const auto skin_path = store.path_for(skin_blob.digest);
+    // Extended-length paths, as the store itself uses: a deep project root
+    // puts the blob past MAX_PATH.
+    std::error_code io_error;
+    const auto skin_path = core::native_io_path(store.path_for(skin_blob.digest), io_error);
     auto hidden_path = skin_path;
     hidden_path += ".fixture-held";
     std::filesystem::rename(skin_path, hidden_path);

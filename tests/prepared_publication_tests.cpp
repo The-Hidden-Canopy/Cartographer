@@ -419,9 +419,13 @@ void publication_rejects_missing_selector_over_nonempty_store() {
         root, foreign.envelope, foreign.payloads, std::nullopt);
     require(!takeover && takeover.error().code == core::ErrorCode::stale_data,
         "selector loss cannot turn an owned publication root into an empty root");
-    require(!std::filesystem::exists(root / "revisions" / foreign_digest.hex()),
+    // Revision directories can pass MAX_PATH under a deep root; look through
+    // extended-length paths as the publisher does.
+    const auto io_root = core::native_io_path(root, error);
+    require(!error, "the publication root resolves to an extended-length path");
+    require(!std::filesystem::exists(io_root / "revisions" / foreign_digest.hex()),
         "selector-loss takeover rejection writes no foreign revision");
-    require(std::filesystem::exists(root / "revisions" / current_digest.hex()),
+    require(std::filesystem::exists(io_root / "revisions" / current_digest.hex()),
         "selector-loss rejection preserves the existing immutable revision");
 }
 
