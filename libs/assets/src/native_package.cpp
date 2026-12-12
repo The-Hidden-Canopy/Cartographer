@@ -40,14 +40,19 @@ bool valid_name(std::string_view s) {
         auto end=s.find('/',start); if(end==s.npos) end=s.size();
         auto part=s.substr(start,end-start);
         if(part.empty()||part=="."||part=="..") return false;
-        for(unsigned char c:part) if(c<32||c==127||c=='\\'||c==':'||c==0) return false;
+        for(char ch:part) {
+            auto c=static_cast<unsigned char>(ch);
+            if(c<32||c==127||c=='\\'||c==':'||c==0) return false;
+        }
         start=end+1;
     }
     return true;
 }
 Bytes get_bytes(std::istream& in,std::size_t n) {
-    Bytes b(n); if(n&&!in.read(reinterpret_cast<char*>(b.data()),static_cast<std::streamsize>(n)))
-        throw std::runtime_error("short package read"); return b;
+    Bytes b(n);
+    if(n&&!in.read(reinterpret_cast<char*>(b.data()),static_cast<std::streamsize>(n)))
+        throw std::runtime_error("short package read");
+    return b;
 }
 }
 core::Result<Bytes> encode_native_package(std::span<const NativeInput> inputs) {
