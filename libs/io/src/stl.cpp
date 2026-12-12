@@ -1,3 +1,4 @@
+#include <carto/core/filesystem.hpp>
 #include <carto/io/stl.hpp>
 
 #include <algorithm>
@@ -26,6 +27,15 @@
 #    define NOMINMAX
 #    include <windows.h>
 #endif
+
+// Every file operation below goes through the extended-length spelling, so
+// imports and exports keep working when a project folder passes MAX_PATH.
+static std::filesystem::path carto_io_native_path(const std::filesystem::path& path) {
+    std::error_code error;
+    auto native = carto::core::native_io_path(path, error);
+    return error ? path : native;
+}
+
 
 namespace carto::io {
 
@@ -58,8 +68,8 @@ core::Result<void> atomic_replace(
     const std::filesystem::path& target) {
 #ifdef _WIN32
     if (!MoveFileExW(
-            temporary.wstring().c_str(),
-            target.wstring().c_str(),
+            carto_io_native_path(temporary).wstring().c_str(),
+            carto_io_native_path(target).wstring().c_str(),
             MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
         return core::Result<void>::failure(
             Diagnostic(ErrorCode::io_error, "atomic STL replacement failed on Windows"));
@@ -67,7 +77,7 @@ core::Result<void> atomic_replace(
     return core::Result<void>::success();
 #else
     std::error_code error;
-    std::filesystem::rename(temporary, target, error);
+    std::filesystem::rename(carto_io_native_path(temporary), carto_io_native_path(target), error);
     if (error) return core::Result<void>::failure(
         Diagnostic(ErrorCode::io_error, "atomic STL replacement failed: " + error.message()));
     return core::Result<void>::success();
@@ -80,7 +90,7 @@ core::Result<void> validate_output_path(const std::filesystem::path& path) {
     const auto parent = path.parent_path();
     if (!parent.empty()) {
         std::error_code error;
-        if (!std::filesystem::exists(parent, error) || error ||
+        if (!std::filesystem::exists(carto_io_native_path(parent), error) || error ||
             !std::filesystem::is_directory(parent, error) || error) return core::Result<void>::failure(
                 Diagnostic(ErrorCode::io_error, "STL export parent directory is unavailable"));
     }
@@ -131,7 +141,7 @@ core::Result<IoReport> export_stl(
         return core::Result<IoReport>::failure(validation("STL export exceeds the Cartographer triangle limit"));
     }
     const auto temporary = temporary_path(path);
-    std::ofstream output(temporary, std::ios::binary | std::ios::trunc);
+    std::ofstream output(carto_io_native_path(temporary), std::ios::binary | std::ios::trunc);
     if (!output) return core::Result<IoReport>::failure(
         Diagnostic(ErrorCode::io_error, "unable to open STL temporary output"));
     std::array<char, 80> header{};
@@ -156,7 +166,7 @@ core::Result<IoReport> export_stl(
             if (!std::isfinite(value)) {
                 output.close();
                 std::error_code ignored;
-                std::filesystem::remove(temporary, ignored);
+                std::filesystem::remove(carto_io_native_path(temporary), ignored);
                 return core::Result<IoReport>::failure(validation("STL export cannot represent a value as float32"));
             }
         }
@@ -168,19 +178,19 @@ core::Result<IoReport> export_stl(
     if (!output) {
         output.close();
         std::error_code ignored;
-        std::filesystem::remove(temporary, ignored);
+        std::filesystem::remove(carto_io_native_path(temporary), ignored);
         return core::Result<IoReport>::failure(Diagnostic(ErrorCode::io_error, "failed while writing STL temporary output"));
     }
     output.close();
     if (!output) {
         std::error_code ignored;
-        std::filesystem::remove(temporary, ignored);
+        std::filesystem::remove(carto_io_native_path(temporary), ignored);
         return core::Result<IoReport>::failure(Diagnostic(ErrorCode::io_error, "failed while closing STL temporary output"));
     }
     auto replacement = atomic_replace(temporary, path);
     if (!replacement) {
         std::error_code ignored;
-        std::filesystem::remove(temporary, ignored);
+        std::filesystem::remove(carto_io_native_path(temporary), ignored);
         return core::Result<IoReport>::failure(replacement.error());
     }
     return core::Result<IoReport>::success(IoReport{
@@ -190,11 +200,11 @@ core::Result<IoReport> export_stl(
 }
 
 core::Result<StlImportResult> import_stl(const std::filesystem::path& path) {
-    std::ifstream input(path, std::ios::binary);
+    std::ifstream input(carto_io_native_path(path), std::ios::binary);
     if (!input) return core::Result<StlImportResult>::failure(
         Diagnostic(ErrorCode::io_error, "unable to open STL input"));
     std::error_code size_error;
-    const auto file_size = std::filesystem::file_size(path, size_error);
+    const auto file_size = std::filesystem::file_size(carto_io_native_path(path), size_error);
     if (size_error) return core::Result<StlImportResult>::failure(
         Diagnostic(ErrorCode::io_error, "unable to inspect STL input size"));
     if (file_size > kMaxStlBytes) return core::Result<StlImportResult>::failure(

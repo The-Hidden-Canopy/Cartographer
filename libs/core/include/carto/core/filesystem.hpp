@@ -32,6 +32,17 @@ inline std::filesystem::path native_io_path(const std::filesystem::path& path, s
 #endif
 }
 
+// The ordinary spelling of a path produced by native_io_path or by resolving
+// one, for comparing it with paths that never carried the prefix.
+inline std::filesystem::path without_extended_prefix(const std::filesystem::path& path) {
+#ifdef _WIN32
+    const auto& text = path.native();
+    if (text.starts_with(LR"(\\?\UNC\)")) return std::filesystem::path(LR"(\\)" + text.substr(8));
+    if (text.starts_with(LR"(\\?\)")) return std::filesystem::path(text.substr(4));
+#endif
+    return path;
+}
+
 // Some Windows standard libraries cannot recursively create an extended-length
 // path because they parse its device prefix as a normal directory component.
 inline bool create_directories(const std::filesystem::path& path, std::error_code& error) {

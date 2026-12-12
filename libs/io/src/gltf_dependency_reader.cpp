@@ -1,3 +1,4 @@
+#include <carto/core/filesystem.hpp>
 #include "gltf_dependency_reader.hpp"
 
 #include <algorithm>
@@ -13,6 +14,15 @@
 #include <sys/stat.h>
 #include <unistd.h>
 #endif
+
+// Every file operation below goes through the extended-length spelling, so
+// imports and exports keep working when a project folder passes MAX_PATH.
+static std::filesystem::path carto_io_native_path(const std::filesystem::path& path) {
+    std::error_code error;
+    auto native = carto::core::native_io_path(path, error);
+    return error ? path : native;
+}
+
 
 namespace carto::io::detail {
 namespace {
@@ -66,14 +76,14 @@ core::Result<Bytes> read_gltf_sibling(const std::filesystem::path& document,
     if (!safe_filename(uri)) return failure("external glTF buffer must be a plain sibling filename");
     const auto parent = document.parent_path().empty() ? std::filesystem::path(".") : document.parent_path();
 #ifdef _WIN32
-    Handle directory{CreateFileW(parent.c_str(), FILE_READ_ATTRIBUTES,
+    Handle directory{CreateFileW(carto_io_native_path(parent).c_str(), FILE_READ_ATTRIBUTES,
         FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING,
         FILE_FLAG_BACKUP_SEMANTICS, nullptr)};
     if (directory.value == INVALID_HANDLE_VALUE) return failure("cannot open glTF source directory");
     const auto root = final_path(directory.value);
     if (root.empty()) return failure("cannot identify glTF source directory");
     const auto sibling = parent / std::filesystem::path(std::string(uri));
-    Handle file{CreateFileW(sibling.c_str(), GENERIC_READ | FILE_READ_ATTRIBUTES,
+    Handle file{CreateFileW(carto_io_native_path(sibling).c_str(), GENERIC_READ | FILE_READ_ATTRIBUTES,
         FILE_SHARE_READ, nullptr, OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT, nullptr)};
     if (file.value == INVALID_HANDLE_VALUE) return failure("cannot open external glTF buffer");
     BY_HANDLE_FILE_INFORMATION info{};

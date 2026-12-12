@@ -1,5 +1,6 @@
 #include "gltf_material.hpp"
 #include <carto/io/texture_png.hpp>
+#include <carto/core/filesystem.hpp>
 #include <algorithm>
 #include <array>
 #include <carto/production/authoring_material.hpp>
@@ -345,7 +346,11 @@ struct GltfMaterialWriter::Impl {
         assets::BlobStore store(root / ".carto-assets" / "source-blobs",
                                 {limits.max_source_bytes, 256});
         const auto expected = store.path_for(rec.content_digest);
-        const auto actual = std::filesystem::canonical(expected, e);
+        // Resolve through the extended-length spelling so deep project paths
+        // stay readable, then compare in the ordinary spelling.
+        const auto native_expected = core::native_io_path(expected, e);
+        const auto actual = e ? std::filesystem::path{}
+                              : core::without_extended_prefix(std::filesystem::canonical(native_expected, e));
         if (e)
             return SourceResult::failure(
                 unsupported("texture blob missing from project asset store"));
@@ -357,7 +362,7 @@ struct GltfMaterialWriter::Impl {
             return SourceResult::failure(
                 unsupported("texture blob must remain at its project-local "
                             "content-addressed path"));
-        const auto size = std::filesystem::file_size(actual, e);
+        const auto size = std::filesystem::file_size(native_expected, e);
         if (e || size > limits.max_source_bytes)
             return SourceResult::failure(unsupported("texture blob exceeds source byte bound"));
         auto bytes = store.read(rec.content_digest);
