@@ -24,6 +24,15 @@
 #include <utility>
 #include <vector>
 
+// Plain paths under a deep build root pass MAX_PATH; route test file I/O
+// through the same extended-length spelling the product uses.
+static std::filesystem::path test_native_path(const std::filesystem::path& path) {
+    std::error_code error;
+    auto native = carto::core::native_io_path(path, error);
+    return error ? path : native;
+}
+
+
 namespace {
 using namespace carto;
 void require(bool ok, const char* message) { if (!ok) throw std::runtime_error(message); }
@@ -134,14 +143,14 @@ void import_and_history(const std::filesystem::path& root) {
             session.snapshot().undo_count == before.undo_count, "refusal preserves history");
     const auto journal_path = std::filesystem::path(path.string() + ".journal");
     const auto parked_journal = root / "parked-journal";
-    std::filesystem::rename(journal_path, parked_journal);
+    std::filesystem::rename(test_native_path(journal_path), test_native_path(parked_journal));
     std::filesystem::create_directory(journal_path);
     require(!dispatch(action), "failed journal append refuses import");
     require(session.snapshot().project_revision == before.project_revision &&
             session.snapshot().undo_count == before.undo_count &&
             session.snapshot().source_assets.empty(), "failed append rolls back import and history");
-    std::filesystem::remove(journal_path);
-    std::filesystem::rename(parked_journal, journal_path);
+    std::filesystem::remove(test_native_path(journal_path));
+    std::filesystem::rename(test_native_path(parked_journal), test_native_path(journal_path));
     auto imported = dispatch(action);
     require(bool(imported), "supported glTF imported");
     const auto after = session.snapshot();
@@ -162,12 +171,12 @@ void import_and_history(const std::filesystem::path& root) {
     require(!dispatch(stale_lineage), "stale source generation refused");
     const auto source_path = store.path_for(blob.value().digest);
     const auto parked_source = root / "parked-source";
-    std::filesystem::rename(source_path, parked_source);
+    std::filesystem::rename(test_native_path(source_path), test_native_path(parked_source));
     require(!dispatch(RedoAction{}), "redo refuses missing source blob");
     require(session.snapshot().project_revision == undone.project_revision &&
             session.snapshot().source_assets.empty() && session.snapshot().redo_count == undone.redo_count,
             "missing-source redo preserves state and history");
-    std::filesystem::rename(parked_source, source_path);
+    std::filesystem::rename(test_native_path(parked_source), test_native_path(source_path));
     require(bool(dispatch(RedoAction{})), "redo import");
     const auto redone = session.snapshot();
     require(redone.source_assets.front().source_generation == core::Revision{2} &&
@@ -187,13 +196,13 @@ void import_and_history(const std::filesystem::path& root) {
 }
 
 std::string file_bytes(const std::filesystem::path& path) {
-    std::ifstream stream(path, std::ios::binary);
+    std::ifstream stream(test_native_path(path), std::ios::binary);
     require(bool(stream), "test artifact is readable");
     return {std::istreambuf_iterator<char>(stream), std::istreambuf_iterator<char>()};
 }
 
 void write_source(const std::filesystem::path& path, const std::vector<std::uint8_t>& source) {
-    std::ofstream stream(path, std::ios::binary);
+    std::ofstream stream(test_native_path(path), std::ios::binary);
     stream.write(reinterpret_cast<const char*>(source.data()),
                  static_cast<std::streamsize>(source.size()));
     stream.close();
@@ -204,7 +213,7 @@ std::vector<std::pair<std::string, std::string>> blob_inventory(
     const std::filesystem::path& root) {
     std::vector<std::pair<std::string, std::string>> result;
     const auto store = root / ".carto-assets" / "source-blobs";
-    if (!std::filesystem::exists(store)) return result;
+    if (!std::filesystem::exists(test_native_path(store))) return result;
     for (const auto& entry : std::filesystem::recursive_directory_iterator(store)) {
         if (!entry.is_regular_file()) continue;
         const auto bytes = file_bytes(entry.path());
@@ -420,10 +429,10 @@ void ui_default_material_projection(const std::filesystem::path& root) {
             "package migration preserves exact captured source bytes");
     const auto missing_root = root / "missing-source";
     require(std::filesystem::create_directory(missing_root), "missing-source fixture created");
-    std::filesystem::copy_file(project_path, missing_root / "projection.carto");
+    std::filesystem::copy_file(test_native_path(project_path), test_native_path(missing_root / "projection.carto"));
     const auto missing = project::ProjectPackage::migrate_flat_project(
         missing_root / "projection.carto", missing_root / "rejected-package");
-    require(!missing && !std::filesystem::exists(missing_root / "rejected-package"),
+    require(!missing && !std::filesystem::exists(test_native_path(missing_root / "rejected-package")),
             "migration refuses to publish a package without its captured source");
 }
 
@@ -495,8 +504,8 @@ void ui_external_buffer_capture(const std::filesystem::path& root) {
     require(retained && std::search(retained.value().begin(), retained.value().end(), document.begin(), document.end()) != retained.value().end() &&
             std::search(retained.value().begin(), retained.value().end(), buffer.begin(), buffer.end()) != retained.value().end(),
             "source package retains exact document and buffer bytes");
-    std::filesystem::remove(source_path);
-    std::filesystem::remove(buffer_path);
+    std::filesystem::remove(test_native_path(source_path));
+    std::filesystem::remove(test_native_path(buffer_path));
     require(bool(controller.dispatch(UndoAction{})) && bool(controller.dispatch(RedoAction{})),
             "undo and redo use captured source after originals disappear");
     require(bool(controller.dispatch(SaveProjectAction{})), "save captured scene");
@@ -699,7 +708,7 @@ void authoring_publication_workflow(const std::filesystem::path& root) {
         // Use the same native path adapter as production for this owned fixture.
         std::error_code path_error;
         const auto native_product_path = core::native_io_path(product_path, path_error);
-        require(!path_error && std::filesystem::is_regular_file(native_product_path),
+        require(!path_error && std::filesystem::is_regular_file(test_native_path(native_product_path)),
             "test-owned publication product exists at its native path");
         std::fstream product(native_product_path, std::ios::binary | std::ios::in | std::ios::out);
         require(bool(product), "test-owned product opens");
@@ -719,7 +728,7 @@ void market_static_glb_reuse(const std::filesystem::path& root) {
     const auto source = fixture();
     const auto source_path = root / "payload" / "asset.glb";
     {
-        std::ofstream output(source_path, std::ios::binary);
+        std::ofstream output(test_native_path(source_path), std::ios::binary);
         output.write(reinterpret_cast<const char*>(source.data()), static_cast<std::streamsize>(source.size()));
         require(bool(output), "embedded GLB fixture written");
     }
@@ -764,7 +773,7 @@ void market_static_glb_reuse(const std::filesystem::path& root) {
         "import retains exact source digest");
     require(after.operations.size() == before.operations.size() + 1U, "one existing import transaction");
     {
-        std::ofstream changed(resolved.value().artifact_path, std::ios::binary | std::ios::app);
+        std::ofstream changed(test_native_path(resolved.value().artifact_path), std::ios::binary | std::ios::app);
         changed.put('x');
     }
     require(!controller.import_market_static_glb(package, target, after.project_generation,
@@ -780,7 +789,7 @@ void market_selected_hierarchy_export(const std::filesystem::path& root) {
     const auto source_path = root / "original.glb";
     const auto project_path = root / "authored.carto";
     {
-        std::ofstream stream(source_path, std::ios::binary);
+        std::ofstream stream(test_native_path(source_path), std::ios::binary);
         stream.write(reinterpret_cast<const char*>(source.data()), static_cast<std::streamsize>(source.size()));
         require(bool(stream), "original embedded project source");
     }
@@ -826,7 +835,7 @@ void market_selected_hierarchy_export(const std::filesystem::path& root) {
     const auto observed = assets::hash_bounded_file(staged_glb, market::MarketValidationLimits{}.max_single_file_bytes);
     require(bool(observed), "selected staged bytes observed");
     {
-        std::ifstream stream(staged_glb, std::ios::binary);
+        std::ifstream stream(test_native_path(staged_glb), std::ios::binary);
         const std::string artifact((std::istreambuf_iterator<char>(stream)), std::istreambuf_iterator<char>());
         require(artifact.find("\"canonical_project_sha256\":\"" + source_digest.hex() + "\"") != std::string::npos &&
             artifact.find("\"source_subtree_root\":" + std::to_string(first->id.value)) != std::string::npos,
@@ -837,7 +846,7 @@ void market_selected_hierarchy_export(const std::filesystem::path& root) {
     require(!error, "selected data committed without replacement");
     std::filesystem::create_hard_link(staged_glb, target_path, error);
     require(bool(error), "replacement of committed file refused");
-    require(std::filesystem::remove(staged_glb) && std::filesystem::remove(stage), "owned empty stage cleaned");
+    require(std::filesystem::remove(test_native_path(staged_glb)) && std::filesystem::remove(test_native_path(stage)), "owned empty stage cleaned");
     require(bool(author.configure_market_library(root / "library")), "existing reusable library configured");
     market::MarketPackageManifest draft;
     draft.package_id = "fixture.selected-hierarchy";
@@ -851,7 +860,7 @@ void market_selected_hierarchy_export(const std::filesystem::path& root) {
     auto wrong = draft;
     wrong.targets.front().digest->bytes[0] ^= 1U;
     require(!author.author_market_candidate(root / "payload", wrong) &&
-        !std::filesystem::exists(root / "payload" / "manifest.json"), "wrong exact derived target cannot author a manifest");
+        !std::filesystem::exists(test_native_path(root / "payload" / "manifest.json")), "wrong exact derived target cannot author a manifest");
     const auto manifest = author.author_market_candidate(root / "payload", draft);
     if (!manifest) std::cerr << "selected manifest: " << manifest.error().message << '\n';
     require(manifest && manifest.value().manifest.source_revision == draft.source_revision &&
@@ -885,7 +894,7 @@ void market_selected_hierarchy_export(const std::filesystem::path& root) {
 
 void vanta_roundtrip(const std::filesystem::path& source, const std::filesystem::path& root) {
     using namespace application;
-    require(!std::filesystem::exists(root), "round-trip output directory must be new");
+    require(!std::filesystem::exists(test_native_path(root)), "round-trip output directory must be new");
     require(std::filesystem::create_directories(root), "round-trip output directory created");
     const auto project_path = root / "roundtrip.carto";
     ApplicationSession session;

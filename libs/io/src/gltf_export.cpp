@@ -1,3 +1,4 @@
+#include <carto/core/filesystem.hpp>
 #include <carto/production/material_binding.hpp>
 #include <carto/production/authoring_aging.hpp>
 #include "gltf_material.hpp"
@@ -36,6 +37,15 @@
 #define NOMINMAX
 #include <windows.h>
 #endif
+
+// Every file operation below goes through the extended-length spelling, so
+// imports and exports keep working when a project folder passes MAX_PATH.
+static std::filesystem::path carto_io_native_path(const std::filesystem::path& path) {
+    std::error_code error;
+    auto native = carto::core::native_io_path(path, error);
+    return error ? path : native;
+}
+
 
 namespace carto::io {
 
@@ -81,14 +91,14 @@ std::filesystem::path temporary_path(const std::filesystem::path &target) {
 core::Result<void> atomic_replace(const std::filesystem::path &temporary,
                                   const std::filesystem::path &target) {
 #ifdef _WIN32
-    if (!MoveFileExW(temporary.wstring().c_str(), target.wstring().c_str(),
+    if (!MoveFileExW(carto_io_native_path(temporary).wstring().c_str(), carto_io_native_path(target).wstring().c_str(),
                      MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
         return core::Result<void>::failure(io_error("atomic glTF replacement failed on Windows"));
     }
     return core::Result<void>::success();
 #else
     std::error_code error;
-    std::filesystem::rename(temporary, target, error);
+    std::filesystem::rename(carto_io_native_path(temporary), carto_io_native_path(target), error);
     if (error) {
         return core::Result<void>::failure(
             io_error("atomic glTF replacement failed: " + error.message()));
@@ -950,9 +960,9 @@ core::Result<void> write_animated_usda(const std::filesystem::path& path, const 
     const auto stage = temporary_path(path);
     struct StageCleanup {
         const std::filesystem::path& path;
-        ~StageCleanup() { std::error_code ignored; std::filesystem::remove(path, ignored); }
+        ~StageCleanup() { std::error_code ignored; std::filesystem::remove(carto_io_native_path(path), ignored); }
     } cleanup{stage};
-    std::ofstream file(stage, std::ios::binary | std::ios::trunc);
+    std::ofstream file(carto_io_native_path(stage), std::ios::binary | std::ios::trunc);
     if (!file) return Result::failure(io_error("could not stage animated USDA output"));
     BoundedUsdaOutput buffer(*file.rdbuf());
     std::ostream out(&buffer);
@@ -1038,7 +1048,7 @@ static core::Result<GltfExportReport> export_interchange(const project::ProjectD
     const auto parent = path.parent_path();
     if (!parent.empty()) {
         std::error_code parent_error;
-        const bool parent_exists = std::filesystem::exists(parent, parent_error);
+        const bool parent_exists = std::filesystem::exists(carto_io_native_path(parent), parent_error);
         if (parent_error || !parent_exists ||
             !std::filesystem::is_directory(parent, parent_error) || parent_error) {
             return core::Result<GltfExportReport>::failure(
@@ -2027,7 +2037,7 @@ static core::Result<GltfExportReport> export_interchange(const project::ProjectD
     }
 
     const auto temporary = temporary_path(path);
-    std::ofstream output(temporary, std::ios::binary | std::ios::trunc);
+    std::ofstream output(carto_io_native_path(temporary), std::ios::binary | std::ios::trunc);
     if (!output) {
         return core::Result<GltfExportReport>::failure(
             io_error("unable to open glTF temporary output"));
@@ -2064,21 +2074,21 @@ static core::Result<GltfExportReport> export_interchange(const project::ProjectD
     if (!output) {
         output.close();
         std::error_code ignored;
-        std::filesystem::remove(temporary, ignored);
+        std::filesystem::remove(carto_io_native_path(temporary), ignored);
         return core::Result<GltfExportReport>::failure(
             io_error("failed while writing glTF temporary output"));
     }
     output.close();
     if (!output) {
         std::error_code ignored;
-        std::filesystem::remove(temporary, ignored);
+        std::filesystem::remove(carto_io_native_path(temporary), ignored);
         return core::Result<GltfExportReport>::failure(
             io_error("failed while closing glTF temporary output"));
     }
     auto replacement = atomic_replace(temporary, path);
     if (!replacement) {
         std::error_code ignored;
-        std::filesystem::remove(temporary, ignored);
+        std::filesystem::remove(carto_io_native_path(temporary), ignored);
         return core::Result<GltfExportReport>::failure(replacement.error());
     }
     return core::Result<GltfExportReport>::success(std::move(report));

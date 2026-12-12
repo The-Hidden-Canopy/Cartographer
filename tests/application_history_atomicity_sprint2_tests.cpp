@@ -1,3 +1,4 @@
+#include <carto/core/filesystem.hpp>
 #if defined(__clang__)
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wkeyword-macro"
@@ -19,6 +20,15 @@
 #include <string>
 #include <vector>
 
+// Plain paths under a deep build root pass MAX_PATH; route test file I/O
+// through the same extended-length spelling the product uses.
+static std::filesystem::path test_native_path(const std::filesystem::path& path) {
+    std::error_code error;
+    auto native = carto::core::native_io_path(path, error);
+    return error ? path : native;
+}
+
+
 namespace {
 using namespace carto;
 void check(bool ok, const char* message) { if (!ok) throw std::runtime_error(message); }
@@ -39,7 +49,7 @@ std::vector<std::uint8_t> fixture() {
     return out;
 }
 std::string read(const std::filesystem::path& path) {
-    std::ifstream file(path, std::ios::binary);
+    std::ifstream file(test_native_path(path), std::ios::binary);
     return {std::istreambuf_iterator<char>(file), std::istreambuf_iterator<char>()};
 }
 
@@ -124,9 +134,9 @@ void scenario(const std::filesystem::path& dir) {
     const auto imported_document = session.document_.serialize();
     const auto source_path = store.path_for(blob.value().digest);
     const auto parked_source = dir / "source-backup";
-    std::filesystem::rename(source_path, parked_source);
+    std::filesystem::rename(test_native_path(source_path), test_native_path(parked_source));
     const auto journal_before = read(journal);
-    std::filesystem::rename(journal, parked_journal);
+    std::filesystem::rename(test_native_path(journal), test_native_path(parked_journal));
     std::filesystem::create_directory(journal);
     check(!dispatch(UndoAction{}), "failed journal undo rejected");
     check(session.document_.serialize() == imported_document,
@@ -139,8 +149,8 @@ void scenario(const std::filesystem::path& dir) {
           failed.source_asset_tombstone_count == imported.source_asset_tombstone_count &&
           failed.objects.size() == imported.objects.size(), "failed undo preserves state and stacks");
     check(read(parked_journal) == journal_before, "failed undo leaves original journal bytes unchanged");
-    std::filesystem::remove(journal);
-    std::filesystem::rename(parked_journal, journal);
+    std::filesystem::remove(test_native_path(journal));
+    std::filesystem::rename(test_native_path(parked_journal), test_native_path(journal));
     check(read(journal) == journal_before, "restored journal retains pre-refusal bytes");
     check(bool(dispatch(UndoAction{})), "retry undo with missing source");
     const auto undone = session.snapshot();
@@ -150,9 +160,9 @@ void scenario(const std::filesystem::path& dir) {
     check(session.document_.serialize() == undone_document,
           "missing-source redo preserves every serialized authoring field");
     check(session.snapshot().redo_count == undone.redo_count, "failed redo keeps stack");
-    std::filesystem::rename(parked_source, source_path);
+    std::filesystem::rename(test_native_path(parked_source), test_native_path(source_path));
     const auto before_redo_journal = read(journal);
-    std::filesystem::rename(journal, parked_journal);
+    std::filesystem::rename(test_native_path(journal), test_native_path(parked_journal));
     std::filesystem::create_directory(journal);
     check(!dispatch(RedoAction{}), "failed journal redo rejected");
     check(session.document_.serialize() == undone_document,
@@ -162,8 +172,8 @@ void scenario(const std::filesystem::path& dir) {
           failed_redo.source_assets.empty() && failed_redo.source_asset_tombstone_count == 1,
           "failed redo preserves state and source lineage");
     check(read(parked_journal) == before_redo_journal, "failed redo leaves journal bytes unchanged");
-    std::filesystem::remove(journal);
-    std::filesystem::rename(parked_journal, journal);
+    std::filesystem::remove(test_native_path(journal));
+    std::filesystem::rename(test_native_path(parked_journal), test_native_path(journal));
     check(read(journal) == before_redo_journal,
           "restored redo journal retains pre-refusal bytes");
     check(bool(dispatch(RedoAction{})), "retry redo with restored source");

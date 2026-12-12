@@ -1,3 +1,4 @@
+#include <carto/core/filesystem.hpp>
 #include "application_access.hpp"
 #include "authoring_viewport_fixture.hpp"
 #include "../apps/desktop/bake_workflow.hpp"
@@ -9,17 +10,26 @@
 #include <fstream>
 #include <iostream>
 
+// Plain paths under a deep build root pass MAX_PATH; route test file I/O
+// through the same extended-length spelling the product uses.
+static std::filesystem::path test_native_path(const std::filesystem::path& path) {
+    std::error_code error;
+    auto native = carto::core::native_io_path(path, error);
+    return error ? path : native;
+}
+
+
 namespace {
 void send(application::ApplicationSession& session, const application::ApplicationAction& action) {
     take(application::testing::dispatch(session, action));
 }
 std::string read(const std::filesystem::path& path) {
-    std::ifstream in(path, std::ios::binary);
+    std::ifstream in(test_native_path(path), std::ios::binary);
     check(bool(in), "file readable");
     return {std::istreambuf_iterator<char>(in), {}};
 }
 void write(const std::filesystem::path& path, std::span<const std::uint8_t> bytes) {
-    std::ofstream out(path, std::ios::binary);
+    std::ofstream out(test_native_path(path), std::ios::binary);
     out.write(reinterpret_cast<const char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
     check(bool(out), "image written");
 }
@@ -61,7 +71,7 @@ void configure_light(application::ApplicationSession& session) {
     send(session, application::SetPresentationCatalogAction{snap.project_generation, snap.project_revision, std::move(presentation)});
 }
 void save_ppm(const std::filesystem::path& path, const production::AuthoringViewportImage& frame) {
-    std::ofstream out(path, std::ios::binary);
+    std::ofstream out(test_native_path(path), std::ios::binary);
     out << "P6\n" << frame.width << ' ' << frame.height << "\n255\n";
     for (std::size_t i = 0; i < frame.display_rgba8.size(); i += 4)
         out.write(reinterpret_cast<const char*>(frame.display_rgba8.data()+i), 3);
@@ -104,7 +114,7 @@ int main(int argc, char** argv) try {
     write(base_path, image(40, true)); write(rough_path, image(180)); write(metal_path, image(96));
     take(ui.import_material_texture(base_path)); take(ui.import_material_texture(rough_path)); take(ui.import_material_texture(metal_path));
     snapshot = session.snapshot();
-    check(std::filesystem::is_regular_file(base_path), "UTF-8 original source file preserved");
+    check(std::filesystem::is_regular_file(test_native_path(base_path)), "UTF-8 original source file preserved");
     check(snapshot.texture_sources[0].name.find("painted-checker") == std::string::npos &&
         snapshot.texture_sources[0].relative_locator.find("painted-checker") == std::string::npos,
         "default import omits private source filename from durable asset metadata");
@@ -139,7 +149,7 @@ int main(int argc, char** argv) try {
     check(!current_material().definition.metallic_roughness, "packing undo is atomic");
     send(session, application::RedoAction{});
     const auto packed_path = blobs.path_for(packed.content_digest);
-    std::filesystem::rename(packed_path, packed_path.string() + ".withheld");
+    std::filesystem::rename(test_native_path(packed_path), test_native_path(packed_path.string() + ".withheld"));
     snapshot = session.snapshot();
     send(session, application::PackMaterialMapsAction{snapshot.project_generation, snapshot.project_revision,
         material, current_material().revision, snapshot.texture_sources[1].id, snapshot.texture_sources[2].id});
@@ -266,9 +276,9 @@ int main(int argc, char** argv) try {
     // Missing pixels are surfaced, never replaced with a fallback material.
     const auto color = source(reopened).material_catalog().textures().at(definition.base_color.asset);
     const auto stored_path = blobs.path_for(color.content_digest);
-    std::filesystem::rename(stored_path, stored_path.string() + ".withheld");
+    std::filesystem::rename(test_native_path(stored_path), test_native_path(stored_path.string() + ".withheld"));
     check(!reopened.prepare_authoring_viewport_request(view(), reopened.snapshot().project_revision), "missing texture refuses viewport preparation");
-    std::filesystem::rename(stored_path.string() + ".withheld", stored_path);
+    std::filesystem::rename(test_native_path(stored_path.string() + ".withheld"), test_native_path(stored_path));
     // Save As must carry exact source/lineage bytes, rather than make a project
     // file whose relative texture paths point at an empty asset directory.
     std::filesystem::create_directory(root / "saved-as");
