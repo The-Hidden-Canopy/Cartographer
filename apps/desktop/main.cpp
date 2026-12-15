@@ -7213,7 +7213,7 @@ struct DesktopState {
                     output = *output_directory, kind, project_revision,
                     project_digest, target_scene_node,
                     material_surface_id_recipe, stop_token,
-                    use_d3d12_backend, normal_cache_directory, exact_cache_directory, explicit_projection_source] {
+                    use_d3d12_backend = use_d3d12_backend, normal_cache_directory, exact_cache_directory, explicit_projection_source] {
                     const carto::desktop::CpuBakeProjectBasis project_basis{project_revision, project_digest};
                     const auto normal_space = kind == carto::desktop::CpuTextureBakeKind::object_normal
                         ? carto::production::BakeNormalSpace::object
@@ -10842,8 +10842,7 @@ struct DesktopState {
         if (capture.faces.size() > 1U) {
             using Action = carto::application::KnifeFaceStripAction;
             Action basis{{capture.object, capture.mesh_asset, capture.mesh_revision,
-                capture.project_generation, capture.project_revision}, capture.faces, {}, {}};
-            basis.interior_transfer = interior_transfer;
+                capture.project_generation, capture.project_revision}, capture.faces, {}, {}, 0.5, {}, {}, interior_transfer};
             const auto strip = session.review_knife_face_strip(basis);
             if (!strip) {
                 action_feedback = strip.error().message;
@@ -18416,7 +18415,7 @@ struct DesktopState {
             }
             request.width = render_extent ? render_extent->width : 0;
             request.height = render_extent ? render_extent->height : 0;
-            const bool render_extent_capped = render_extent && render_extent->capped;
+            [[maybe_unused]] const bool render_extent_capped = render_extent && render_extent->capped;
             if (navigation_view) request.view = *navigation_view;
             // Authored cameras also retain the exact canvas aspect when the
             // render target is downscaled, capped or rounded to whole pixels.
@@ -20785,13 +20784,13 @@ struct DesktopState {
                             depth_unavailable = true;
                             break;
                         }
-                        const auto& surface = hit.value();
-                        remaining_depth_checks -= surface.candidates_checked;
-                        if (!surface.camera_depth) {
+                        const auto& depth_hit = hit.value();
+                        remaining_depth_checks -= depth_hit.candidates_checked;
+                        if (!depth_hit.camera_depth) {
                             visible = extrude || weld || normal || move_vertex || grouped_slide;
-                        } else if (surface.ambiguous_objects || (!extrude && surface.object != object_id)) {
+                        } else if (depth_hit.ambiguous_objects || (!extrude && depth_hit.object != object_id)) {
                             visible = false;
-                        } else if ((!surface_ghost || surface.object != object_id) && perspective_camera_active) {
+                        } else if ((!surface_ghost || depth_hit.object != object_id) && perspective_camera_active) {
                             const auto depth = carto::studio::projected_edge_camera_depth(
                                 projected.camera_depth[0U], projected.camera_depth[1U], along,
                                 projected.perspective_correct);
@@ -20799,14 +20798,14 @@ struct DesktopState {
                                 visible = false;
                             } else {
                                 const auto frontmost = carto::studio::perspective_edge_is_frontmost(
-                                    depth.value(), *surface.camera_depth);
+                                    depth.value(), *depth_hit.camera_depth);
                                 visible = frontmost && frontmost.value();
                             }
-                        } else if (!surface_ghost || surface.object != object_id) {
+                        } else if (!surface_ghost || depth_hit.object != object_id) {
                             // Plan view projects along world Y, including zero and positive elevations.
                             const double depth = std::lerp(projected.camera_depth[0U], projected.camera_depth[1U], along);
-                            const double tolerance = 1.0e-8 * std::max({1.0, std::abs(depth), std::abs(*surface.camera_depth)});
-                            visible = std::isfinite(depth) && depth + tolerance >= *surface.camera_depth;
+                            const double tolerance = 1.0e-8 * std::max({1.0, std::abs(depth), std::abs(*depth_hit.camera_depth)});
+                            visible = std::isfinite(depth) && depth + tolerance >= *depth_hit.camera_depth;
                         }
                         if (!visible) break;
                     }
@@ -20863,10 +20862,10 @@ struct DesktopState {
                             visible = false;
                             break;
                         }
-                        const auto& surface = hit.value();
-                        remaining_checks -= surface.candidates_checked;
-                        if (surface.ambiguous_objects || !surface.camera_depth ||
-                            surface.object != strip.action.basis.source) {
+                        const auto& depth_hit = hit.value();
+                        remaining_checks -= depth_hit.candidates_checked;
+                        if (depth_hit.ambiguous_objects || !depth_hit.camera_depth ||
+                            depth_hit.object != strip.action.basis.source) {
                             visible = false;
                             break;
                         }
@@ -20877,12 +20876,12 @@ struct DesktopState {
                                 visible = false;
                                 break;
                             }
-                            const auto front = carto::studio::perspective_edge_is_frontmost(depth.value(), *surface.camera_depth);
+                            const auto front = carto::studio::perspective_edge_is_frontmost(depth.value(), *depth_hit.camera_depth);
                             visible = front && front.value();
                         } else {
                             const auto depth = std::lerp(a, b, t);
-                            const auto tolerance = 1e-8 * std::max({1.0, std::abs(depth), std::abs(*surface.camera_depth)});
-                            visible = std::isfinite(depth) && depth + tolerance >= *surface.camera_depth;
+                            const auto tolerance = 1e-8 * std::max({1.0, std::abs(depth), std::abs(*depth_hit.camera_depth)});
+                            visible = std::isfinite(depth) && depth + tolerance >= *depth_hit.camera_depth;
                         }
                         if (!visible) break;
                     }
@@ -21195,9 +21194,9 @@ struct DesktopState {
                 review.action.target.expected_project_revision == snapshot.project_revision) {
                 const auto ink = rgba(snapshot.colors.provisional, 0.95F);
                 draw->PushClipRect(origin, origin + extent, true);
-                const auto& edges = review.isolated_operand
+                const auto& boolean_edges = review.isolated_operand
                     ? review.candidate.operands[*review.isolated_operand].edges_world : review.candidate.edges_world;
-                for (const auto& edge : edges) {
+                for (const auto& edge : boolean_edges) {
                     const auto start = project_visible(edge[0U]);
                     const auto end = project_visible(edge[1U]);
                     if (start && end) draw->AddLine(*start, *end, ink, 1.5F);
@@ -21269,9 +21268,9 @@ struct DesktopState {
             native_viewport_hits.scene_source == carto::ui::ViewportSceneSource::live_project) {
             const auto ink = rgba(snapshot.colors.provisional, 0.95F);
             draw->PushClipRect(origin, origin + extent, true);
-            const auto& edges = show_uv_island_copy ? reviewed_uv_island_copy->candidate.mesh.edges_world
+            const auto& copy_edges = show_uv_island_copy ? reviewed_uv_island_copy->candidate.mesh.edges_world
                                                    : reviewed_static_mesh_copy->candidate.edges_world;
-            for (const auto& edge : edges) {
+            for (const auto& edge : copy_edges) {
                 const auto start = project_visible(edge[0U]);
                 const auto end = project_visible(edge[1U]);
                 if (start && end) draw->AddLine(*start, *end, ink, 1.5F);
@@ -21751,16 +21750,16 @@ struct DesktopState {
                     }
                 }
                 if (web_geometry_overlay.has_value() && web_geometry_overlay_draw.has_value()) {
-                    const auto& vertices = web_geometry_overlay_draw->vertices;
+                    const auto& overlay_vertices = web_geometry_overlay_draw->vertices;
                     const auto screen_point = [&](const auto& vertex) {
-                        return origin + ImVec2((vertex.x + 1.0F) * 0.5F * extent.x,
-                                              (1.0F - vertex.y) * 0.5F * extent.y);
+                        return origin + ImVec2(static_cast<float>(vertex.x + 1.0) * 0.5F * extent.x,
+                                              static_cast<float>(1.0 - vertex.y) * 0.5F * extent.y);
                     };
                     draw->PushClipRect(origin, origin + extent, true);
-                    for (std::size_t index = 0U; index + 2U < vertices.size(); index += 3U) {
-                        const auto& color = vertices[index].color;
-                        draw->AddTriangleFilled(screen_point(vertices[index]), screen_point(vertices[index + 1U]),
-                            screen_point(vertices[index + 2U]),
+                    for (std::size_t index = 0U; index + 2U < overlay_vertices.size(); index += 3U) {
+                        const auto& color = overlay_vertices[index].color;
+                        draw->AddTriangleFilled(screen_point(overlay_vertices[index]), screen_point(overlay_vertices[index + 1U]),
+                            screen_point(overlay_vertices[index + 2U]),
                             ImGui::ColorConvertFloat4ToU32(ImVec4(color[0], color[1], color[2], color[3])));
                     }
                     if (web_geometry_captured_candidates && web_geometry_selected_candidate &&
@@ -21807,8 +21806,8 @@ struct DesktopState {
                         try {
                             auto hits = carto::web_geometry::resolve_cluster_overlay_pointer(
                                 preview.package, *web_geometry_overlay,
-                                (mouse.x - origin.x) * overlay_extent.width / extent.x,
-                                (mouse.y - origin.y) * overlay_extent.height / extent.y,
+                                static_cast<double>(mouse.x - origin.x) * overlay_extent.width / extent.x,
+                                static_cast<double>(mouse.y - origin.y) * overlay_extent.height / extent.y,
                                 identity, preview.mesh_revision);
                             if (web_geometry_capture_pending && !ImGui::IsMouseDown(ImGuiMouseButton_Left) &&
                                 !ImGui::IsMouseDown(ImGuiMouseButton_Middle) && !ImGui::IsMouseDown(ImGuiMouseButton_Right)) {
@@ -21844,18 +21843,18 @@ struct DesktopState {
                                             for (const auto& triangle : native_viewport_hits.sculpt_triangles) {
                                                 if (triangle.object == preview.object) source_triangles.push_back(triangle);
                                             }
-                                            const auto surface = carto::ui::resolve_frontmost_viewport_surface(
+                                            const auto frontmost_surface = carto::ui::resolve_frontmost_viewport_surface(
                                                 source_triangles, {static_cast<double>(mouse.x), static_cast<double>(mouse.y)});
-                                            if (!surface) {
-                                                web_geometry_capture_surface_status = "Selected-mesh surface unavailable: invalid projected data.";
-                                            } else if (surface.value().status == carto::ui::ProjectedSurfaceHitStatus::ambiguous) {
-                                                web_geometry_capture_surface_status = "Selected-mesh surface is ambiguous at this point.";
-                                            } else if (surface.value().status == carto::ui::ProjectedSurfaceHitStatus::miss) {
-                                                web_geometry_capture_surface_status = "No selected-mesh surface at this point.";
-                                            } else if (!surface.value().sample.surface_anchor.has_value()) {
-                                                web_geometry_capture_surface_status = "Selected-mesh surface has no source-face identity.";
+                                            if (!frontmost_surface) {
+                                                web_geometry_capture_surface_status = "Selected-mesh frontmost_surface unavailable: invalid projected data.";
+                                            } else if (frontmost_surface.value().status == carto::ui::ProjectedSurfaceHitStatus::ambiguous) {
+                                                web_geometry_capture_surface_status = "Selected-mesh frontmost_surface is ambiguous at this point.";
+                                            } else if (frontmost_surface.value().status == carto::ui::ProjectedSurfaceHitStatus::miss) {
+                                                web_geometry_capture_surface_status = "No selected-mesh frontmost_surface at this point.";
+                                            } else if (!frontmost_surface.value().sample.surface_anchor.has_value()) {
+                                                web_geometry_capture_surface_status = "Selected-mesh frontmost_surface has no source-face identity.";
                                             } else {
-                                                web_geometry_capture_source_face = surface.value().sample.surface_anchor->face;
+                                                web_geometry_capture_source_face = frontmost_surface.value().sample.surface_anchor->face;
                                                 const auto scene_surface = carto::ui::resolve_frontmost_viewport_surface(
                                                     native_viewport_hits.sculpt_triangles,
                                                     {static_cast<double>(mouse.x), static_cast<double>(mouse.y)});
@@ -21866,7 +21865,7 @@ struct DesktopState {
                                                 } else if (scene_surface.value().status ==
                                                            carto::ui::ProjectedSurfaceHitStatus::ambiguous) {
                                                     web_geometry_capture_surface_status =
-                                                        "At capture: selected-mesh source face found; frontmost projected surface is ambiguous.";
+                                                        "At capture: selected-mesh source face found; frontmost projected frontmost_surface is ambiguous.";
                                                 } else if (scene_surface.value().object != preview.object) {
                                                     web_geometry_capture_surface_status =
                                                         "At capture: another authored object projected in front of the selected-mesh face; transparency and GPU visibility are not assessed.";
@@ -21883,7 +21882,7 @@ struct DesktopState {
                                                             "At capture: selected face was frontmost among captured scene meshes; transparency and GPU visibility are not assessed.";
                                                     } else {
                                                         const double linked_depth = linked_surface.value().camera_depth;
-                                                        const double selected_depth = surface.value().camera_depth;
+                                                        const double selected_depth = frontmost_surface.value().camera_depth;
                                                         const double tolerance = 1.0e-12 * std::max(
                                                             {1.0, std::abs(linked_depth), std::abs(selected_depth)});
                                                         if (linked_depth > selected_depth + tolerance) {
@@ -25980,7 +25979,7 @@ struct DesktopState {
         const auto origin = ImGui::GetCursorScreenPos();
         const float scale = std::clamp(ImGui::GetContentRegionAvail().x, 1.0F, 280.0F) /
             static_cast<float>(std::max(guides.width, guides.height));
-        const ImVec2 size{std::max(1.0F, scale * guides.width), std::max(1.0F, scale * guides.height)};
+        const ImVec2 size{std::max(1.0F, scale * static_cast<float>(guides.width)), std::max(1.0F, scale * static_cast<float>(guides.height))};
         ImGui::InvisibleButton("##fur-guide-canvas", size);
         if (ImGui::IsItemActivated()) {
             fur_draft_stroke.clear();
@@ -26472,11 +26471,11 @@ struct DesktopState {
             return index >= 0 && index < 4;
         };
         if (!preview_available(fur_coat_preview_layer)) fur_coat_preview_layer = 2;
-        if (ImGui::BeginCombo("Fur preview layer", preview_names[fur_coat_preview_layer])) {
+        if (ImGui::BeginCombo("Fur preview layer", preview_names[static_cast<std::size_t>(fur_coat_preview_layer)])) {
             for (int index = 0; index < static_cast<int>(preview_names.size()); ++index) {
                 if (!preview_available(index)) continue;
                 const bool selected = index == fur_coat_preview_layer;
-                if (ImGui::Selectable(preview_names[index], selected)) fur_coat_preview_layer = index;
+                if (ImGui::Selectable(preview_names[static_cast<std::size_t>(index)], selected)) fur_coat_preview_layer = index;
                 if (selected) ImGui::SetItemDefaultFocus();
             }
             ImGui::EndCombo();
@@ -26500,8 +26499,8 @@ struct DesktopState {
             const float step_y = scale * static_cast<float>(height) / static_cast<float>(rows);
             for (unsigned y = 0U; y < rows; ++y) {
                 for (unsigned x = 0U; x < columns; ++x) {
-                    const ImVec2 min{origin.x + step_x * x, origin.y + step_y * y};
-                    const ImVec2 max{origin.x + step_x * (x + 1U), origin.y + step_y * (y + 1U)};
+                    const ImVec2 min{origin.x + step_x * static_cast<float>(x), origin.y + step_y * static_cast<float>(y)};
+                    const ImVec2 max{origin.x + step_x * static_cast<float>(x + 1U), origin.y + step_y * static_cast<float>(y + 1U)};
                     const auto u = left + (2U * x + 1U) * width / (2U * columns);
                     const auto v = top + (2U * y + 1U) * height / (2U * rows);
                     const auto texel = static_cast<std::size_t>(v) * coat.width + u;
@@ -26523,7 +26522,7 @@ struct DesktopState {
                     draw->AddRectFilled(min, max, IM_COL32(rgba[i], rgba[i + 1U], rgba[i + 2U], rgba[i + 3U]));
                 }
             }
-            ImGui::Dummy(ImVec2(scale * width, scale * height));
+            ImGui::Dummy(ImVec2(scale * static_cast<float>(width), scale * static_cast<float>(height)));
         };
         const auto origin = ImGui::GetCursorScreenPos();
         const unsigned columns = std::min(48U, coat.width), rows = std::min(48U, coat.height);
@@ -26561,7 +26560,7 @@ struct DesktopState {
             }
             draw_preview(left, top, width, height, width, height, 6.0F);
             const auto min = ImGui::GetItemRectMin();
-            const ImVec2 p{min.x + 6.0F * (u - left), min.y + 6.0F * (v - top)};
+            const ImVec2 p{min.x + 6.0F * static_cast<float>(u - left), min.y + 6.0F * static_cast<float>(v - top)};
             ImGui::GetWindowDrawList()->AddRect(p, {p.x + 6.0F, p.y + 6.0F}, IM_COL32_WHITE);
             ImGui::EndTooltip();
         }
@@ -26609,8 +26608,8 @@ struct DesktopState {
                         const auto v = (2U * y + 1U) * image.height / (2U * samples);
                         const auto i = 4U * (static_cast<std::size_t>(v) * image.width + u);
                         const auto& rgba = image.display_rgba8;
-                        const ImVec2 min{origin.x + x * step, origin.y + y * step};
-                        const ImVec2 max{origin.x + (x + 1U) * step, origin.y + (y + 1U) * step};
+                        const ImVec2 min{origin.x + static_cast<float>(x) * step, origin.y + static_cast<float>(y) * step};
+                        const ImVec2 max{origin.x + static_cast<float>(x + 1U) * step, origin.y + static_cast<float>(y + 1U) * step};
                         draw->AddRectFilled(min, max, IM_COL32(rgba[i], rgba[i + 1U], rgba[i + 2U], rgba[i + 3U]));
                     }
                 }
@@ -26620,7 +26619,7 @@ struct DesktopState {
                     const auto mouse = ImGui::GetMousePos();
                     const auto pixel = [side](float offset, std::uint32_t extent) {
                         const auto coordinate = std::clamp(offset / side, 0.0F, 1.0F);
-                        return std::min(extent - 1U, static_cast<std::uint32_t>(coordinate * extent));
+                        return std::min(extent - 1U, static_cast<std::uint32_t>(coordinate * static_cast<float>(extent)));
                     };
                     hovered = PreviewPixel{pixel(mouse.x - origin.x, image.width),
                         pixel(mouse.y - origin.y, image.height)};
@@ -26652,14 +26651,14 @@ struct DesktopState {
                     for (std::uint32_t y = 0U; y < height; ++y) {
                         for (std::uint32_t x = 0U; x < width; ++x) {
                             const auto offset = 4U * (static_cast<std::size_t>(y + top) * image.width + x + left);
-                            const ImVec2 min{origin.x + x * scale, origin.y + y * scale};
+                            const ImVec2 min{origin.x + static_cast<float>(x) * scale, origin.y + static_cast<float>(y) * scale};
                             draw->AddRectFilled(min, {min.x + scale, min.y + scale},
                                 IM_COL32(rgba[offset], rgba[offset + 1U], rgba[offset + 2U], rgba[offset + 3U]));
                         }
                     }
-                    const ImVec2 sample{origin.x + (u - left) * scale, origin.y + (v - top) * scale};
+                    const ImVec2 sample{origin.x + static_cast<float>(u - left) * scale, origin.y + static_cast<float>(v - top) * scale};
                     draw->AddRect(sample, {sample.x + scale, sample.y + scale}, IM_COL32_WHITE);
-                    ImGui::Dummy({width * scale, height * scale});
+                    ImGui::Dummy({static_cast<float>(width) * scale, static_cast<float>(height) * scale});
                     ImGui::EndGroup();
                 };
                 draw_detail(comparison.original, "Original");
@@ -29948,7 +29947,7 @@ struct DesktopState {
         mesh_loop_cut_seed_pick_active = false;
         mesh_edit_preview.reset();
         edge_split_preview.emplace(EdgeSplitPreview{
-            std::move(preview.value()), basis.value(), snapshot.project_generation});
+            std::move(preview.value()), basis.value(), snapshot.project_generation, std::nullopt, {}, std::nullopt});
         update_edge_split_candidate(*edge_split_preview);
     }
 
@@ -30673,7 +30672,7 @@ struct DesktopState {
                     action_feedback = candidate ? "Review the Boolean result in the viewport." : candidate.error().message;
                     if (!candidate) return;
                     action.reviewed_mesh_digest = candidate.value().result_digest;
-                    reviewed_boolean_copy = ReviewedBooleanCopy{std::move(action), std::move(candidate).value()};
+                    reviewed_boolean_copy = ReviewedBooleanCopy{std::move(action), std::move(candidate).value(), std::nullopt};
                 };
                 ImGui::BeginDisabled(!can_combine);
                 if (ImGui::Button("Review Boolean copy", ImVec2(-1, 28)) && can_combine) {
@@ -31561,7 +31560,8 @@ struct DesktopState {
                     const auto& group = groups.front();
                     carto::application::KnifeFaceStripAction action{
                         {group.object, *owner->object.mesh_asset, group.mesh_revision,
-                         snapshot.project_generation, snapshot.project_revision}, group.faces, {}, {}};
+                         snapshot.project_generation, snapshot.project_revision}, group.faces, {}, {}, 0.5, {}, {},
+                        carto::geometry::KnifeInteriorTransferPolicy::typed_defaults};
                     knife_face_strip.reset();
                     auto reviewed = session.review_knife_face_strip(action);
                     action_feedback_error = !reviewed;
@@ -31763,7 +31763,7 @@ struct DesktopState {
                 if (eligible) {
                     const auto& group = groups.front();
                     carto::geometry::BoundaryBridgeOptions options{
-                        .material_region = bridge_material_region, .crease_rims = bridge_crease_rims,
+                        .offset = std::nullopt, .material_region = bridge_material_region, .crease_rims = bridge_crease_rims,
                         .allow_unequal_loops = bridge_allow_unequal_loops,
                         .match_uv_strip_aspect = bridge_match_uv_strip_aspect,
                         .isolate_uv_strip = bridge_isolate_uv_strip};
@@ -31785,9 +31785,9 @@ struct DesktopState {
                     action_feedback_error = !review;
                     if (review) {
                         action->reviewed_mesh_digest = review.value().result_digest;
-                        const auto count = review.value().panels_world.size();
+                        const auto panel_count = review.value().panels_world.size();
                         reviewed_boundary_bridge = ReviewedBoundaryBridge{
-                            *action, std::move(review.value()), std::vector<bool>(count, false)};
+                            *action, std::move(review.value()), std::vector<bool>(panel_count, false)};
                         action_feedback = "Inspect the compiled bridge surface in the viewport.";
                     } else {
                         action_feedback = review.error().message;
@@ -42755,11 +42755,11 @@ struct DesktopState {
                     const auto edges = biological_proxy_preview->mesh.edges_sorted(16'000U);
                     biological_preview_edges.reserve(edges.size());
                     for (const auto& edge : edges) {
-                        const auto* first = biological_proxy_preview->mesh.find_vertex(edge.first);
+                        const auto* proxy_first = biological_proxy_preview->mesh.find_vertex(edge.first);
                         const auto* second = biological_proxy_preview->mesh.find_vertex(edge.second);
-                        if (first != nullptr && second != nullptr) {
+                        if (proxy_first != nullptr && second != nullptr) {
                             biological_preview_edges.push_back(
-                                {first->position, second->position, false});
+                                {proxy_first->position, second->position, false});
                         }
                     }
                     work_surface_camera_framed = false;
@@ -42930,15 +42930,15 @@ struct DesktopState {
                     const float available = ImGui::GetContentRegionAvail().x;
                     const std::size_t slots = std::isfinite(available)
                         ? static_cast<std::size_t>(std::clamp(std::floor(available / 2.0F), 1.0F, 512.0F)) : 1U;
-                    const auto first = static_cast<std::size_t>(biological_field_first_sample);
-                    const std::size_t count = std::min(slots, static_cast<std::size_t>(preview.width) - first);
+                    const auto field_first = static_cast<std::size_t>(biological_field_first_sample);
+                    const std::size_t count = std::min(slots, static_cast<std::size_t>(preview.width) - field_first);
                     ImGui::Text("Samples %zu–%zu of %u · grayscale normalized to the declared range",
-                                first, first + count - 1U, preview.width);
+                                field_first, field_first + count - 1U, preview.width);
                     ImGui::InvisibleButton("##biological-scalar-strip", ImVec2(static_cast<float>(count) * 2.0F, 30.0F));
                     const ImVec2 begin = ImGui::GetItemRectMin();
                     auto* field_draw = ImGui::GetWindowDrawList();
                     for (std::size_t i = 0U; i < count; ++i) {
-                        const auto gray = preview.rgba[(first + i) * 4U];
+                        const auto gray = preview.rgba[(field_first + i) * 4U];
                         field_draw->AddRectFilled(begin + ImVec2(static_cast<float>(i) * 2.0F, 0.0F),
                             begin + ImVec2(static_cast<float>(i + 1U) * 2.0F, 30.0F), IM_COL32(gray, gray, gray, 255));
                     }
@@ -42946,7 +42946,7 @@ struct DesktopState {
                         const float relative = ImGui::GetMousePos().x - begin.x;
                         const auto offset = static_cast<std::size_t>(std::max(0.0F, std::floor(relative / 2.0F)));
                         if (offset < count) {
-                            const std::size_t index = first + offset;
+                            const std::size_t index = field_first + offset;
                             const std::size_t byte = 16U + index * 4U;
                             if (byte + 4U <= biological_field_samples.size()) {
                                 std::uint32_t bits = 0U;
@@ -43091,11 +43091,11 @@ struct DesktopState {
                 } else {
                     sign_text_preview_edges.clear();
                     for (const auto& edge : mesh.value().edges_sorted(16'000U)) {
-                        const auto* first = mesh.value().find_vertex(edge.first);
+                        const auto* mesh_first = mesh.value().find_vertex(edge.first);
                         const auto* second = mesh.value().find_vertex(edge.second);
-                        if (first != nullptr && second != nullptr) {
+                        if (mesh_first != nullptr && second != nullptr) {
                             sign_text_preview_edges.push_back(
-                                {first->position, second->position, false});
+                                {mesh_first->position, second->position, false});
                         }
                     }
                     sign_text_preview_mesh = std::move(mesh).value();
@@ -44906,7 +44906,7 @@ struct DesktopState {
                 }
             }
         } else if (snapshot.bottom_panel == carto::ui::BottomPanel::timeline) {
-            control_timeline.draw(ui, snapshot, [this]() -> carto::core::Result<std::optional<std::string>> {
+            control_timeline.draw(ui, snapshot, []() -> carto::core::Result<std::optional<std::string>> {
                 using Result = carto::core::Result<std::optional<std::string>>;
                 const auto path = choose_file(false);
                 if (!path) return Result::success(std::nullopt);

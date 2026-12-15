@@ -2905,7 +2905,7 @@ d3d12::SceneRenderTexture texture(std::uint64_t id, std::array<std::uint8_t, 4U>
     tga.insert(tga.end(), {rgba[2U], rgba[1U], rgba[0U], rgba[3U]});
     const auto decoded = take(assets::decode_tga_rgba8(tga));
     auto mips = take(assets::generate_rgba8_mips(decoded, {semantic, assets::expected_color_space(semantic)}));
-    return {id, decoded.admission.source.digest, std::move(mips), {}, assets::TextureSemantic::emissive};
+    return {id, decoded.admission.source.digest, std::move(mips), {}, assets::TextureSemantic::emissive, std::nullopt};
 }
 d3d12::SceneRenderTexture texture_grid(std::uint64_t id,
     assets::TextureSemantic semantic = assets::TextureSemantic::base_color) {
@@ -2920,7 +2920,7 @@ d3d12::SceneRenderTexture texture_grid(std::uint64_t id,
     const auto decoded = take(assets::decode_tga_rgba8(tga));
     auto mips = take(assets::generate_rgba8_mips(decoded,
         {semantic, assets::expected_color_space(semantic)}));
-    return {id, decoded.admission.source.digest, std::move(mips), {}, assets::TextureSemantic::emissive};
+    return {id, decoded.admission.source.digest, std::move(mips), {}, assets::TextureSemantic::emissive, std::nullopt};
 }
 void rejects_stale_foreign_and_unsupported_inputs() {
     const auto valid = request(); require(static_cast<bool>(valid.validate()), "valid capture admits");
@@ -5543,7 +5543,8 @@ void saved_scene_fur_preserves_reversed_axes(d3d12::D3D12Device& device) {
         const auto decoded = take(assets::decode_tga_rgba8(tga));
         auto mips = take(assets::generate_rgba8_mips(decoded,
             {.semantic = assets::TextureSemantic::anisotropy, .color_space = assets::ColorSpace::linear}));
-        scene.textures = {{77U, decoded.admission.source.digest, std::move(mips)}};
+        scene.textures = {{77U, decoded.admission.source.digest, std::move(mips), std::nullopt,
+            assets::TextureSemantic::emissive, std::nullopt}};
         return take(d3d12::render_scene_cached(device, cache, scene, CARTO_D3D12_SHADER_DIR));
     };
 
