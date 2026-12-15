@@ -145,6 +145,8 @@ void gpu_contract() {
           "valid sharp metallic HDR must remain unclamped above the half-float limit");
     auto anisotropic = wet_material(false, .03);
     anisotropic.anisotropy = .5;
+    // The fixture mesh carries only UV set 9; the tangent frame must name it.
+    anisotropic.anisotropy_tangent_uv_set = 9;
     const auto floor_peak = render_value(anisotropic, false);
     anisotropic.roughness = .045;
     const auto minimum_peak = render_value(anisotropic, false);

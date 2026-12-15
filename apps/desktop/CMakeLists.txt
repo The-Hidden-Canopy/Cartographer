@@ -17,6 +17,10 @@ target_include_directories(carto_imgui PUBLIC
     ${CARTO_IMGUI_ROOT}/backends
 )
 target_link_libraries(carto_imgui PUBLIC user32 gdi32 shell32 dwmapi)
+# Pinned upstream sources: their warnings are not ours to fix.
+if(NOT MSVC)
+    target_compile_options(carto_imgui PRIVATE -w)
+endif()
 if(CARTO_DESKTOP_D3D12_UI)
     target_link_libraries(carto_imgui PUBLIC d3d12 dxgi d3dcompiler)
     target_include_directories(carto_imgui PRIVATE "${PROJECT_SOURCE_DIR}/libs/d3d12/include")

@@ -1129,6 +1129,9 @@ if(CARTO_ENABLE_D3D12)
     target_include_directories(carto_imgui_dx12_convergence_test_backend PUBLIC
         "${PROJECT_SOURCE_DIR}/third_party/imgui" "${PROJECT_SOURCE_DIR}/libs/d3d12/include")
     target_compile_definitions(carto_imgui_dx12_convergence_test_backend PRIVATE CARTO_IMGUI_DX12_TESTING=1)
+    if(NOT MSVC)
+        target_compile_options(carto_imgui_dx12_convergence_test_backend PRIVATE -w)
+    endif()
     target_link_libraries(carto_imgui_dx12_convergence_test_backend PUBLIC d3d12 dxgi d3dcompiler)
     add_executable(cartographer_d3d12_imgui_texture_retirement_tests d3d12_imgui_texture_retirement_tests.cpp)
     target_link_libraries(cartographer_d3d12_imgui_texture_retirement_tests PRIVATE

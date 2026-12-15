@@ -115,7 +115,7 @@ int main() {
         set_materials(over_budget, catalog);
         const auto refused = renderer->render(
             std::make_shared<const project::ProjectDocument>(over_budget), r);
-        check(!refused && refused.error().message.find("GPU material residency byte budget") !=
+        check(!refused && refused.error().message.find("GPU material residency exceeds the configured logical payload budget") !=
                               std::string::npos,
               "three 4K semantic chains plus program words exceed the bounded material budget");
         const auto recovered = take(renderer->render(layered_source, r));

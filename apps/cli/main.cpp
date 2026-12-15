@@ -3392,6 +3392,18 @@ int bake_ambient_occlusion(char** argv, bool use_d3d12_backend = false) {
     }
     receipt.cost.cook_milliseconds = std::chrono::duration<double, std::milli>(
         finished - started).count();
+#if CARTO_CLI_HAS_D3D12_BAKE
+    // Publication checks this against the sealed dispatch measurement.
+    if (use_d3d12_backend) {
+        const auto timing = d3d12::measure_bake_dispatch_time(
+            std::span<const d3d12::D3D12ProjectionReport>{&*d3d12_report->projection, 1U});
+        if (!timing) {
+            print_error(timing.error());
+            return EXIT_FAILURE;
+        }
+        receipt.cost.gpu_milliseconds = static_cast<double>(timing.value()) / 1'000'000.0;
+    }
+#endif
     receipt.cost.disk_bytes = receipt.output_bytes;
     if (auto result = receipt.refresh_digest(); !result) {
         print_error(result.error());
