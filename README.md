@@ -1,6 +1,6 @@
 # Cartographer
 
-[English](#english-overview) · [简体中文](#简体中文) · [日本語](#日本語) · [Français](#français)
+[English](README.md) · [简体中文](README.zh-CN.md) · [日本語](README.ja.md) · [Français](README.fr.md)
 
 ### English overview
 
