@@ -1,5 +1,23 @@
 # Cartographer
 
+[English](#english-overview) · [简体中文](#简体中文) · [日本語](#日本語) · [Français](#français)
+
+### English overview
+
+Cartographer is a standalone C++23 tool for mesh modeling and technical geometry. The public foundation covers scene hierarchies, mesh validation, and reversible geometry edits.
+
+### 简体中文
+
+Cartographer 是一款独立的 C++23 网格建模与工程几何工具。公开的基础版本支持场景层级、网格校验以及可撤销的几何编辑。
+
+### 日本語
+
+Cartographer は、メッシュモデリングと技術用途の形状編集に向けた独立型の C++23 ツールです。公開されている基盤は、シーン階層、メッシュの検証、取り消し可能な形状編集に対応しています。
+
+### Français
+
+Cartographer est un outil autonome en C++23 pour la modélisation de maillages et la géométrie technique. Le socle public gère les hiérarchies de scène, la validation des maillages et les modifications géométriques réversibles.
+
 Cartographer is a standalone-first C++23 spatial authoring system for mesh
 modeling, technical geometry, and future CAD, architecture, animation, and
 interchange workflows.
