@@ -1545,6 +1545,46 @@ core::Result<RenderMeshArtifact> compile_render_mesh_artifact(
                     tangent = generated_tangents[
                         generated_tangent_indices[source_offset + corner]];
                 }
+                if (tangent && options.uv_set) {
+                    const std::array<core::Vec2d, 3U> face_uvs{
+                        uv_by_corner.at(CornerKey{face, compiled.vertex_ids[compiled.indices[source_offset]]}),
+                        uv_by_corner.at(CornerKey{face, compiled.vertex_ids[compiled.indices[source_offset + 1U]]}),
+                        uv_by_corner.at(CornerKey{face, compiled.vertex_ids[compiled.indices[source_offset + 2U]]})};
+                    const auto determinant = render::tangent_uv_determinant(
+                        face_uvs[0U], face_uvs[1U], face_uvs[2U]);
+                    if (!determinant) {
+                        return core::Result<RenderMeshArtifact>::failure(determinant.error());
+                    }
+                    const auto a = compiled.positions[compiled.indices[source_offset]];
+                    const auto b = compiled.positions[compiled.indices[source_offset + 1U]];
+                    const auto c = compiled.positions[compiled.indices[source_offset + 2U]];
+                    const auto edge_one = b - a;
+                    const auto edge_two = c - a;
+                    const double orientation = core::dot(normal, core::cross(edge_one, edge_two));
+                    if (!std::isfinite(orientation) || orientation == 0.0) {
+                        return core::Result<RenderMeshArtifact>::failure(validation(
+                            "tangent handedness is ambiguous for the normal and triangle"));
+                    }
+                    const bool mirrored = (determinant.value() < 0.0) != (orientation < 0.0);
+                    if ((tangent->w < 0.0) != mirrored) {
+                        if (generated_tangents.empty()) {
+                            return core::Result<RenderMeshArtifact>::failure(validation(
+                                "authored tangent handedness disagrees with its UV triangle; regenerate the layer"));
+                        }
+                        const auto face_tangent =
+                            (edge_one * (face_uvs[1U].y - face_uvs[0U].y) -
+                             edge_two * (face_uvs[1U].x - face_uvs[0U].x)) *
+                            (1.0 / determinant.value());
+                        const auto projected = face_tangent - normal * core::dot(normal, face_tangent);
+                        if (!projected.finite() || projected.length_squared() <= 1e-24) {
+                            return core::Result<RenderMeshArtifact>::failure(validation(
+                                "tangent handedness correction has a degenerate frame"));
+                        }
+                        const auto direction = projected.normalized();
+                        tangent = core::Vec4d{direction.x, direction.y, direction.z, mirrored ? -1.0 : 1.0};
+                        ++artifact.tangent_handedness_repairs;
+                    }
+                }
                 const RenderVertexKey vertex_key{
                     source_vertex.value,
                     canonical_f64_bits(normal.x),

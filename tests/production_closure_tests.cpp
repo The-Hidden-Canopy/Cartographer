@@ -925,6 +925,8 @@ void mirrored_uv_tangent_domains_preserve_corner_fidelity() {
             "opposite UV orientations split both shared tangent-domain vertices");
         const auto& artifact = compiled.value();
         require(static_cast<bool>(artifact.validate()), "mirrored tangent artifact validates");
+        require(artifact.tangent_handedness_repairs == 0U,
+            "valid mirrored tangent domains require no handedness repair");
         require(artifact.triangle_faces.front().value == (group_by_material ? 2U : 1U),
             "material grouping can reorder triangles without changing tangent domains");
         for (std::size_t triangle = 0U; triangle < artifact.triangle_faces.size(); ++triangle) {
@@ -1039,6 +1041,90 @@ void mirrored_uv_tangent_domains_preserve_corner_fidelity() {
                         vertex.tangent->y == 0.8 && vertex.tangent->z == 0.0;
                 }),
         "valid imported tangent frames remain authoritative instead of being regenerated");
+
+    // A normal can legitimately oppose geometric winding. Both generated and
+    // authored frames must use that normal when determining handedness.
+    auto reverse_normal_mesh = mesh;
+    auto reverse_payload = reverse_normal_mesh.attributes();
+    std::vector<attributes::AttributeValue> reverse_normals(
+        topology.value().corners.size(), core::Vec3d{0.0, 0.0, -1.0});
+    require(static_cast<bool>(reverse_payload.add_layer({
+                {"cartographer.normal0", attributes::AttributeDomain::corner,
+                    attributes::AttributeType::vec3}, std::move(reverse_normals)})) &&
+            static_cast<bool>(reverse_normal_mesh.set_attribute_payload(
+                std::move(reverse_payload), reverse_normal_mesh.uv_sets())),
+        "opposite normal fixture preserves source winding and UVs");
+    const auto reversed_generated = compile_render_mesh_artifact(source, reverse_normal_mesh, options);
+    require(static_cast<bool>(reversed_generated), "opposite normals generate tangent frames");
+    require(reversed_generated.value().tangent_handedness_repairs == 0U,
+        "valid generated frames with opposite normals need no repair");
+    for (std::size_t triangle = 0U; triangle < reversed_generated.value().triangle_faces.size(); ++triangle) {
+        const double expected = reversed_generated.value().triangle_faces[triangle].value == 2U ? 1.0 : -1.0;
+        for (std::size_t corner = 0U; corner < 3U; ++corner) {
+            const auto& vertex = reversed_generated.value().vertices[
+                reversed_generated.value().indices[triangle * 3U + corner]];
+            require(vertex.tangent && vertex.tangent->w == expected,
+                "generated handedness follows normal and UV orientation");
+        }
+    }
+    auto reverse_authored_payload = reverse_normal_mesh.attributes();
+    std::vector<attributes::AttributeValue> reverse_frames;
+    for (const auto& corner : topology.value().corners)
+        reverse_frames.emplace_back(core::Vec4d{0.6, 0.8, 0.0,
+            corner.face.value == 2U ? 1.0 : -1.0});
+    require(static_cast<bool>(reverse_authored_payload.add_layer({
+                {"cartographer.tangent.7", attributes::AttributeDomain::corner,
+                    attributes::AttributeType::vec4}, std::move(reverse_frames)})) &&
+            static_cast<bool>(reverse_normal_mesh.set_attribute_payload(
+                std::move(reverse_authored_payload), reverse_normal_mesh.uv_sets())),
+        "opposite normal fixture binds authored frames");
+    const auto reversed_authored = compile_render_mesh_artifact(source, reverse_normal_mesh, options);
+    require(static_cast<bool>(reversed_authored), "valid authored frames with opposite normals are accepted");
+    for (std::size_t triangle = 0U; triangle < reversed_authored.value().triangle_faces.size(); ++triangle) {
+        const double expected = reversed_authored.value().triangle_faces[triangle].value == 2U ? 1.0 : -1.0;
+        for (std::size_t corner = 0U; corner < 3U; ++corner) {
+            const auto& vertex = reversed_authored.value().vertices[
+                reversed_authored.value().indices[triangle * 3U + corner]];
+            require(vertex.tangent && vertex.tangent->x == 0.6 && vertex.tangent->y == 0.8 &&
+                    vertex.tangent->w == expected,
+                "authored frame remains unchanged for opposite normals");
+        }
+    }
+
+    auto ambiguous_mesh = reverse_normal_mesh;
+    auto ambiguous_payload = ambiguous_mesh.attributes();
+    const auto normal_descriptor = ambiguous_payload.find("cartographer.normal0")->descriptor;
+    const auto tangent_descriptor = ambiguous_payload.find("cartographer.tangent.7")->descriptor;
+    std::vector<attributes::AttributeValue> in_plane_normals(
+        topology.value().corners.size(), core::Vec3d{1.0, 0.0, 0.0});
+    std::vector<attributes::AttributeValue> in_plane_frames(
+        topology.value().corners.size(), core::Vec4d{0.0, 1.0, 0.0, 1.0});
+    require(static_cast<bool>(ambiguous_payload.remove_layer(normal_descriptor.id)) &&
+            static_cast<bool>(ambiguous_payload.remove_layer(tangent_descriptor.id)) &&
+            static_cast<bool>(ambiguous_payload.add_layer({normal_descriptor, std::move(in_plane_normals)})) &&
+            static_cast<bool>(ambiguous_payload.add_layer({tangent_descriptor, std::move(in_plane_frames)})) &&
+            static_cast<bool>(ambiguous_mesh.set_attribute_payload(
+                std::move(ambiguous_payload), ambiguous_mesh.uv_sets())),
+        "ambiguous frame fixture binds a normal in the face plane");
+    const auto ambiguous = compile_render_mesh_artifact(source, ambiguous_mesh, options);
+    require(!ambiguous && ambiguous.error().message.find("ambiguous") != std::string::npos,
+        "a frame with undefined normal-to-face orientation is rejected explicitly");
+
+    auto invalid_authored = authored_mesh;
+    auto invalid_payload = invalid_authored.attributes();
+    const auto invalid_descriptor = invalid_payload.find("cartographer.tangent.7")->descriptor;
+    auto invalid_frames = invalid_payload.find("cartographer.tangent.7")->values;
+    auto& invalid_frame = std::get<core::Vec4d>(invalid_frames.front());
+    invalid_frame.w = -invalid_frame.w;
+    require(static_cast<bool>(invalid_payload.remove_layer(invalid_descriptor.id)) &&
+            static_cast<bool>(invalid_payload.add_layer({invalid_descriptor, std::move(invalid_frames)})) &&
+            static_cast<bool>(invalid_authored.set_attribute_payload(
+                std::move(invalid_payload), invalid_authored.uv_sets())),
+            "authored tangent corruption changes only the test fixture's frame");
+    const auto rejected = compile_render_mesh_artifact(source, invalid_authored, options);
+    require(!rejected && rejected.error().message.find("handedness") != std::string::npos,
+            "an authored frame that contradicts its UV triangle is rejected explicitly");
+
 }
 
 void pbr_float32_projection_preserves_triangle_and_uv_orientation() {
@@ -1155,8 +1241,11 @@ void pbr_float32_projection_preserves_triangle_and_uv_orientation() {
         "explicit authored constant UVs remain constant without fabricating area");
 
     auto no_uv = artifact;
+    no_uv.uv_set_id.reset();
+    no_uv.uv1_set_id.reset();
     for (auto& vertex : no_uv.vertices) {
         vertex.uv.reset();
+        vertex.uv1.reset();
         vertex.tangent.reset();
     }
     // Removing the UV streams removes their identities with them.
@@ -1164,8 +1253,10 @@ void pbr_float32_projection_preserves_triangle_and_uv_orientation() {
     const auto constants = render::pack_material_for_gpu(render::StandardMaterial{});
     require(static_cast<bool>(constants), "texture-free proof is valid");
     const std::array materials{constants.value()};
-    require(static_cast<bool>(pack_pbr_mesh_upload(no_uv, materials)),
-        "texture-free neutral UV projection remains valid");
+    const auto neutral_projection = pack_pbr_mesh_upload(no_uv, materials);
+    if (!neutral_projection)
+        std::cerr << "texture-free neutral projection: " << neutral_projection.error().message << '\n';
+    require(static_cast<bool>(neutral_projection), "texture-free neutral UV projection remains valid");
     for (auto& vertex : no_uv.vertices) vertex.position.x += 100'000'000.0;
     require(!pack_pbr_mesh_upload(no_uv, materials),
         "texture-free proof does not bypass the geometry-collapse gate");

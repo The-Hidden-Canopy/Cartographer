@@ -71,6 +71,7 @@ struct RenderMeshArtifact {
     // encoded. Version 5 stores zero for an unknown identity.
     std::optional<attributes::UvSetId> uv_set_id;
     std::optional<attributes::UvSetId> uv1_set_id;
+    std::size_t tangent_handedness_repairs{0U};
 
     [[nodiscard]] core::Result<void> validate() const;
     [[nodiscard]] core::Result<RenderMeshBounds> bounds() const;

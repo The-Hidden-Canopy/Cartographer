@@ -903,7 +903,7 @@ core::Result<ImportedGltfScene> import_gltf_scene(std::span<const std::uint8_t> 
                 throw std::runtime_error("non-finite accessor component");
             return v;
         };
-        const auto mesh_sources = array(get(root, "meshes", "[]"), 64);
+        const auto mesh_sources = array(get(root, "meshes", "[]"), 4096);
         std::size_t total_vertices = 0, total_faces = 0;
         bool omitted_source_regions = false;
         bool has_vanta_material_slots = false;

@@ -5,6 +5,7 @@
 #include <carto/core/json.hpp>
 #include <carto/io/gltf_scene_import.hpp>
 #include <carto/production/authoring_viewport.hpp>
+#include <chrono>
 #include <sstream>
 namespace {
 std::string b64(std::span<const std::uint8_t> data) {
@@ -30,7 +31,7 @@ std::vector<std::uint8_t> fixture(bool glb = false, std::array<float, 3> normal 
     // exporter: interleaved float vertices, uint8 indices, two mesh instances.
     std::vector<std::uint8_t> binary;
     for (const auto p : std::array<core::Vec2d, 3>{{{0, 0}, {1, 0}, {0, 1}}})
-        for (float x : {float(p.x), float(p.y), 0.f, normal[0], normal[1], normal[2], 0.f, 1.f, 0.f, -1.f, float(p.x),
+        for (float x : {float(p.x), float(p.y), 0.f, normal[0], normal[1], normal[2], 0.f, 1.f, 0.f, 1.f, float(p.x),
                         float(p.y)})
             append(binary, std::bit_cast<std::uint32_t>(x));
     binary.insert(binary.end(), {0, 1, 2});
@@ -201,6 +202,41 @@ int main(int argc, char **argv) {
             check(!rejected && rejected.error().message.find("authored normal is not unit length") != std::string::npos,
                   "nonunit authored normals fail at unchanged admission bound");
         }
+        {
+            auto bytes = fixture();
+            std::string text(bytes.begin(), bytes.end());
+            const std::string prefix = "\"meshes\":[";
+            const auto begin = text.find(prefix);
+            const auto end = text.find("],\"materials\"", begin);
+            check(begin != std::string::npos && end != std::string::npos,
+                  "multi-mesh fixture has a bounded mesh array");
+            const auto one = text.substr(begin + prefix.size(), end - begin - prefix.size());
+            const auto with_mesh_count = [&](std::size_t count) {
+                std::string meshes = prefix;
+                for (std::size_t index = 0; index < count; ++index) {
+                    if (index != 0) meshes += ',';
+                    meshes += one;
+                }
+                meshes += ']';
+                auto candidate = text;
+                candidate.replace(begin, end + 1 - begin, meshes);
+                return std::vector<std::uint8_t>(candidate.begin(), candidate.end());
+            };
+            const auto imported = take(io::import_gltf_scene(with_mesh_count(65U)));
+            check(imported.meshes.size() == 65 && imported.nodes.size() == 3,
+                  "a modular scene above the former 64-mesh ceiling imports without changing node count");
+            const auto max_mesh_source = with_mesh_count(4096U);
+            const auto started = std::chrono::steady_clock::now();
+            const auto at_limit = io::import_gltf_scene(max_mesh_source);
+            const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
+                std::chrono::steady_clock::now() - started).count();
+            check(at_limit && at_limit.value().meshes.size() == 4096U,
+                  "the 4096-mesh ceiling accepts a valid bounded scene");
+            std::cout << "4096-mesh synthetic import: " << elapsed << " ms\n";
+            const auto excessive = io::import_gltf_scene(with_mesh_count(4097U));
+            check(!excessive && excessive.error().message.find("array") != std::string::npos,
+                  "a scene above the 4096-mesh ceiling is rejected at the array boundary");
+        }
         // The large exception is bounded, numeric-only and opt-in. Ordinary
         // arrays and all default parser users retain the original limit.
         const auto make_array = [](std::size_t count) {
@@ -351,7 +387,7 @@ int main(int argc, char **argv) {
                   "indexed topology and material region reach production stream");
             for (const auto &v : render.vertices)
                 check(v.normal.z == 1 && v.tangent && v.tangent->x == 0 && v.tangent->y == 1 &&
-                          v.tangent->w == -1,
+                          v.tangent->w == 1,
                       "custom tangent direction and handedness survive compilation");
             auto uv_edit = parsed.meshes[0];
             auto attrs = uv_edit.attributes();
