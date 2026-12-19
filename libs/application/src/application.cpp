@@ -17922,11 +17922,9 @@ ApplicationSnapshot ApplicationSession::snapshot_with_attribute_overlays(
                     : core::Result<geometry::CompiledMesh>::failure(decoded.error());
                 if (!evaluated) {
                     sculpt_error = evaluated.error().with_context("sculpt preview");
-                } else if (!evaluated.value().valid() ||
-                           evaluated.value().vertex_ids != compiled.value().vertex_ids ||
-                           evaluated.value().triangle_faces != compiled.value().triangle_faces) {
+                } else if (!detail::sculpt_preview_matches_source(compiled.value(), evaluated.value())) {
                     sculpt_error = core::Diagnostic(core::ErrorCode::validation_failed,
-                        "sculpt preview did not keep the source vertex and face identities");
+                        "sculpt preview has invalid bounds, source revision, topology, or identity");
                 } else {
                     compiled = std::move(evaluated);
                     sculpt_evaluated = true;

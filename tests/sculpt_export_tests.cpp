@@ -12,6 +12,8 @@
 struct TestProvider final : carto::application::SculptPreviewProvider {
  bool break_topology=false;
  bool unchanged=false;
+ bool stale_revision=false;
+ bool invalid_bounds=false;
  std::string_view name() const noexcept override { return "test"; }
  carto::core::Result<carto::geometry::CompiledMesh> evaluate(const carto::geometry::EditableMesh& source,const carto::production::SculptStack&) const override {
   auto product=source.compile();
@@ -19,6 +21,8 @@ struct TestProvider final : carto::application::SculptPreviewProvider {
    if(!unchanged) {for(auto& p:product.value().positions) p.x+=0.25;
    product.value().bounds.minimum.x+=0.25; product.value().bounds.maximum.x+=0.25;}
    if(break_topology && product.value().indices.size()>=2) std::swap(product.value().indices[0],product.value().indices[1]);
+   if(stale_revision) product.value().source_revision=carto::core::Revision{source.revision().value()+1U};
+   if(invalid_bounds) product.value().bounds.maximum.x=product.value().bounds.minimum.x;
   }
   return product;
  }
@@ -30,6 +34,12 @@ int main() {
   carto::production::SculptStack stack;
   TestProvider provider;
   auto product=carto::application::materialize_sculpt_for_export(source.value(),stack,provider); CHECK(product);
+  provider.stale_revision=true;
+  CHECK(!carto::application::materialize_sculpt_for_export(source.value(),stack,provider));
+  provider.stale_revision=false;
+  provider.invalid_bounds=true;
+  CHECK(!carto::application::materialize_sculpt_for_export(source.value(),stack,provider));
+  provider.invalid_bounds=false;
   auto actual=product.value().compile(); CHECK(actual);
   CHECK(actual.value().indices==before.value().indices);
   CHECK(actual.value().vertex_ids==before.value().vertex_ids);

@@ -4634,6 +4634,9 @@ void sculpt_surface_strokes_commit_anchored_samples_through_human_commands() {
 // evaluated preview is on, and identity-breaking evaluations fail closed.
 struct OffsetSculptPreviewProvider final : carto::application::SculptPreviewProvider {
     mutable bool keep_identity = true;
+    mutable bool keep_topology = true;
+    mutable bool current_revision = true;
+    mutable bool valid_bounds = true;
     [[nodiscard]] std::string_view name() const noexcept override { return "test offset"; }
     [[nodiscard]] carto::core::Result<carto::geometry::CompiledMesh> evaluate(
         const carto::geometry::EditableMesh& source,
@@ -4641,8 +4644,16 @@ struct OffsetSculptPreviewProvider final : carto::application::SculptPreviewProv
         auto compiled = source.compile();
         if (!compiled) return compiled;
         for (auto& position : compiled.value().positions) position.y += 0.25;
+        compiled.value().bounds.minimum.y += 0.25;
+        compiled.value().bounds.maximum.y += 0.25;
         if (!keep_identity && compiled.value().vertex_ids.size() > 1U)
             std::swap(compiled.value().vertex_ids.front(), compiled.value().vertex_ids.back());
+        if (!keep_topology && compiled.value().indices.size() > 1U)
+            std::swap(compiled.value().indices[0], compiled.value().indices[1]);
+        if (!current_revision)
+            compiled.value().source_revision = carto::core::Revision{source.revision().value() + 1U};
+        if (!valid_bounds)
+            compiled.value().bounds.maximum.y = compiled.value().bounds.minimum.y;
         return compiled;
     }
 };
@@ -4706,6 +4717,30 @@ void sculpt_preview_provider_displays_evaluated_geometry_without_authoring() {
     REQUIRE(broken.viewport.sculpt_preview.refused_meshes == 1U &&
             broken.viewport.sculpt_preview.evaluated_meshes == 0U);
     REQUIRE(same_positions(broken.viewport.scene.find(object)->mesh->positions, source_positions));
+
+    REQUIRE(session.set_sculpt_preview_enabled(false));
+    provider->keep_identity = true;
+    provider->keep_topology = false;
+    REQUIRE(session.set_sculpt_preview_enabled(true));
+    const auto wrong_topology = ui.snapshot();
+    REQUIRE(wrong_topology.viewport.sculpt_preview.refused_meshes == 1U &&
+            wrong_topology.viewport.sculpt_preview.evaluated_meshes == 0U);
+
+    REQUIRE(session.set_sculpt_preview_enabled(false));
+    provider->keep_topology = true;
+    provider->current_revision = false;
+    REQUIRE(session.set_sculpt_preview_enabled(true));
+    const auto stale = ui.snapshot();
+    REQUIRE(stale.viewport.sculpt_preview.refused_meshes == 1U &&
+            stale.viewport.sculpt_preview.evaluated_meshes == 0U);
+
+    REQUIRE(session.set_sculpt_preview_enabled(false));
+    provider->current_revision = true;
+    provider->valid_bounds = false;
+    REQUIRE(session.set_sculpt_preview_enabled(true));
+    const auto outside_bounds = ui.snapshot();
+    REQUIRE(outside_bounds.viewport.sculpt_preview.refused_meshes == 1U &&
+            outside_bounds.viewport.sculpt_preview.evaluated_meshes == 0U);
 }
 
 // Symmetry is authored stroke source: the selected local mirror or radial

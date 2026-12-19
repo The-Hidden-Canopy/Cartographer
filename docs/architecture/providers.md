@@ -30,3 +30,18 @@ deterministic; registry resolution is a lifecycle/authority gate, not dynamic
 loading. Hosted providers and moat runtime adapters remain outside the public
 target graph. Other external providers and adapters require provenance,
 licensing, and release evidence before they move into the public graph.
+
+## Sculpt preview contract
+
+The desktop can opt into a host-supplied `SculptPreviewProvider` through
+`CARTO_SCULPT_PREVIEW_PROVIDER_ROOT`; the default public build remains
+standalone. The provider evaluates a source mesh and authored sculpt stack
+into disposable compiled geometry without mutating either input. Its result
+must retain the source revision, vertex IDs, triangle indices, face IDs and
+edge mappings, and its bounds must contain every evaluated position. The
+viewport and explicit sculpt export apply the same admission checks and report
+invalid results rather than treating them as current evaluated geometry.
+
+The provider is installed by a trusted host. These structural checks do not
+independently prove that an otherwise valid result was computed from the
+requested stack; providers remain responsible for validating their inputs.

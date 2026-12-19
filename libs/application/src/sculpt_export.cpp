@@ -13,11 +13,9 @@ core::Result<geometry::EditableMesh> materialize_sculpt_for_export(
     if (!evaluated) return core::Result<geometry::EditableMesh>::failure(evaluated.error());
     const auto& product = evaluated.value();
     const auto& base = original.value();
-    if (!product.valid() || product.vertex_ids != base.vertex_ids ||
-        product.indices != base.indices || product.triangle_faces != base.triangle_faces ||
-        product.triangle_edges != base.triangle_edges) {
+    if (!detail::sculpt_preview_matches_source(base, product)) {
         return core::Result<geometry::EditableMesh>::failure(core::Diagnostic(
-            core::ErrorCode::validation_failed, "evaluated sculpt changed source topology or identity"));
+            core::ErrorCode::validation_failed, "evaluated sculpt has invalid bounds, source revision, topology, or identity"));
     }
     geometry::MeshPatch patch;
     patch.expected_revision = source.revision();
