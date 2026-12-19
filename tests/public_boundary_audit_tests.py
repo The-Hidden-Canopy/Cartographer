@@ -122,6 +122,56 @@ class PublicBoundaryAuditTests(unittest.TestCase):
             result = audit(Path(temporary))
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
+    def test_attachment_paths_match_directory_components_only(self) -> None:
+        for name, reason in (
+            (".codex-attachments/session/image.jpg", "local attachment path"),
+            ("nested/.codex-attachments/session/image.jpg", "local attachment path"),
+            (".codex-remote-attachments/session/image.jpg", "remote attachment path"),
+        ):
+            with self.subTest(name=name):
+                self.assertEqual(AUDIT_MODULE.path_reason(name), reason)
+        self.assertIsNone(AUDIT_MODULE.path_reason(".codex-attachments-public/image.jpg"))
+
+    def test_binary_attachment_blocked_when_forced_into_index_and_history(self) -> None:
+        with self.make_repo() as temporary:
+            repo = Path(temporary)
+            (repo / ".gitignore").write_text(
+                (ROOT / ".gitignore").read_text(encoding="utf-8"), encoding="utf-8"
+            )
+            git(repo, "add", ".gitignore")
+            git(repo, "commit", "-q", "-m", "ignore policy")
+            path = ".codex-attachments/session/image.jpg"
+            fixture = repo / path
+            fixture.parent.mkdir(parents=True)
+            fixture.write_bytes(b"\xff\xd8\x00binary fixture\xff\xd9")
+            self.assertEqual(git_value(repo, "check-ignore", path), path)
+            self.assertEqual(audit(repo, "--check-ignore-policy").returncode, 0)
+
+            git(repo, "add", "-f", path)
+            staged = audit(repo)
+            self.assertEqual(staged.returncode, 1, staged.stdout + staged.stderr)
+            self.assertIn(f"staged path {path}: local attachment path", staged.stdout)
+            git(repo, "commit", "-q", "-m", "forced binary attachment")
+            git(repo, "rm", "-q", path)
+            git(repo, "commit", "-q", "-m", "remove binary attachment")
+            historical = audit(repo, "--ref", "HEAD")
+            self.assertEqual(historical.returncode, 1, historical.stdout + historical.stderr)
+            self.assertIn(f"selected-ref history path {path}: local attachment path", historical.stdout)
+
+    def test_ignore_policy_requires_both_attachment_guards(self) -> None:
+        with self.make_repo() as temporary:
+            repo = Path(temporary)
+            ignore_text = (ROOT / ".gitignore").read_text(encoding="utf-8")
+            for name in (".codex-attachments/", ".codex-remote-attachments/"):
+                ignore_text = ignore_text.replace(name + "\n", "")
+            (repo / ".gitignore").write_text(ignore_text, encoding="utf-8")
+            git(repo, "add", ".gitignore")
+            git(repo, "commit", "-q", "-m", "missing attachment ignores")
+            result = audit(repo, "--check-ignore-policy")
+            self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+            self.assertIn("ignore policy does not quarantine .codex-attachments/session/image.jpg", result.stdout)
+            self.assertIn("ignore policy does not quarantine .codex-remote-attachments/session/image.jpg", result.stdout)
+
     def test_history_inventory_failure_fails_closed(self) -> None:
         with self.make_repo() as temporary:
             repo = Path(temporary)

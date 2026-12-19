@@ -141,6 +141,8 @@ REQUIRED_IGNORE_PROBES = (
     "sample.carto.lock",
     "sample.journal.lock",
     "imgui.ini",
+    ".codex-attachments/session/image.jpg",
+    ".codex-remote-attachments/session/image.jpg",
     "docs/CARTOGRAPHER_WORK_QUEUE.local.md",
 )
 
@@ -350,7 +352,10 @@ def path_reason(path: str) -> str | None:
         for prefix in FORBIDDEN_PREFIXES
     ):
         return "private/quarantined path"
-    if ".codex-remote-attachments/" in normalized:
+    components = normalized.split("/")
+    if ".codex-attachments" in components:
+        return "local attachment path"
+    if ".codex-remote-attachments" in components:
         return "remote attachment path"
     if ".private." in normalized.rsplit("/", 1)[-1]:
         return "private filename marker"
