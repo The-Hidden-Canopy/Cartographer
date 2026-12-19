@@ -12,6 +12,11 @@
 
 namespace {
 
+// Recipe version 1 stores artifact kinds as integers. These public values are
+// durable even if the enum declaration is reorganized in the future.
+static_assert(static_cast<unsigned>(carto::production::ArtifactKind::cloth_rest_pose) == 6U);
+static_assert(static_cast<unsigned>(carto::production::ArtifactKind::cloth_simulation) == 7U);
+
 void require(bool condition, const char* message) {
     if (!condition) {
         std::cerr << "FAIL: " << message << '\n';
@@ -205,12 +210,15 @@ void unsupported_capabilities_refuse_or_skip() {
     baking.products.push_back(make_request(
         production::ArtifactKind::cloth_rest_pose, "carto.prepared.receipt.v1",
         "prepared-receipt", false));
+    baking.products.push_back(make_request(
+        production::ArtifactKind::cloth_simulation, "carto.cloth.cpu.xpbd-reference.v5",
+        "cloth-simulation", false));
     std::sort(baking.products.begin(), baking.products.end(),
         [](const auto& left, const auto& right) {
             return left.canonical() < right.canonical();
         });
     const auto reopened_baking = production::ProductionRecipe::deserialize(baking.serialize());
-    require(reopened_baking && reopened_baking.value().products.size() == 4U &&
+    require(reopened_baking && reopened_baking.value().products.size() == 5U &&
             std::any_of(reopened_baking.value().products.begin(),
                 reopened_baking.value().products.end(), [](const auto& product) {
                     return product.kind == production::ArtifactKind::baked_texture;
@@ -223,6 +231,13 @@ void unsupported_capabilities_refuse_or_skip() {
                 production::ArtifactKind::cloth_rest_pose) ==
                 "destination.artifact.cloth-rest-pose",
         "opaque prepared-product receipt demand survives recipe serialization");
+    require(std::any_of(reopened_baking.value().products.begin(),
+            reopened_baking.value().products.end(), [](const auto& product) {
+                return product.kind == production::ArtifactKind::cloth_simulation;
+            }) && production::artifact_capability_feature(
+                production::ArtifactKind::cloth_simulation) ==
+                "destination.artifact.cloth-simulation",
+        "cloth simulation demand survives recipe serialization with a distinct capability");
     require(production::artifact_capability_feature(production::ArtifactKind::baked_texture) ==
             "destination.artifact.baked-texture",
         "baked-texture demand maps to its destination capability");

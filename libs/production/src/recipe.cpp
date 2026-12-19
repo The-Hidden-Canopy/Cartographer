@@ -60,6 +60,7 @@ bool valid_artifact_kind(ArtifactKind kind) {
     case ArtifactKind::evidence_bundle:
     case ArtifactKind::baked_texture:
     case ArtifactKind::cloth_rest_pose:
+    case ArtifactKind::cloth_simulation:
         return true;
     }
     return false;

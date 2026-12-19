@@ -433,6 +433,27 @@ void ledger_round_trips_and_rejects_malformed_input() {
     require(!trailing, "trailing serialized data is rejected");
 }
 
+void cloth_simulation_receipt_round_trips() {
+    auto receipt = admitted_receipt();
+    receipt.key.kind = carto::production::ArtifactKind::cloth_simulation;
+    require(static_cast<bool>(receipt.refresh_digest()), "cloth simulation receipt refreshes");
+    carto::production::ProductionReceiptLedger ledger;
+    require(static_cast<bool>(ledger.append(receipt)), "cloth simulation receipt is admitted");
+    const auto encoded = ledger.serialize();
+    const auto restored = carto::production::ProductionReceiptLedger::deserialize(encoded);
+    require(static_cast<bool>(restored), "cloth simulation ledger round-trips");
+    const auto found = restored.value().query(receipt.key);
+    require(found && found.value().has_value() &&
+                found.value()->key.kind == carto::production::ArtifactKind::cloth_simulation &&
+                found.value()->receipt_digest == receipt.receipt_digest,
+            "cloth simulation kind and evidence remain bound after reload");
+    auto rest_pose_key = receipt.key;
+    rest_pose_key.kind = carto::production::ArtifactKind::cloth_rest_pose;
+    const auto other = restored.value().query(rest_pose_key);
+    require(other && !other.value().has_value(),
+            "cloth simulation is distinct from a baked rest pose");
+}
+
 void legacy_v1_ledger_remains_readable_and_upgrades() {
     const auto receipt = admitted_receipt();
     const auto legacy = legacy_v1_ledger(receipt);
@@ -1958,6 +1979,7 @@ int main() {
     failed_receipts_cannot_publish_output();
     ledger_never_falls_back_to_stale_evidence();
     ledger_round_trips_and_rejects_malformed_input();
+    cloth_simulation_receipt_round_trips();
     legacy_v1_ledger_remains_readable_and_upgrades();
     cook_graph_is_deterministic_and_minimally_invalidating();
     cook_graph_inspection_classifies_inputs_and_explains_invalidation();

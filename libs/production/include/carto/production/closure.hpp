@@ -21,6 +21,7 @@ enum class ArtifactKind {
     evidence_bundle,
     baked_texture,
     cloth_rest_pose,
+    cloth_simulation,
 };
 
 enum class ExecutionForm {

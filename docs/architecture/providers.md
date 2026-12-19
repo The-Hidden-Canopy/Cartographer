@@ -45,3 +45,15 @@ invalid results rather than treating them as current evaluated geometry.
 The provider is installed by a trusted host. These structural checks do not
 independently prove that an otherwise valid result was computed from the
 requested stack; providers remain responsible for validating their inputs.
+
+## Cloth artifact compatibility
+
+The production receipt API distinguishes `cloth-simulation` from a derived
+`cloth-rest-pose` artifact. Recipe version 1 encodes artifact kinds as
+integers: public recipes use 6 for a cloth rest pose and 7 for a cloth
+simulation. Some pre-consolidation recipes used those two values in the
+opposite order under the same version number. Their bytes are ambiguous without
+provenance; do not open them as current recipes without an explicit,
+source-aware migration. The current reader does not perform that migration.
+This API alone does not imply that a cloth solver or editor integration is
+available in the public build.

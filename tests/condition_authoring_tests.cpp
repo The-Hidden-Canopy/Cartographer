@@ -7,6 +7,8 @@
 #include <carto/geometry/sign.hpp>
 #include <carto/ui/ui.hpp>
 
+#include "scoped_test_directory.hpp"
+
 #include <array>
 #include <algorithm>
 #include <bit>
@@ -3254,9 +3256,9 @@ void ui_publishes_only_admitted_source_packages() {
 
 void ui_imports_exports_and_reconciles_condition_authoring_files() {
     const auto stamp = std::chrono::steady_clock::now().time_since_epoch().count();
-    const auto root = std::filesystem::current_path() / "build" / "test-temp" /
+    const auto root = std::filesystem::temp_directory_path() /
         ("cartographer-condition-authoring-io-" + std::to_string(stamp));
-    std::filesystem::create_directories(root);
+    ScopedTestDirectory temp(root);
 
     auto fixture = carto::condition::make_condition_fixture();
     REQUIRE(fixture);
@@ -3286,9 +3288,12 @@ void ui_imports_exports_and_reconciles_condition_authoring_files() {
 
     const auto exported_path = root / "exported.carto-condition-authoring";
     REQUIRE(ui.export_condition_authoring(exported_path));
-    std::ifstream exported_stream(exported_path, std::ios::binary);
-    REQUIRE(exported_stream.good());
-    const std::string exported_bytes((std::istreambuf_iterator<char>(exported_stream)), {});
+    std::string exported_bytes;
+    {
+        std::ifstream exported_stream(exported_path, std::ios::binary);
+        REQUIRE(exported_stream.good());
+        exported_bytes = std::string((std::istreambuf_iterator<char>(exported_stream)), {});
+    }
     REQUIRE(carto::condition::AuthoringDocument::deserialize(exported_bytes));
     REQUIRE(exported_bytes == fixture.value().serialize());
 
@@ -3314,8 +3319,12 @@ void ui_imports_exports_and_reconciles_condition_authoring_files() {
     }
     std::filesystem::resize_file(
         oversized_path, carto::condition::AuthoringDocument::kMaxSerializedBytes + 1U);
-    REQUIRE(!ui.import_condition_authoring(oversized_path));
+    const auto oversized = ui.import_condition_authoring(oversized_path);
+    REQUIRE(!oversized);
+    REQUIRE(oversized.error().code == carto::core::ErrorCode::validation_failed);
+    REQUIRE(oversized.error().message.find("file exceeds the supported size") != std::string::npos);
     REQUIRE(ui.snapshot().project_revision == revision_before_invalid_import);
+    REQUIRE(std::filesystem::remove(oversized_path));
 
     const auto source = ui.snapshot().condition.sources.front();
     REQUIRE(ui.invalidate_condition_source(
@@ -3358,8 +3367,8 @@ void ui_imports_exports_and_reconciles_condition_authoring_files() {
     REQUIRE(ui.snapshot().project_revision == current_project_revision);
     REQUIRE(ui.snapshot().condition.digest == current_authoring_digest);
 
-    std::error_code ignored;
-    std::filesystem::remove_all(root, ignored);
+    temp.cleanup();
+    REQUIRE(!std::filesystem::exists(root));
 }
 
 } // namespace

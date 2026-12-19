@@ -50,6 +50,7 @@ bool valid_artifact_kind(ArtifactKind kind) {
     case ArtifactKind::evidence_bundle:
     case ArtifactKind::baked_texture:
     case ArtifactKind::cloth_rest_pose:
+    case ArtifactKind::cloth_simulation:
         return true;
     }
     return false;
@@ -85,7 +86,8 @@ std::optional<ArtifactKind> artifact_kind_from_name(std::string_view name) {
                             ArtifactKind::publication_package,
                             ArtifactKind::evidence_bundle,
                             ArtifactKind::baked_texture,
-                            ArtifactKind::cloth_rest_pose}) {
+                            ArtifactKind::cloth_rest_pose,
+                            ArtifactKind::cloth_simulation}) {
         if (name == artifact_kind_name(kind)) return kind;
     }
     return std::nullopt;
@@ -148,6 +150,7 @@ const char* artifact_kind_name(ArtifactKind kind) noexcept {
     case ArtifactKind::evidence_bundle: return "evidence-bundle";
     case ArtifactKind::baked_texture: return "baked-texture";
     case ArtifactKind::cloth_rest_pose: return "cloth-rest-pose";
+    case ArtifactKind::cloth_simulation: return "cloth-simulation";
     }
     return "unknown";
 }
