@@ -24,6 +24,7 @@ target_link_libraries(carto_application
         carto_condition_authoring
         carto_connection
         carto_engineering
+        carto_eval
         carto_geometry
         carto_journal
         carto_project

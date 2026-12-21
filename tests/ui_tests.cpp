@@ -10,6 +10,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <bit>
 #include <chrono>
 #include <cmath>
@@ -27,6 +28,7 @@
 #include <string_view>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -3862,26 +3864,29 @@ void ui_command_palette_is_bounded_and_explicit_about_deferred_features() {
     REQUIRE(!ui.set_command_palette_query(oversized));
     REQUIRE(ui.handle_shortcut(carto::ui::Shortcut::close_overlay));
     REQUIRE(!ui.snapshot().command_palette_open);
+    // Each snapshot() returns a new value, so search one held copy; iterators
+    // from different temporaries cannot be compared.
+    const auto palette = ui.snapshot();
     const auto edge = std::find_if(
-        ui.snapshot().commands.begin(), ui.snapshot().commands.end(),
+        palette.commands.begin(), palette.commands.end(),
         [](const auto& command) { return command.id == "mode.edge"; });
-    REQUIRE(edge != ui.snapshot().commands.end());
+    REQUIRE(edge != palette.commands.end());
     REQUIRE(edge->supported);
     const auto repeat = std::find_if(
-        ui.snapshot().commands.begin(), ui.snapshot().commands.end(),
+        palette.commands.begin(), palette.commands.end(),
         [](const auto& command) { return command.id == "edit.repeat-last"; });
-    REQUIRE(repeat != ui.snapshot().commands.end());
+    REQUIRE(repeat != palette.commands.end());
     REQUIRE(repeat->shortcut == "Ctrl+R");
     const auto import_mesh = std::find_if(
-        ui.snapshot().commands.begin(), ui.snapshot().commands.end(),
+        palette.commands.begin(), palette.commands.end(),
         [](const auto& command) { return command.id == "file.import-mesh"; });
-    REQUIRE(import_mesh != ui.snapshot().commands.end());
+    REQUIRE(import_mesh != palette.commands.end());
     REQUIRE(import_mesh->supported);
     REQUIRE(import_mesh->shortcut == "Ctrl+I");
     const auto duplicate = std::find_if(
-        ui.snapshot().commands.begin(), ui.snapshot().commands.end(),
+        palette.commands.begin(), palette.commands.end(),
         [](const auto& command) { return command.id == "edit.duplicate"; });
-    REQUIRE(duplicate != ui.snapshot().commands.end());
+    REQUIRE(duplicate != palette.commands.end());
     REQUIRE(duplicate->supported);
     REQUIRE(duplicate->shortcut == "Ctrl+D");
     REQUIRE(ui.handle_shortcut(carto::ui::Shortcut::edge_mode));
@@ -4741,6 +4746,129 @@ void sculpt_preview_provider_displays_evaluated_geometry_without_authoring() {
     const auto outside_bounds = ui.snapshot();
     REQUIRE(outside_bounds.viewport.sculpt_preview.refused_meshes == 1U &&
             outside_bounds.viewport.sculpt_preview.evaluated_meshes == 0U);
+}
+
+// Background sculpt evaluation runs on the evaluation scheduler. A cache miss
+// queues the evaluation and shows the source; snapshot() never waits on the
+// provider. A finished product is admitted only if the project still holds the
+// inputs it was queued with, so an evaluation of an older stack is dropped.
+struct GatedSculptPreviewProvider final : carto::application::SculptPreviewProvider {
+    std::atomic<int> permits{0};
+    std::atomic<int> calls{0};
+    std::atomic<bool> keep_identity{true};
+    [[nodiscard]] std::string_view name() const noexcept override { return "test gated"; }
+    [[nodiscard]] bool supports_background_evaluation() const noexcept override { return true; }
+    [[nodiscard]] carto::core::Result<carto::geometry::CompiledMesh> evaluate(
+        const carto::geometry::EditableMesh& source,
+        const carto::production::SculptStack&) const override {
+        auto& self = const_cast<GatedSculptPreviewProvider&>(*this);
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+        for (;;) {
+            int available = self.permits.load();
+            if (available > 0 && self.permits.compare_exchange_weak(available, available - 1)) break;
+            if (std::chrono::steady_clock::now() > deadline)
+                return carto::core::Result<carto::geometry::CompiledMesh>::failure(
+                    carto::core::Diagnostic(carto::core::ErrorCode::invalid_state, "test gate timed out"));
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        const double offset = 0.25 * static_cast<double>(++self.calls);
+        auto compiled = source.compile();
+        if (!compiled) return compiled;
+        for (auto& position : compiled.value().positions) position.y += offset;
+        compiled.value().bounds.minimum.y += offset;
+        compiled.value().bounds.maximum.y += offset;
+        if (!keep_identity.load() && compiled.value().vertex_ids.size() > 1U)
+            std::swap(compiled.value().vertex_ids.front(), compiled.value().vertex_ids.back());
+        return compiled;
+    }
+};
+
+carto::application::ApplicationSnapshot settled_sculpt_snapshot(carto::ui::UiController& ui) {
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+    for (;;) {
+        auto snapshot = ui.snapshot();
+        if (snapshot.viewport.sculpt_preview.pending_meshes == 0U ||
+            std::chrono::steady_clock::now() > deadline)
+            return snapshot;
+        std::this_thread::sleep_for(std::chrono::milliseconds(2));
+    }
+}
+
+void background_sculpt_preview_never_blocks_snapshot_and_drops_stale_products() {
+    carto::application::ApplicationSession bare;
+    REQUIRE(!bare.enable_background_sculpt_preview());
+
+    carto::application::ApplicationSession serial;
+    REQUIRE(serial.install_sculpt_preview_provider(std::make_shared<OffsetSculptPreviewProvider>()));
+    const auto serial_only = serial.enable_background_sculpt_preview();
+    REQUIRE(!serial_only && serial_only.error().code == carto::core::ErrorCode::unsupported);
+
+    carto::application::ApplicationSession session;
+    const auto provider = std::make_shared<GatedSculptPreviewProvider>();
+    REQUIRE(session.install_sculpt_preview_provider(provider));
+    REQUIRE(!session.enable_background_sculpt_preview(0U));
+    REQUIRE(session.enable_background_sculpt_preview());
+    REQUIRE(!session.enable_background_sculpt_preview());
+    REQUIRE(session.background_sculpt_preview());
+    carto::ui::UiController ui(session);
+    REQUIRE(ui.dispatch(carto::application::NewProjectAction{"Background sculpt test"}));
+    REQUIRE(ui.dispatch(carto::application::CreateBoxAction{"Sculpt mesh", {2.0, 2.0, 2.0}}));
+    REQUIRE(ui.set_workspace(carto::ui::Workspace::sculpt));
+    auto snapshot = ui.snapshot();
+    const carto::scene::ObjectId object = snapshot.objects.front().object.id;
+    REQUIRE(ui.dispatch(carto::application::SelectObjectAction{object}));
+    REQUIRE(ui.dispatch(carto::application::SetSelectionModeAction{
+        carto::editor::SelectionMode::vertex}));
+    REQUIRE(ui.dispatch(carto::application::SelectVertexAction{
+        object, carto::geometry::VertexId{1U}}));
+    snapshot = ui.snapshot();
+    REQUIRE(ui.dispatch(carto::application::AppendSculptStrokeAction{
+        snapshot.project_revision, carto::production::SculptStrokeMode::add, 0.5, 0.05,
+        snapshot.project_generation}));
+    const auto source_positions = ui.snapshot().viewport.scene.find(object)->mesh->positions;
+
+    // The gate is closed, so the evaluation cannot finish: snapshot() must
+    // still return, showing the source and reporting the mesh as pending.
+    REQUIRE(session.set_sculpt_preview_enabled(true));
+    const auto waiting = ui.snapshot();
+    REQUIRE(waiting.viewport.sculpt_preview.pending_meshes == 1U &&
+            waiting.viewport.sculpt_preview.evaluated_meshes == 0U &&
+            waiting.viewport.sculpt_preview.refused_meshes == 0U);
+    REQUIRE(same_positions(waiting.viewport.scene.find(object)->mesh->positions, source_positions));
+    REQUIRE(ui.snapshot().viewport.sculpt_preview.pending_meshes == 1U);
+
+    // Change the stack while that evaluation is still queued. Its product
+    // describes the old stack and must not be shown.
+    REQUIRE(session.set_sculpt_preview_enabled(false));
+    snapshot = ui.snapshot();
+    REQUIRE(ui.dispatch(carto::application::AppendSculptStrokeAction{
+        snapshot.project_revision, carto::production::SculptStrokeMode::add, 0.5, 0.05,
+        snapshot.project_generation}));
+    REQUIRE(session.set_sculpt_preview_enabled(true));
+    REQUIRE(ui.snapshot().viewport.sculpt_preview.pending_meshes == 1U);
+    provider->permits.store(2);
+    const auto evaluated = settled_sculpt_snapshot(ui);
+    REQUIRE(provider->calls.load() == 2);
+    REQUIRE(evaluated.viewport.sculpt_preview.pending_meshes == 0U &&
+            evaluated.viewport.sculpt_preview.evaluated_meshes == 1U &&
+            evaluated.viewport.sculpt_preview.refused_meshes == 0U);
+    const auto& shown = evaluated.viewport.scene.find(object)->mesh->positions;
+    REQUIRE(shown.size() == source_positions.size());
+    // Only the second evaluation (offset 0.5) matches the current stack.
+    for (std::size_t index = 0U; index < shown.size(); ++index)
+        REQUIRE(shown[index].y == source_positions[index].y + 0.5);
+    REQUIRE(session.collect_sculpt_previews() == 0U);
+
+    // Background products pass the same identity checks as the snapshot path.
+    REQUIRE(session.set_sculpt_preview_enabled(false));
+    provider->keep_identity.store(false);
+    REQUIRE(session.set_sculpt_preview_enabled(true));
+    provider->permits.store(1);
+    const auto refused = settled_sculpt_snapshot(ui);
+    REQUIRE(refused.viewport.sculpt_preview.pending_meshes == 0U &&
+            refused.viewport.sculpt_preview.refused_meshes == 1U &&
+            refused.viewport.sculpt_preview.evaluated_meshes == 0U);
+    REQUIRE(same_positions(refused.viewport.scene.find(object)->mesh->positions, source_positions));
 }
 
 // Symmetry is authored stroke source: the selected local mirror or radial
@@ -5704,6 +5832,7 @@ int main() {
         sculpt_point_strokes_are_revision_bound_human_commands();
         sculpt_symmetry_settings_are_persisted_stroke_source();
         sculpt_preview_provider_displays_evaluated_geometry_without_authoring();
+        background_sculpt_preview_never_blocks_snapshot_and_drops_stale_products();
         sculpt_layer_weight_and_order_edits_are_revision_bound_human_commands();
         decal_projection_outlines_require_exact_bounded_source_identity();
         viewport_decal_preparation_requires_live_current_exact_displayed_source();

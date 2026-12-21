@@ -2552,6 +2552,115 @@ core::Result<void> ApplicationSession::set_sculpt_preview_enabled(bool enabled) 
     return core::Result<void>::success();
 }
 
+core::Result<void> ApplicationSession::enable_background_sculpt_preview(
+    std::size_t worker_count) {
+    if (!sculpt_preview_provider_)
+        return core::Result<void>::failure(core::Diagnostic(core::ErrorCode::invalid_state,
+            "install a sculpt preview provider before enabling background evaluation"));
+    if (!sculpt_preview_provider_->supports_background_evaluation())
+        return core::Result<void>::failure(core::Diagnostic(core::ErrorCode::unsupported,
+            "this sculpt preview provider does not support background evaluation"));
+    if (sculpt_scheduler_)
+        return core::Result<void>::failure(core::Diagnostic(core::ErrorCode::invalid_state,
+            "background sculpt evaluation is already enabled"));
+    if (worker_count == 0U || worker_count > 16U)
+        return core::Result<void>::failure(core::Diagnostic(core::ErrorCode::invalid_argument,
+            "background sculpt evaluation needs between 1 and 16 workers"));
+    sculpt_scheduler_ = std::make_unique<eval::EvaluationScheduler>(worker_count, 1024U);
+    // Entries evaluated on the snapshot path stay valid; only later misses queue.
+    return core::Result<void>::success();
+}
+
+core::Result<void> ApplicationSession::submit_sculpt_preview(
+    std::uint64_t mesh_asset,
+    const geometry::EditableMesh& source,
+    const project::SerializedSculptStack& stack) const {
+    const auto source_revision = source.revision();
+    // A cleared cache must not queue the same evaluation twice.
+    for (const auto& [id, job] : sculpt_jobs_) {
+        static_cast<void>(id);
+        if (job.mesh_asset == mesh_asset && job.project_generation == project_generation_ &&
+            job.source == &source && job.source_revision == source_revision &&
+            job.sculpt_digest == stack.digest)
+            return core::Result<void>::success();
+    }
+    if (next_sculpt_job_ == std::numeric_limits<std::uint64_t>::max())
+        return core::Result<void>::failure(core::Diagnostic(core::ErrorCode::invalid_state,
+            "background sculpt evaluation job identifiers are exhausted"));
+    const auto job_id = ++next_sculpt_job_;
+    auto product = std::make_shared<SculptPreviewProduct>();
+    eval::EvaluationTicket ticket{
+        eval::NodeId{job_id},
+        core::Revision(project_generation_),
+        source_revision,
+        stack.digest.hex()};
+    auto output_digest = "sculpt-preview:" + ticket.dependency_digest;
+    auto submitted = sculpt_scheduler_->submit(std::move(ticket),
+        [provider = sculpt_preview_provider_, mesh = source, bytes = stack.bytes,
+         product, output_digest = std::move(output_digest)]()
+            -> core::Result<eval::EvaluationCacheValue> {
+            auto decoded = production::SculptStack::deserialize(bytes);
+            if (!decoded)
+                return core::Result<eval::EvaluationCacheValue>::failure(decoded.error());
+            auto evaluated = provider->evaluate(mesh, decoded.value());
+            if (!evaluated)
+                return core::Result<eval::EvaluationCacheValue>::failure(evaluated.error());
+            product->mesh = std::move(evaluated.value());
+            return core::Result<eval::EvaluationCacheValue>::success(
+                eval::EvaluationCacheValue{output_digest});
+        });
+    if (!submitted) return submitted;
+    sculpt_jobs_.emplace(job_id, SculptPreviewJob{
+        mesh_asset, project_generation_, &source, source_revision, stack.digest,
+        std::move(product)});
+    return core::Result<void>::success();
+}
+
+std::size_t ApplicationSession::collect_sculpt_previews() const {
+    if (!sculpt_scheduler_) return 0U;
+    std::size_t changed = 0U;
+    while (auto candidate = sculpt_scheduler_->poll()) {
+        const auto found = sculpt_jobs_.find(candidate->ticket.node.value);
+        if (found == sculpt_jobs_.end()) continue;
+        const SculptPreviewJob job = std::move(found->second);
+        sculpt_jobs_.erase(found);
+        // The scheduler result is only a candidate: admit it only if the
+        // project still holds exactly the inputs the job was queued with.
+        if (!sculpt_preview_enabled_ || job.project_generation != project_generation_) continue;
+        const auto mesh = document_.meshes().find(job.mesh_asset);
+        if (mesh == document_.meshes().end() || &mesh->second != job.source ||
+            mesh->second.revision() != job.source_revision)
+            continue;
+        const auto stack = document_.sculpt_stacks().find(job.mesh_asset);
+        if (stack == document_.sculpt_stacks().end() || stack->second.digest != job.sculpt_digest)
+            continue;
+        const auto cached = viewport_mesh_cache_.find(job.mesh_asset);
+        if (cached == viewport_mesh_cache_.end()) continue;
+        auto& entry = cached->second;
+        if (!entry.sculpt_pending || entry.project_generation != project_generation_ ||
+            entry.source != job.source || entry.source_revision != job.source_revision ||
+            entry.sculpt_digest != job.sculpt_digest || entry.mesh == nullptr)
+            continue;
+        if (candidate->diagnostic.has_value() || !job.product->mesh.has_value()) {
+            auto diagnostic = candidate->diagnostic.value_or(core::Diagnostic(
+                core::ErrorCode::invalid_state, "sculpt preview produced no mesh"));
+            entry.sculpt_error = std::move(diagnostic).with_context("sculpt preview");
+        } else if (!detail::sculpt_preview_matches_source(*entry.mesh, *job.product->mesh)) {
+            entry.sculpt_error = core::Diagnostic(core::ErrorCode::validation_failed,
+                "sculpt preview has invalid bounds, source revision, topology, or identity");
+        } else {
+            entry.mesh = std::make_shared<geometry::CompiledMesh>(std::move(*job.product->mesh));
+            // Authored attribute overlays describe source geometry, so they are
+            // not drawn over an evaluated sculpt surface.
+            entry.attribute_overlay.reset();
+            entry.attribute_overlay_error.reset();
+        }
+        entry.sculpt_pending = false;
+        ++changed;
+    }
+    return changed;
+}
+
 ApplicationSession::ApplicationSession(
     const ApplicationSession& source,
     SpeculativeCopyTag)
@@ -17866,6 +17975,7 @@ ApplicationSnapshot ApplicationSession::snapshot_with_attribute_overlays(
     render::RenderScene viewport_scene;
     result.viewport.sculpt_preview.provider_installed = sculpt_preview_provider_ != nullptr;
     result.viewport.sculpt_preview.enabled = sculpt_preview_enabled_;
+    static_cast<void>(collect_sculpt_previews());
     for (auto cache = viewport_mesh_cache_.begin(); cache != viewport_mesh_cache_.end();) {
         if (!document_.meshes().contains(cache->first)) {
             cache = viewport_mesh_cache_.erase(cache);
@@ -17915,7 +18025,17 @@ ApplicationSnapshot ApplicationSession::snapshot_with_attribute_overlays(
             }
             std::optional<core::Diagnostic> sculpt_error;
             bool sculpt_evaluated = false;
-            if (stored_stack != nullptr) {
+            bool sculpt_pending = false;
+            if (stored_stack != nullptr && sculpt_scheduler_) {
+                // Background mode: show the source now and admit the
+                // evaluated product later, after revalidation.
+                if (auto queued = submit_sculpt_preview(
+                        *object.mesh_asset, viewport_mesh, *stored_stack); queued) {
+                    sculpt_pending = true;
+                } else {
+                    sculpt_error = queued.error().with_context("sculpt preview");
+                }
+            } else if (stored_stack != nullptr) {
                 auto decoded = production::SculptStack::deserialize(stored_stack->bytes);
                 auto evaluated = decoded
                     ? sculpt_preview_provider_->evaluate(viewport_mesh, decoded.value())
@@ -17949,11 +18069,14 @@ ApplicationSnapshot ApplicationSession::snapshot_with_attribute_overlays(
             viewport_mesh_cache_[*object.mesh_asset] = ViewportMeshCacheEntry{
                 project_generation_, &mesh->second, source_revision,
                 std::move(owned_mesh), std::move(overlay_data),
-                std::move(overlay_error), wanted_sculpt, std::move(sculpt_error)};
+                std::move(overlay_error), wanted_sculpt, std::move(sculpt_error),
+                sculpt_pending};
         }
         if (wanted_sculpt.has_value()) {
             const auto& entry = viewport_mesh_cache_.at(*object.mesh_asset);
-            if (entry.sculpt_error.has_value()) {
+            if (entry.sculpt_pending) {
+                ++result.viewport.sculpt_preview.pending_meshes;
+            } else if (entry.sculpt_error.has_value()) {
                 ++result.viewport.sculpt_preview.refused_meshes;
                 append_problem(*entry.sculpt_error);
             } else {

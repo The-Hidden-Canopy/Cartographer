@@ -3,6 +3,7 @@
 #include <carto/assets/blob_store.hpp>
 #include <carto/application/linked_scene_provider.hpp>
 #include <carto/application/sculpt_preview_provider.hpp>
+#include <carto/eval/scheduler.hpp>
 #include <carto/application/viewport_appearance.hpp>
 #include <carto/assets/source_registry.hpp>
 #include <carto/attributes/domain.hpp>
@@ -3490,6 +3491,21 @@ public:
     // strokes anchor to the source surface rather than the displayed one.
     [[nodiscard]] core::Result<void> set_sculpt_preview_enabled(bool enabled);
     [[nodiscard]] bool sculpt_preview_enabled() const noexcept { return sculpt_preview_enabled_; }
+    // Moves sculpt preview evaluation off snapshot(). A viewport cache miss
+    // then queues the evaluation on worker threads and shows the authored
+    // source until the result arrives. Results are revalidated against the
+    // current project, mesh revision, stack digest and toggle before they are
+    // shown, so stale products are dropped. Enable once, after installing a
+    // provider that supports background evaluation.
+    [[nodiscard]] core::Result<void> enable_background_sculpt_preview(
+        std::size_t worker_count = 1U);
+    [[nodiscard]] bool background_sculpt_preview() const noexcept {
+        return sculpt_scheduler_ != nullptr;
+    }
+    // Admits finished background evaluations into the viewport cache and
+    // returns how many changed a mesh's preview state. snapshot() calls this
+    // itself; a frontend may call it to decide whether to redraw.
+    std::size_t collect_sculpt_previews() const;
     [[nodiscard]] static core::Result<RecoveryInspection> inspect_recovery(
         const std::filesystem::path& project_path);
 
@@ -4357,7 +4373,28 @@ private:
         // Set when `mesh` is an evaluated sculpt preview of this stack digest.
         std::optional<assets::Sha256Digest> sculpt_digest;
         std::optional<core::Diagnostic> sculpt_error;
+        // `mesh` is the compiled source while a background evaluation of
+        // `sculpt_digest` is outstanding.
+        bool sculpt_pending = false;
     };
+
+    struct SculptPreviewProduct {
+        std::optional<geometry::CompiledMesh> mesh;
+    };
+
+    struct SculptPreviewJob {
+        std::uint64_t mesh_asset = 0U;
+        std::uint64_t project_generation = 0U;
+        const geometry::EditableMesh* source = nullptr;
+        core::Revision source_revision;
+        assets::Sha256Digest sculpt_digest;
+        std::shared_ptr<SculptPreviewProduct> product;
+    };
+
+    [[nodiscard]] core::Result<void> submit_sculpt_preview(
+        std::uint64_t mesh_asset,
+        const geometry::EditableMesh& source,
+        const project::SerializedSculptStack& stack) const;
 
     project::ProjectDocument document_;
     std::optional<std::filesystem::path> project_path_;
@@ -4378,6 +4415,11 @@ private:
     // read-only snapshot can retain derived geometry without changing the
     // authoritative project document.
     mutable std::map<std::uint64_t, ViewportMeshCacheEntry> viewport_mesh_cache_;
+    // Background sculpt evaluation; absent unless enabled. Jobs own copies of
+    // their inputs, so a running job never reads the live document.
+    mutable std::unique_ptr<eval::EvaluationScheduler> sculpt_scheduler_;
+    mutable std::map<std::uint64_t, SculptPreviewJob> sculpt_jobs_;
+    mutable std::uint64_t next_sculpt_job_ = 0U;
     editor::SelectionState selection_;
     editor::CommandBus history_;
     editor::ToolRegistry tools_;

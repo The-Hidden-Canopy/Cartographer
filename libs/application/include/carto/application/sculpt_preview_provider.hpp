@@ -18,6 +18,8 @@ namespace carto::application {
 // reported rather than silently returning the unevaluated source as a fallback.
 // The result is disposable derived geometry, never authoring truth. It may also
 // be materialized for explicit mesh export after identity/topology validation.
+// A provider that returns true from supports_background_evaluation() may have
+// evaluate() called on worker threads, concurrently with itself.
 class SculptPreviewProvider {
 public:
     virtual ~SculptPreviewProvider() = default;
@@ -25,6 +27,7 @@ public:
     [[nodiscard]] virtual core::Result<geometry::CompiledMesh> evaluate(
         const geometry::EditableMesh& source,
         const production::SculptStack& stack) const = 0;
+    [[nodiscard]] virtual bool supports_background_evaluation() const noexcept { return false; }
 };
 
 namespace detail {
@@ -53,6 +56,9 @@ struct SculptPreviewStatus {
     bool enabled = false;
     std::size_t evaluated_meshes = 0U;
     std::size_t refused_meshes = 0U;
+    // Meshes whose background evaluation has not finished; they show the
+    // authored source until a revalidated result arrives.
+    std::size_t pending_meshes = 0U;
 };
 
 } // namespace carto::application

@@ -5384,6 +5384,10 @@ struct DesktopState {
                 carto::sculpt_preview::make_provider()); !installed) {
             action_feedback = installed.error().message;
             action_feedback_error = true;
+        } else {
+            // Providers that allow it evaluate off the UI thread; others keep
+            // evaluating on the snapshot path.
+            static_cast<void>(session.enable_background_sculpt_preview());
         }
 #endif
 #ifdef CARTO_HAS_LINKED_SCENE_PROVIDER
@@ -28268,9 +28272,10 @@ struct DesktopState {
                                         "the viewport shows the authored source.");
                 } else if (sculpt_preview.enabled) {
                     ImGui::TextWrapped(
-                        "Showing %zu evaluated mesh(es); %zu refused and shown as authored. "
-                        "Turn this off to add strokes on the source surface.",
-                        sculpt_preview.evaluated_meshes, sculpt_preview.refused_meshes);
+                        "Showing %zu evaluated mesh(es); %zu refused and shown as authored; "
+                        "%zu still evaluating. Turn this off to add strokes on the source surface.",
+                        sculpt_preview.evaluated_meshes, sculpt_preview.refused_meshes,
+                        sculpt_preview.pending_meshes);
                 }
             }
             ImGui::Separator();
