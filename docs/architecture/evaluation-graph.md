@@ -32,6 +32,26 @@ graceful draining, and candidate polling. It deliberately has no method that
 mutates `EvaluationGraph` or `EvaluationCache`; callers must recheck the ticket
 and explicitly publish a validated candidate.
 
+Jobs carry a priority. Workers take every queued `interactive` job before any
+`background` job, first in, first out within each priority, so geometry a user
+is waiting on is not held behind baking. `cancel` removes matching queued jobs
+and flags matching running jobs; every cancelled job still yields one `stale`
+candidate with no output, whatever its evaluator returned, so the outstanding
+count stays exact. Evaluators submitted with `submit_cancellable` can read the
+flag through `EvaluationContext` and stop early.
+
+`make_device_submission_evaluation` (`carto/eval/device_job.hpp`) wraps device
+work such as a fenced GPU submission: the worker submits, waits on the
+submission and collects its readback, so the UI thread never waits on a fence.
+Cancellation is honored before submission and after the wait, never while the
+device may still use the submission's storage.
+
+The application's sculpt preview uses this boundary when background
+evaluation is enabled: a viewport cache miss queues an `interactive` job,
+cancels any older job for the same mesh, shows the authored source meanwhile,
+and admits the product only after rechecking the project generation, mesh
+revision and stack digest.
+
 `ProjectDocument` may carry an optional content-addressed graph digest. A
 `ProjectTransaction` changes that reference through the same revision path as
 scene and mesh edits; its serialized document is the journal payload and the

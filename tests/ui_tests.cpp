@@ -4755,6 +4755,7 @@ void sculpt_preview_provider_displays_evaluated_geometry_without_authoring() {
 struct GatedSculptPreviewProvider final : carto::application::SculptPreviewProvider {
     std::atomic<int> permits{0};
     std::atomic<int> calls{0};
+    std::atomic<int> entered{0};
     std::atomic<bool> keep_identity{true};
     [[nodiscard]] std::string_view name() const noexcept override { return "test gated"; }
     [[nodiscard]] bool supports_background_evaluation() const noexcept override { return true; }
@@ -4762,6 +4763,7 @@ struct GatedSculptPreviewProvider final : carto::application::SculptPreviewProvi
         const carto::geometry::EditableMesh& source,
         const carto::production::SculptStack&) const override {
         auto& self = const_cast<GatedSculptPreviewProvider&>(*this);
+        ++self.entered;
         const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
         for (;;) {
             int available = self.permits.load();
@@ -4836,25 +4838,33 @@ void background_sculpt_preview_never_blocks_snapshot_and_drops_stale_products() 
             waiting.viewport.sculpt_preview.refused_meshes == 0U);
     REQUIRE(same_positions(waiting.viewport.scene.find(object)->mesh->positions, source_positions));
     REQUIRE(ui.snapshot().viewport.sculpt_preview.pending_meshes == 1U);
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+    while (provider->entered.load() == 0 && std::chrono::steady_clock::now() < deadline)
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    REQUIRE(provider->entered.load() == 1);
 
-    // Change the stack while that evaluation is still queued. Its product
-    // describes the old stack and must not be shown.
-    REQUIRE(session.set_sculpt_preview_enabled(false));
-    snapshot = ui.snapshot();
-    REQUIRE(ui.dispatch(carto::application::AppendSculptStrokeAction{
-        snapshot.project_revision, carto::production::SculptStrokeMode::add, 0.5, 0.05,
-        snapshot.project_generation}));
-    REQUIRE(session.set_sculpt_preview_enabled(true));
-    REQUIRE(ui.snapshot().viewport.sculpt_preview.pending_meshes == 1U);
+    // Change the stack twice while that evaluation is still running. Its
+    // product describes the old stack and must not be shown, and the middle
+    // evaluation is cancelled before it ever runs.
+    for (int edit = 0; edit < 2; ++edit) {
+        REQUIRE(session.set_sculpt_preview_enabled(false));
+        snapshot = ui.snapshot();
+        REQUIRE(ui.dispatch(carto::application::AppendSculptStrokeAction{
+            snapshot.project_revision, carto::production::SculptStrokeMode::add, 0.5, 0.05,
+            snapshot.project_generation}));
+        REQUIRE(session.set_sculpt_preview_enabled(true));
+        REQUIRE(ui.snapshot().viewport.sculpt_preview.pending_meshes == 1U);
+    }
     provider->permits.store(2);
     const auto evaluated = settled_sculpt_snapshot(ui);
-    REQUIRE(provider->calls.load() == 2);
+    REQUIRE(provider->calls.load() == 2 && provider->entered.load() == 2);
     REQUIRE(evaluated.viewport.sculpt_preview.pending_meshes == 0U &&
             evaluated.viewport.sculpt_preview.evaluated_meshes == 1U &&
             evaluated.viewport.sculpt_preview.refused_meshes == 0U);
     const auto& shown = evaluated.viewport.scene.find(object)->mesh->positions;
     REQUIRE(shown.size() == source_positions.size());
-    // Only the second evaluation (offset 0.5) matches the current stack.
+    // Only the last queued evaluation (the second to run, offset 0.5) matches
+    // the current stack.
     for (std::size_t index = 0U; index < shown.size(); ++index)
         REQUIRE(shown[index].y == source_positions[index].y + 0.5);
     REQUIRE(session.collect_sculpt_previews() == 0U);

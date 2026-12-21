@@ -2,6 +2,7 @@
 #include <carto/attributes/provenance.hpp>
 #include <carto/attributes/transfer.hpp>
 #include <carto/eval/cache.hpp>
+#include <carto/eval/device_job.hpp>
 #include <carto/eval/graph.hpp>
 #include <carto/eval/receipt.hpp>
 #include <carto/eval/scheduler.hpp>
@@ -9,12 +10,16 @@
 #include <carto/mesh_attributes/provenance.hpp>
 
 #include <algorithm>
+#include <atomic>
+#include <chrono>
 #include <iostream>
 #include <locale>
 #include <map>
+#include <mutex>
 #include <sstream>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <vector>
 
 namespace {
@@ -267,6 +272,203 @@ void scheduler_shutdown_rejects_new_work_and_preserves_failure_receipts() {
         ++failed_candidates;
     }
     REQUIRE(failed_candidates == 2U);
+    REQUIRE(scheduler.outstanding() == 0U);
+}
+
+namespace scheduler_test {
+
+using namespace carto;
+
+eval::EvaluationTicket ticket(std::uint64_t node, std::string dependency) {
+    return eval::EvaluationTicket{
+        eval::NodeId{node}, core::Revision{1U}, core::Revision{1U}, std::move(dependency)};
+}
+
+core::Result<eval::EvaluationCacheValue> output(std::string digest) {
+    return core::Result<eval::EvaluationCacheValue>::success(eval::EvaluationCacheValue{std::move(digest)});
+}
+
+// Spins until `flag` is set, giving up after ten seconds so a broken
+// scheduler fails the test instead of hanging it.
+bool wait_for(const std::atomic<bool>& flag) {
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+    while (!flag.load()) {
+        if (std::chrono::steady_clock::now() > deadline) return false;
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    return true;
+}
+
+std::vector<eval::EvaluationCandidate> drain(eval::EvaluationScheduler& scheduler, std::size_t count) {
+    std::vector<eval::EvaluationCandidate> candidates;
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+    while (candidates.size() < count && std::chrono::steady_clock::now() < deadline) {
+        if (auto candidate = scheduler.poll()) candidates.push_back(std::move(*candidate));
+        else std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    return candidates;
+}
+
+const eval::EvaluationCandidate* find(
+    const std::vector<eval::EvaluationCandidate>& candidates, std::uint64_t node) {
+    const auto found = std::find_if(candidates.begin(), candidates.end(),
+        [node](const auto& candidate) { return candidate.ticket.node.value == node; });
+    return found == candidates.end() ? nullptr : &*found;
+}
+
+} // namespace scheduler_test
+
+void scheduler_runs_interactive_work_before_background_work() {
+    using namespace scheduler_test;
+    eval::EvaluationScheduler scheduler(1U, 8U);
+    std::atomic<bool> started{false};
+    std::atomic<bool> release{false};
+    std::mutex order_mutex;
+    std::vector<std::uint64_t> order;
+    const auto record = [&](std::uint64_t node) {
+        return [&, node] {
+            std::lock_guard lock(order_mutex);
+            order.push_back(node);
+            return output("node-" + std::to_string(node));
+        };
+    };
+    REQUIRE(scheduler.submit(ticket(1U, "gate"), [&] {
+        started.store(true);
+        REQUIRE(wait_for(release));
+        return output("gate");
+    }));
+    REQUIRE(wait_for(started));
+    REQUIRE(scheduler.submit(ticket(2U, "bake-a"), record(2U)));
+    REQUIRE(scheduler.submit(ticket(3U, "edit-a"), record(3U), eval::EvaluationPriority::interactive));
+    REQUIRE(scheduler.submit(ticket(4U, "bake-b"), record(4U), eval::EvaluationPriority::background));
+    REQUIRE(scheduler.submit(ticket(5U, "edit-b"), record(5U), eval::EvaluationPriority::interactive));
+    const auto unknown = scheduler.submit(
+        ticket(6U, "unknown"), record(6U), static_cast<eval::EvaluationPriority>(9U));
+    REQUIRE(!unknown && unknown.error().code == core::ErrorCode::invalid_argument);
+    release.store(true);
+    REQUIRE(drain(scheduler, 5U).size() == 5U);
+    REQUIRE((order == std::vector<std::uint64_t>{3U, 5U, 2U, 4U}));
+    REQUIRE(scheduler.outstanding() == 0U);
+}
+
+void scheduler_cancellation_never_publishes_cancelled_work() {
+    using namespace scheduler_test;
+    eval::EvaluationScheduler scheduler(1U, 8U);
+    std::atomic<bool> started{false};
+    std::atomic<bool> saw_cancellation{false};
+    std::atomic<bool> queued_ran{false};
+    REQUIRE(scheduler.submit_cancellable(ticket(1U, "running"),
+        [&](const eval::EvaluationContext& context) {
+            started.store(true);
+            const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+            while (!context.cancellation_requested() && std::chrono::steady_clock::now() < deadline)
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            saw_cancellation.store(context.cancellation_requested());
+            // A result returned after cancellation must still be withheld.
+            return output("late-output");
+        }));
+    REQUIRE(wait_for(started));
+    REQUIRE(scheduler.submit(ticket(2U, "queued-stale"), [&] {
+        queued_ran.store(true);
+        return output("must-not-run");
+    }));
+    REQUIRE(scheduler.submit(ticket(3U, "queued-current"), [] { return output("current"); }));
+    REQUIRE(scheduler.outstanding() == 3U);
+    const auto cancelled = scheduler.cancel([](const eval::EvaluationTicket& candidate) {
+        return candidate.dependency_digest != "queued-current";
+    });
+    REQUIRE(cancelled == 2U);
+    REQUIRE(scheduler.cancel({}) == 0U);
+    const auto candidates = drain(scheduler, 3U);
+    REQUIRE(candidates.size() == 3U);
+    REQUIRE(saw_cancellation.load());
+    REQUIRE(!queued_ran.load());
+    for (const std::uint64_t node : {1U, 2U}) {
+        const auto* candidate = find(candidates, node);
+        REQUIRE(candidate != nullptr);
+        REQUIRE(candidate->receipt.status == eval::EvaluationStatus::stale);
+        REQUIRE(!candidate->output.has_value() && candidate->receipt.output_digest.empty());
+        REQUIRE(candidate->diagnostic.has_value() &&
+                candidate->diagnostic->code == core::ErrorCode::stale_data);
+        REQUIRE(eval::validate(candidate->receipt));
+    }
+    const auto* current = find(candidates, 3U);
+    REQUIRE(current != nullptr && current->receipt.status == eval::EvaluationStatus::evaluated);
+    REQUIRE(current->output.has_value() && current->output->output_digest == "current");
+    REQUIRE(scheduler.outstanding() == 0U);
+}
+
+namespace scheduler_test {
+
+// Stands in for a fenced GPU submission: wait() blocks until the test lets
+// the "device" finish.
+struct FakeDeviceSubmission {
+    std::atomic<bool>* waiting = nullptr;
+    std::atomic<bool>* finish = nullptr;
+    bool device_lost = false;
+    std::string product;
+    [[nodiscard]] core::Result<void> wait() {
+        if (waiting != nullptr) waiting->store(true);
+        if (finish != nullptr && !wait_for(*finish))
+            return core::Result<void>::failure(core::Diagnostic(core::ErrorCode::invalid_state, "fence timed out"));
+        if (device_lost)
+            return core::Result<void>::failure(core::Diagnostic(core::ErrorCode::invalid_state, "device lost"));
+        return core::Result<void>::success();
+    }
+};
+
+} // namespace scheduler_test
+
+void device_submission_jobs_wait_off_thread_and_honor_cancellation() {
+    using namespace scheduler_test;
+    static_assert(eval::WaitableDeviceSubmission<FakeDeviceSubmission>);
+    eval::EvaluationScheduler scheduler(1U, 8U);
+    std::atomic<int> submissions{0};
+    std::atomic<int> collections{0};
+    const auto device_job = [&](std::atomic<bool>* waiting, std::atomic<bool>* finish, bool lost) {
+        return eval::make_device_submission_evaluation(
+            [&, waiting, finish, lost](const eval::EvaluationContext&) {
+                ++submissions;
+                return core::Result<FakeDeviceSubmission>::success(
+                    FakeDeviceSubmission{waiting, finish, lost, "readback"});
+            },
+            [&](FakeDeviceSubmission& submission, const eval::EvaluationContext&) {
+                ++collections;
+                return output(submission.product);
+            });
+    };
+
+    // Completes normally: submit, wait on the worker, collect.
+    REQUIRE(scheduler.submit_cancellable(ticket(1U, "normal"), device_job(nullptr, nullptr, false),
+                                         eval::EvaluationPriority::interactive));
+    auto first = drain(scheduler, 1U);
+    REQUIRE(first.size() == 1U && first.front().receipt.status == eval::EvaluationStatus::evaluated);
+    REQUIRE(first.front().output->output_digest == "readback");
+
+    // Device loss is a failed candidate, never a product.
+    REQUIRE(scheduler.submit_cancellable(ticket(2U, "lost"), device_job(nullptr, nullptr, true)));
+    auto lost = drain(scheduler, 1U);
+    REQUIRE(lost.size() == 1U && lost.front().receipt.status == eval::EvaluationStatus::failed);
+    REQUIRE(!lost.front().output.has_value() && lost.front().diagnostic.has_value());
+
+    // Cancelled while the device works: the wait still completes, but the
+    // product is not collected or published.
+    std::atomic<bool> waiting{false};
+    std::atomic<bool> finish{false};
+    REQUIRE(scheduler.submit_cancellable(ticket(3U, "in-flight"), device_job(&waiting, &finish, false)));
+    REQUIRE(wait_for(waiting));
+    // Queued behind it, so it is cancelled before it is ever submitted.
+    REQUIRE(scheduler.submit_cancellable(ticket(4U, "queued"), device_job(nullptr, nullptr, false)));
+    REQUIRE(scheduler.cancel([](const eval::EvaluationTicket&) { return true; }) == 2U);
+    finish.store(true);
+    const auto cancelled = drain(scheduler, 2U);
+    REQUIRE(cancelled.size() == 2U);
+    for (const auto& candidate : cancelled) {
+        REQUIRE(candidate.receipt.status == eval::EvaluationStatus::stale);
+        REQUIRE(!candidate.output.has_value());
+    }
+    REQUIRE(submissions.load() == 3);
+    REQUIRE(collections.load() == 1);
     REQUIRE(scheduler.outstanding() == 0U);
 }
 
@@ -531,6 +733,9 @@ int main() {
         cache_and_publication_gate_reject_stale_worker_results();
         scheduler_is_bounded_and_only_returns_candidates();
         scheduler_shutdown_rejects_new_work_and_preserves_failure_receipts();
+        scheduler_runs_interactive_work_before_background_work();
+        scheduler_cancellation_never_publishes_cancelled_work();
+        device_submission_jobs_wait_off_thread_and_honor_cancellation();
         corner_attributes_interpolate_and_discrete_layers_invalidate();
         weighted_attribute_transfer_uses_geometry_weights_and_explicit_invalidation();
         stable_ids_derive_created_and_deleted_provenance();

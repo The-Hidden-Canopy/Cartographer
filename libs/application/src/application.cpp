@@ -2587,6 +2587,16 @@ core::Result<void> ApplicationSession::submit_sculpt_preview(
     if (next_sculpt_job_ == std::numeric_limits<std::uint64_t>::max())
         return core::Result<void>::failure(core::Diagnostic(core::ErrorCode::invalid_state,
             "background sculpt evaluation job identifiers are exhausted"));
+    // Any other evaluation of this mesh describes inputs the project no longer
+    // holds; stop it so the current one is not queued behind it.
+    std::vector<std::uint64_t> superseded;
+    for (const auto& [id, job] : sculpt_jobs_)
+        if (job.mesh_asset == mesh_asset) superseded.push_back(id);
+    if (!superseded.empty()) {
+        static_cast<void>(sculpt_scheduler_->cancel([&superseded](const eval::EvaluationTicket& ticket) {
+            return std::find(superseded.begin(), superseded.end(), ticket.node.value) != superseded.end();
+        }));
+    }
     const auto job_id = ++next_sculpt_job_;
     auto product = std::make_shared<SculptPreviewProduct>();
     eval::EvaluationTicket ticket{
@@ -2595,10 +2605,14 @@ core::Result<void> ApplicationSession::submit_sculpt_preview(
         source_revision,
         stack.digest.hex()};
     auto output_digest = "sculpt-preview:" + ticket.dependency_digest;
-    auto submitted = sculpt_scheduler_->submit(std::move(ticket),
+    // A preview someone is looking at outranks background baking.
+    auto submitted = sculpt_scheduler_->submit_cancellable(std::move(ticket),
         [provider = sculpt_preview_provider_, mesh = source, bytes = stack.bytes,
-         product, output_digest = std::move(output_digest)]()
+         product, output_digest = std::move(output_digest)](const eval::EvaluationContext& context)
             -> core::Result<eval::EvaluationCacheValue> {
+            if (context.cancellation_requested())
+                return core::Result<eval::EvaluationCacheValue>::failure(core::Diagnostic(
+                    core::ErrorCode::stale_data, "superseded sculpt preview"));
             auto decoded = production::SculptStack::deserialize(bytes);
             if (!decoded)
                 return core::Result<eval::EvaluationCacheValue>::failure(decoded.error());
@@ -2608,7 +2622,8 @@ core::Result<void> ApplicationSession::submit_sculpt_preview(
             product->mesh = std::move(evaluated.value());
             return core::Result<eval::EvaluationCacheValue>::success(
                 eval::EvaluationCacheValue{output_digest});
-        });
+        },
+        eval::EvaluationPriority::interactive);
     if (!submitted) return submitted;
     sculpt_jobs_.emplace(job_id, SculptPreviewJob{
         mesh_asset, project_generation_, &source, source_revision, stack.digest,

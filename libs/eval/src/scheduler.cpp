@@ -35,6 +35,17 @@ EvaluationCandidate failed_candidate(
     return candidate;
 }
 
+core::Diagnostic cancelled_diagnostic() {
+    return core::Diagnostic(
+        core::ErrorCode::stale_data, "evaluation was cancelled and its result is not published");
+}
+
+EvaluationCandidate cancelled_candidate(EvaluationTicket ticket) {
+    auto candidate = failed_candidate(std::move(ticket), cancelled_diagnostic());
+    candidate.receipt.status = EvaluationStatus::stale;
+    return candidate;
+}
+
 } // namespace
 
 EvaluationScheduler::EvaluationScheduler(
@@ -60,9 +71,30 @@ EvaluationScheduler::~EvaluationScheduler() {
 
 core::Result<void> EvaluationScheduler::submit(
     EvaluationTicket ticket,
-    EvaluationFunction evaluate) {
-    if (auto result = validate(ticket); !result) return result;
+    EvaluationFunction evaluate,
+    EvaluationPriority priority) {
     if (!evaluate) return invalid("evaluation scheduler requires an evaluator");
+    return enqueue(
+        std::move(ticket),
+        [evaluate = std::move(evaluate)](const EvaluationContext&) { return evaluate(); },
+        priority);
+}
+
+core::Result<void> EvaluationScheduler::submit_cancellable(
+    EvaluationTicket ticket,
+    CancellableEvaluationFunction evaluate,
+    EvaluationPriority priority) {
+    if (!evaluate) return invalid("evaluation scheduler requires an evaluator");
+    return enqueue(std::move(ticket), std::move(evaluate), priority);
+}
+
+core::Result<void> EvaluationScheduler::enqueue(
+    EvaluationTicket ticket,
+    CancellableEvaluationFunction evaluate,
+    EvaluationPriority priority) {
+    if (auto result = validate(ticket); !result) return result;
+    if (priority != EvaluationPriority::interactive && priority != EvaluationPriority::background)
+        return invalid("evaluation scheduler priority is unknown");
 
     {
         std::lock_guard lock(mutex_);
@@ -74,11 +106,36 @@ core::Result<void> EvaluationScheduler::submit(
                 core::ErrorCode::invalid_state,
                 "evaluation scheduler outstanding-job limit is full"));
         }
-        jobs_.push_back(Job{std::move(ticket), std::move(evaluate)});
+        auto& queue = priority == EvaluationPriority::interactive ? interactive_jobs_ : background_jobs_;
+        queue.push_back(Job{std::move(ticket), std::move(evaluate),
+                            std::make_shared<std::atomic<bool>>(false)});
         ++outstanding_;
     }
     work_available_.notify_one();
     return core::Result<void>::success();
+}
+
+std::size_t EvaluationScheduler::cancel(const EvaluationTicketPredicate& matches) {
+    if (!matches) return 0U;
+    std::size_t cancelled = 0U;
+    std::lock_guard lock(mutex_);
+    for (auto* queue : {&interactive_jobs_, &background_jobs_}) {
+        for (auto job = queue->begin(); job != queue->end();) {
+            if (!matches(job->ticket)) {
+                ++job;
+                continue;
+            }
+            completed_.push_back(cancelled_candidate(std::move(job->ticket)));
+            job = queue->erase(job);
+            ++cancelled;
+        }
+    }
+    for (auto& running : running_) {
+        if (running.cancelled->load(std::memory_order_relaxed) || !matches(running.ticket)) continue;
+        running.cancelled->store(true, std::memory_order_release);
+        ++cancelled;
+    }
+    return cancelled;
 }
 
 std::optional<EvaluationCandidate> EvaluationScheduler::poll() {
@@ -111,12 +168,14 @@ void EvaluationScheduler::worker(std::stop_token stop_token) {
         {
             std::unique_lock lock(mutex_);
             work_available_.wait(lock, stop_token, [this] {
-                return stopping_ || !jobs_.empty();
+                return stopping_ || !interactive_jobs_.empty() || !background_jobs_.empty();
             });
-            if (jobs_.empty() && (stopping_ || stop_token.stop_requested())) return;
-            if (jobs_.empty()) continue;
-            job = std::move(jobs_.front());
-            jobs_.pop_front();
+            auto* queue = !interactive_jobs_.empty() ? &interactive_jobs_ : &background_jobs_;
+            if (queue->empty() && (stopping_ || stop_token.stop_requested())) return;
+            if (queue->empty()) continue;
+            job = std::move(queue->front());
+            queue->pop_front();
+            running_.push_back(Running{job.ticket, job.cancelled});
         }
 
         EvaluationCandidate candidate;
@@ -126,7 +185,7 @@ void EvaluationScheduler::worker(std::stop_token stop_token) {
         candidate.receipt.parameter_revision = job.ticket.parameter_revision;
         candidate.receipt.dependency_digest = job.ticket.dependency_digest;
         try {
-            auto output = job.evaluate();
+            auto output = job.evaluate(EvaluationContext(job.cancelled));
             if (!output) {
                 candidate.receipt.status = EvaluationStatus::failed;
                 candidate.diagnostic = output.error();
@@ -143,13 +202,13 @@ void EvaluationScheduler::worker(std::stop_token stop_token) {
             }
         } catch (const std::exception& error) {
             candidate = failed_candidate(
-                std::move(job.ticket),
+                job.ticket,
                 core::Diagnostic(
                     core::ErrorCode::invalid_state,
                     std::string("evaluation worker threw: ") + error.what()));
         } catch (...) {
             candidate = failed_candidate(
-                std::move(job.ticket),
+                job.ticket,
                 core::Diagnostic(
                     core::ErrorCode::invalid_state,
                     "evaluation worker threw an unknown exception"));
@@ -157,6 +216,13 @@ void EvaluationScheduler::worker(std::stop_token stop_token) {
 
         {
             std::lock_guard lock(mutex_);
+            const auto running = std::find_if(running_.begin(), running_.end(),
+                [&](const Running& entry) { return entry.cancelled == job.cancelled; });
+            if (running != running_.end()) running_.erase(running);
+            // Cancellation is decided under the lock, so a job cancelled
+            // before this point never publishes its output.
+            if (job.cancelled->load(std::memory_order_acquire))
+                candidate = cancelled_candidate(std::move(job.ticket));
             completed_.push_back(std::move(candidate));
         }
     }

@@ -304,6 +304,7 @@ the [work queue](CARTOGRAPHER_WORK_QUEUE.local.md) for their historical evidence
 - [x] stable-ID topology provenance adapter with revision-bound receipt mapping and explicit created/deleted mappings
 - [x] workflow benchmark ledger with honest per-domain closure status
 - [x] bounded worker-backed evaluation scheduler with unpublished candidate receipts
+- [x] scheduler priorities, cancellation and device-submission jobs; background sculpt preview evaluation
 - [x] vendor-neutral web geometry C1-C5 slice: deterministic leaf clustering, root hierarchy, revision-bound FaceId provenance, bounded runtime-page payloads, package reader/writer, and structural corruption tests
 - [x] web geometry evaluation-graph publication and downstream-closed incremental invalidation with cluster/page dirty identities
 - [x] web geometry read-only cluster diagnostics snapshots with explicit grouping-only warnings and package-bound conservative error receipts for editor/problem consumers
