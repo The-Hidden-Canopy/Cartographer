@@ -2,6 +2,8 @@ add_library(carto_procedural STATIC
     src/asset.cpp
     src/generator.cpp
     src/recipe.cpp
+    src/surface.cpp
+    src/surface_asset.cpp
 )
 
 target_include_directories(carto_procedural
