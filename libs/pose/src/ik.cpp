@@ -264,7 +264,11 @@ core::Result<IkChainResult> solve_two_bone(
     solved.emplace(request.root, root_local.value());
     solved.emplace(request.mid, mid_local.value());
     solved.emplace(request.effector, effector_local.value());
-    auto final_fk = evaluate_fk(graph, solved);
+    // Compose over the base locals so posed ancestors (a lowered pelvis, a
+    // moved root) stay in effect when the residual is measured.
+    LocalPose composed = base_locals;
+    for (const auto& [joint, local] : solved) composed[joint] = local;
+    auto final_fk = evaluate_fk(graph, composed);
     if (!final_fk) return core::Result<IkChainResult>::failure(final_fk.error());
     const double residual =
         (final_fk.value().world.at(request.effector).translation - request.target).length();

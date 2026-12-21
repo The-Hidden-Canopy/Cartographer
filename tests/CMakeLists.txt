@@ -2307,6 +2307,13 @@ target_link_libraries(cartographer_pose_tests PRIVATE carto_pose)
 carto_target(cartographer_pose_tests)
 add_test(NAME cartographer_pose_tests COMMAND cartographer_pose_tests)
 
+add_executable(cartographer_terrain_contact_tests
+    terrain_contact_tests.cpp
+)
+target_link_libraries(cartographer_terrain_contact_tests PRIVATE carto_pose)
+carto_target(cartographer_terrain_contact_tests)
+add_test(NAME cartographer_terrain_contact_tests COMMAND cartographer_terrain_contact_tests)
+
 add_executable(cartographer_constraint_arbitration_safety_tests constraint_arbitration_safety_tests.cpp)
 target_link_libraries(cartographer_constraint_arbitration_safety_tests PRIVATE carto_pose)
 carto_target(cartographer_constraint_arbitration_safety_tests)

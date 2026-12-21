@@ -11,6 +11,8 @@ add_library(carto_pose STATIC
     src/ik_fk_mode_key_record.cpp
     src/pose_library.cpp
     src/rotation.cpp
+    src/terrain_contact.cpp
+    src/terrain_contact_plan.cpp
 )
 
 target_include_directories(carto_pose
