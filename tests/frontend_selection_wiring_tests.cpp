@@ -4,6 +4,9 @@
 #    pragma clang diagnostic push
 #    pragma clang diagnostic ignored "-Wkeyword-macro"
 #endif
+// libstdc++ declares private members in <sstream>; include it before the
+// access override so its declarations keep their original access.
+#include <sstream>
 #define private public
 #include "application_access.hpp"
 #undef private
