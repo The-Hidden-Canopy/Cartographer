@@ -120,6 +120,11 @@ struct SceneRenderMaterialBinding {
 };
 
 enum class SceneBaseSpecularModel : std::uint32_t { legacy, correlated_smith_direct };
+// Indirect lighting. `legacy` keeps scalar ambient occlusion and single-scatter
+// split-sum reflection. `vanta_photoreal` uses the terms VANTA's mesh shader
+// applies: colored multi-bounce ambient occlusion, multiple-scattering GGX
+// energy compensation, horizon-clamped reflection and specular occlusion.
+enum class SceneIndirectLightingModel : std::uint32_t { legacy, vanta_photoreal };
 
 // D3D12 scene-only material compilation keeps the exact authored source digest
 // while placing supported shared UV scale/offset in scene root constants. The
@@ -296,6 +301,8 @@ struct SceneRenderRequest {
     // Explicit model selection, never inferred from extension presence. Applies
     // to all base lobes including isotropic zero; direct lighting only.
     SceneBaseSpecularModel base_specular_model = SceneBaseSpecularModel::legacy;
+    // Explicit selection; the default leaves existing renders unchanged.
+    SceneIndirectLightingModel indirect_lighting_model = SceneIndirectLightingModel::legacy;
 
 
     // Bounded synchronous direct-light rendering with optional diffuse SH and

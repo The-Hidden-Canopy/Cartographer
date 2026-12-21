@@ -730,6 +730,17 @@ void project_graph_anisotropy_requires_source_bound_tangents() {
     const auto environment_refusal = with_environment.validate();
     require(!environment_refusal && environment_refusal.error().code == core::ErrorCode::unsupported,
         "explicit correlated-Smith direct mode retains its environment boundary");
+    auto vanta_indirect = valid;
+    vanta_indirect.indirect_lighting_model = d3d12::SceneIndirectLightingModel::vanta_photoreal;
+    const auto legacy_identity = valid.digest();
+    const auto vanta_identity = vanta_indirect.digest();
+    require(legacy_identity && vanta_identity &&
+            !(legacy_identity.value() == vanta_identity.value()),
+        "the VANTA indirect lighting model is part of the render identity");
+    vanta_indirect.indirect_lighting_model = static_cast<d3d12::SceneIndirectLightingModel>(7U);
+    const auto unknown_indirect = vanta_indirect.validate();
+    require(!unknown_indirect && unknown_indirect.error().code == core::ErrorCode::validation_failed,
+        "unknown indirect lighting models are refused");
     auto with_normal = valid;
     with_normal.objects.front().materials.front().current_material.definition.normal.asset = 99U;
     rebind(with_normal.objects.front());

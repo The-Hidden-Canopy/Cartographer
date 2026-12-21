@@ -648,6 +648,9 @@ assets::Sha256Digest request_digest(const SceneRenderRequest& request) {
     constexpr std::string_view algorithm = kSceneRenderAlgorithm;
     std::vector<std::uint8_t> data(algorithm.begin(), algorithm.end());
     append_u64(data, static_cast<std::uint64_t>(request.base_specular_model));
+    // Appended only when selected, so legacy render identities stay unchanged.
+    if (request.indirect_lighting_model != SceneIndirectLightingModel::legacy)
+        append_u64(data, 0x100U + static_cast<std::uint64_t>(request.indirect_lighting_model));
     append_u64(data, request.source_revision.value()); append_digest(data, request.source_digest);
     append_u64(data, request.width); append_u64(data, request.height);
     append_u64(data, static_cast<std::uint64_t>(request.antialiasing));
@@ -1495,6 +1498,9 @@ Result<void> SceneRenderRequest::validate() const {
     if (base_specular_model != SceneBaseSpecularModel::legacy &&
         base_specular_model != SceneBaseSpecularModel::correlated_smith_direct)
         return Result<void>::failure(invalid("unknown scene base specular model"));
+    if (indirect_lighting_model != SceneIndirectLightingModel::legacy &&
+        indirect_lighting_model != SceneIndirectLightingModel::vanta_photoreal)
+        return Result<void>::failure(invalid("unknown scene indirect lighting model"));
     if (base_specular_model == SceneBaseSpecularModel::correlated_smith_direct && environment)
         return Result<void>::failure({core::ErrorCode::unsupported,
             "correlated-Smith base specular supports analytic direct lights only"});
@@ -2188,6 +2194,12 @@ Result<SceneRenderImage> render_scene_impl(
             ? "One authored spotlight uses the scene shadow map; other local lights remain unshadowed; inverse-square intensity uses a 1 cm floor, quartic range fade, and uncalibrated linear units"
             : "Point/spot lights are unshadowed; inverse-square intensity uses a 1 cm floor, quartic range fade, and uncalibrated linear units");
     }
+    if (request.indirect_lighting_model == SceneIndirectLightingModel::vanta_photoreal) {
+        result.limitations.push_back(
+            "VANTA indirect lighting: colored multi-bounce AO, multiscatter GGX split-sum, "
+            "horizon-clamped reflection and specular occlusion; contact-hardening shadows are "
+            "not ported and visual parity with VANTA is not yet accepted");
+    }
     if (request.base_specular_model == SceneBaseSpecularModel::correlated_smith_direct) {
         result.limitations.push_back(
             "Explicit correlated-Smith direct base-specular model applies at zero strength too; "
@@ -2271,6 +2283,9 @@ Result<SceneRenderImage> render_scene_impl(
         }
         if (i < 2U && use_sheen_ibl) {
             shader_sources[i].insert(0U, "#define CARTO_SHEEN_IBL 1\n");
+        }
+        if (i < 2U && request.indirect_lighting_model == SceneIndirectLightingModel::vanta_photoreal) {
+            shader_sources[i].insert(0U, "#define CARTO_VANTA_INDIRECT 1\n");
         }
         const auto* source_bytes = reinterpret_cast<const std::uint8_t*>(
             shader_sources[i].data());

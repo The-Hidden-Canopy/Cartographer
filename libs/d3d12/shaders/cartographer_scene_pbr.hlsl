@@ -557,6 +557,47 @@ float3 transport_anisotropy_tangent(float3 geometric_normal, float3 tangent,
         dot(shading_normal, rotated_tangent), fallback);
 }
 
+#if CARTO_VANTA_INDIRECT
+// Indirect-lighting terms shared with VANTA's mesh_standard.frag so authored
+// materials keep the same semantics in both renderers.
+// Colored multi-bounce ambient occlusion (Jimenez et al. 2016): bright
+// albedos recover the light that bounces inside occluded creases.
+float3 multi_bounce_ao(float ao, float3 albedo)
+{
+    const float clamped_ao = saturate(ao);
+    const float3 a = 2.0404 * albedo - 0.3324;
+    const float3 b = -4.7951 * albedo + 0.6417;
+    const float3 c = 2.7552 * albedo + 0.6903;
+    return saturate(max(clamped_ao.xxx, ((clamped_ao * a + b) * clamped_ao + c) * clamped_ao));
+}
+
+// Split-sum specular with multiple-scattering energy compensation
+// (Fdez-Aguera 2019), so rough metals do not lose energy.
+float3 multiscatter_split_sum(float3 f0, float2 brdf)
+{
+    const float3 single_scatter = f0 * brdf.x + brdf.y;
+    const float ess = clamp(brdf.x + brdf.y, 1.0e-4, 1.0);
+    const float ems = 1.0 - ess;
+    const float3 f_avg = f0 + (1.0 - f0) / 21.0;
+    const float3 f_ms = (ems * f_avg * single_scatter) / max(1.0 - f_avg * ems, 1.0e-4);
+    return single_scatter + f_ms;
+}
+
+// Removes environment reflection that would come from below the geometric
+// surface, which normal maps otherwise leak as bright rims.
+float reflection_horizon(float3 reflected_direction, float3 geometric_normal)
+{
+    const float horizon = saturate(1.0 + dot(reflected_direction, geometric_normal));
+    return horizon * horizon;
+}
+
+// Specular occlusion from ambient occlusion (Lagarde and de Rousiers 2014).
+float specular_occlusion(float n_dot_v, float ao, float roughness)
+{
+    return saturate(pow(n_dot_v + ao, exp2(-16.0 * roughness - 1.0)) - 1.0 + ao);
+}
+#endif
+
 float4 PSMain(VertexOutput input) : SV_TARGET
 {
     const float2 receiver_gradient = shadow_receiver_gradient(input.light_position);
@@ -822,10 +863,15 @@ float4 PSMain(VertexOutput input) : SV_TARGET
     }
     const bool has_diffuse_irradiance =
         scene_environment.Load(int3(0, 0, 0)).a > 0.5;
+#if CARTO_VANTA_INDIRECT
+    const float3 diffuse_occlusion = multi_bounce_ao(occlusion, base_color);
+#else
+    const float3 diffuse_occlusion = occlusion.xxx;
+#endif
     float3 ambient = has_diffuse_irradiance
         ? evaluate_diffuse_irradiance_over_pi(normal) * base_color * diffuse_weight *
-            (base_attenuation * occlusion)
-        : base_color * (0.03 * occlusion);
+            (base_attenuation * diffuse_occlusion)
+        : base_color * (0.03 * diffuse_occlusion);
     uint environment_width = 0U;
     uint environment_height = 0U;
     uint environment_mip_levels = 0U;
@@ -852,9 +898,14 @@ float4 PSMain(VertexOutput input) : SV_TARGET
 #endif
         {
             const float2 specular_brdf = sample_split_sum_brdf(n_dot_v, roughness);
+#if CARTO_VANTA_INDIRECT
+            const float3 specular_response = multiscatter_split_sum(f0, specular_brdf);
+#else
+            const float3 specular_response = f0 * specular_brdf.x + specular_brdf.y;
+#endif
             environment_specular = sample_specular_environment(
                 reflected_direction, roughness, environment_mip_levels) *
-                (f0 * specular_brdf.x + specular_brdf.y) * base_attenuation;
+                specular_response * base_attenuation;
 #if CARTO_SIGNED_ANISOTROPIC_IBL
             [branch]
             if (anisotropy != 0.0)
@@ -881,6 +932,10 @@ float4 PSMain(VertexOutput input) : SV_TARGET
                 sheen_reflection * base_color * (sheen_weight * base_attenuation);
         }
 #endif
+#if CARTO_VANTA_INDIRECT
+        environment_specular *= reflection_horizon(reflected_direction, geometric_normal) *
+            specular_occlusion(n_dot_v, occlusion, roughness);
+#endif
         if (clearcoat > 0.0)
         {
             const float2 clearcoat_brdf =
@@ -888,6 +943,9 @@ float4 PSMain(VertexOutput input) : SV_TARGET
             environment_clearcoat = sample_specular_environment(
                 reflected_direction, coat_roughness, environment_mip_levels) *
                 (clearcoat * (0.04 * clearcoat_brdf.x + clearcoat_brdf.y));
+#if CARTO_VANTA_INDIRECT
+            environment_clearcoat *= reflection_horizon(reflected_direction, geometric_normal);
+#endif
         }
     }
     const float4 sampled_emissive = emissive_texture.Sample(emissive_sampler,
