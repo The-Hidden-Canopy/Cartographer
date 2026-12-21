@@ -298,6 +298,17 @@ carto_target(cartographer_production_authoring_tests)
 add_test(NAME cartographer_production_authoring_tests
     COMMAND cartographer_production_authoring_tests)
 
+add_executable(cartographer_drape_contract_tests
+    drape_contract_tests.cpp
+)
+target_link_libraries(cartographer_drape_contract_tests
+    PRIVATE
+        carto_production_authoring
+)
+carto_target(cartographer_drape_contract_tests)
+add_test(NAME cartographer_drape_contract_tests
+    COMMAND cartographer_drape_contract_tests)
+
 add_executable(cartographer_engineering_tests
     engineering_tests.cpp
 )

@@ -1,5 +1,7 @@
 add_library(carto_production_authoring STATIC
     src/authoring.cpp
+    src/drape.cpp
+    src/drape_problem.cpp
 )
 
 target_include_directories(carto_production_authoring
