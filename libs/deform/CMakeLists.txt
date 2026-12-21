@@ -1,5 +1,6 @@
 add_library(carto_deform STATIC
     src/affine.cpp
+    src/anatomical.cpp
     src/corrective.cpp
     src/delta_smooth.cpp
     src/dual_quaternion.cpp

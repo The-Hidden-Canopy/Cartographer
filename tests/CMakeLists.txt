@@ -2319,6 +2319,13 @@ target_link_libraries(cartographer_deform_tests PRIVATE carto_deform)
 carto_target(cartographer_deform_tests)
 add_test(NAME cartographer_deform_tests COMMAND cartographer_deform_tests)
 
+add_executable(cartographer_anatomical_contract_tests
+    anatomical_contract_tests.cpp
+)
+target_link_libraries(cartographer_anatomical_contract_tests PRIVATE carto_deform)
+carto_target(cartographer_anatomical_contract_tests)
+add_test(NAME cartographer_anatomical_contract_tests COMMAND cartographer_anatomical_contract_tests)
+
 add_executable(cartographer_face_tests
     face_tests.cpp
 )
