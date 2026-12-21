@@ -60,6 +60,13 @@ struct AuthoringView {
                                                     std::uint32_t height) const;
 };
 
+// Lighting model for the native authoring viewport. `standard` is the
+// existing model. `vanta_photoreal` applies VANTA's indirect terms (colored
+// multi-bounce AO, multiscatter split-sum, horizon-clamped reflection and
+// specular occlusion) and its contact-hardening shadow filter. Only the native
+// D3D12 viewport implements it; the CPU reference renderer stays `standard`.
+enum class AuthoringLightingModel : std::uint32_t { standard, vanta_photoreal };
+
 struct AuthoringViewportRequest {
     std::uint32_t width = 0U;
     std::uint32_t height = 0U;
@@ -100,6 +107,7 @@ struct AuthoringViewportRequest {
     // Midpoint quadrature per axis for rectangular lights: 1, 2 or 4.
     // The default evaluates sixteen samples per visible area light.
     std::uint32_t area_light_samples_per_axis = 4;
+    AuthoringLightingModel lighting_model = AuthoringLightingModel::standard;
     // Disposable native history quality. The stateless CPU renderer remains a
     // current-frame oracle; AuthoringTemporalHistory is its explicit companion.
     struct Temporal {

@@ -162,6 +162,9 @@ render_reference(const project::ProjectDocument &document, const AuthoringViewpo
     if (request.area_light_samples_per_axis != 1 && request.area_light_samples_per_axis != 2 &&
         request.area_light_samples_per_axis != 4)
         return Result::failure(invalid("area light samples per axis must be 1, 2, or 4"));
+    if (request.lighting_model != AuthoringLightingModel::standard &&
+        request.lighting_model != AuthoringLightingModel::vanta_photoreal)
+        return Result::failure(invalid("authoring lighting model is not supported"));
     constexpr std::uint64_t max_pixels = kAuthoringCpuMaxPixels;
     constexpr std::uint64_t max_visits = 16'777'216U;
     const std::uint64_t count = std::uint64_t(request.width) * request.height;

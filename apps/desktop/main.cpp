@@ -4048,6 +4048,8 @@ struct DesktopState final : carto::studio::StudioHost {
     int material_viewport_tone = 0;
     int material_viewport_scale = 0;
     int material_area_light_quality = 0;
+    // 0 standard, 1 VANTA photoreal (production::AuthoringLightingModel).
+    int material_lighting_model = 0;
     int material_environment_quality = 0;
     bool material_viewport_screen_refraction = true;
     std::string material_viewport_key;
@@ -17730,6 +17732,10 @@ struct DesktopState final : carto::studio::StudioHost {
                 ImGui::Combo("Render scale", &material_viewport_scale, "200% (fine detail)\0 100%\0 50%\0 25%\0");
                 ImGui::SetNextItemWidth(120.0F);
                 ImGui::Combo("Area light samples", &material_area_light_quality, "16 samples\0 4 samples\0 1 sample\0");
+                ImGui::SetNextItemWidth(120.0F);
+                ImGui::Combo("Lighting", &material_lighting_model, "Standard\0 VANTA photoreal\0");
+                if (ImGui::IsItemHovered())
+                    ImGui::SetTooltip("VANTA photoreal adds colored multi-bounce occlusion, multiple-scattering reflection, specular occlusion and contact-hardening shadows. GPU viewport only; the CPU reference stays standard.");
                 ImGui::Checkbox("Scene refraction", &material_viewport_screen_refraction);
                 if (ImGui::IsItemHovered())
                     ImGui::SetTooltip("Uses a bounded opaque-scene snapshot on the GPU. Misses and budget limits use the environment; layered glass is approximate.");
@@ -18152,6 +18158,11 @@ struct DesktopState final : carto::studio::StudioHost {
             carto::production::AuthoringViewportRequest request;
             constexpr std::uint32_t area_samples[]{4U, 2U, 1U};
             request.area_light_samples_per_axis = area_samples[std::clamp(material_area_light_quality, 0, 2)];
+            if (material_lighting_model == 1) {
+                request.lighting_model = carto::production::AuthoringLightingModel::vanta_photoreal;
+                // VANTA's contact-hardening filter needs a radius above one texel.
+                request.shadows.radius = 2;
+            }
             if (material_environment_quality > 0) {
                 constexpr carto::production::EnvironmentLightingQuality quality[] = {
                     carto::production::EnvironmentLightingQuality::standard,
@@ -18228,6 +18239,7 @@ struct DesktopState final : carto::studio::StudioHost {
             key << ':' << request.exposure_ev << ':' << static_cast<int>(request.tone_mode)
                 << ':' << request.camera.value_or(carto::scene::ObjectId{}).value
                 << ':' << material_viewport_authored_camera << ':' << request.area_light_samples_per_axis
+                << ':' << static_cast<int>(request.lighting_model)
                 << ':' << material_environment_quality
                 << ':' << request.refraction.enabled;
 #if defined(CARTO_DESKTOP_ASYNC_READBACK) || defined(CARTO_DESKTOP_RESIDENT_WORKER)

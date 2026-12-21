@@ -963,9 +963,13 @@ struct AuthoringViewport::Impl {
         }
         // The shadow shader consumes only matrix rows 0..2. The surface
         // shader reads the primary light direction from the next texel.
+        // w selects the lighting model (1 = VANTA photoreal); surfaces read it,
+        // the shadow pass does not.
         words[3] = {narrow(scene.light.direction_to_light.x),
                     narrow(scene.light.direction_to_light.y),
-                    narrow(scene.light.direction_to_light.z), 0.F};
+                    narrow(scene.light.direction_to_light.z),
+                    request.lighting_model == production::AuthoringLightingModel::vanta_photoreal
+                        ? 1.F : 0.F};
         words[4] = {narrow(scene.light.radiance.x), narrow(scene.light.radiance.y),
                     narrow(scene.light.radiance.z), 1};
         words[5] = {shadow_enabled ? 1.F : 0.F, float(extent), narrow(request.shadows.depth_bias),
@@ -999,6 +1003,7 @@ struct AuthoringViewport::Impl {
             words[base+5] = {narrow(light.inner_cosine), narrow(light.weight), float(light.samples_per_axis), 0};
         }
         auto shadow_words = words;
+        shadow_words[3][3] = 0;
         shadow_words[4] = {};
         shadow_words[5][2] = shadow_words[5][3] = 0;
         shadow_words[7] = {};
@@ -2197,6 +2202,9 @@ core::Result<AuthoringGpuFrame> AuthoringViewport::render_impl(
         if (request.area_light_samples_per_axis != 1 && request.area_light_samples_per_axis != 2 &&
             request.area_light_samples_per_axis != 4)
             throw std::runtime_error("area light samples per axis must be 1, 2, or 4");
+        if (request.lighting_model != production::AuthoringLightingModel::standard &&
+            request.lighting_model != production::AuthoringLightingModel::vanta_photoreal)
+            throw std::runtime_error("authoring lighting model is not supported");
         if (!production::valid_authoring_native_extent(request.width, request.height))
             throw std::runtime_error("GPU viewport extent/display budget invalid");
         if(request.temporal.enabled) {

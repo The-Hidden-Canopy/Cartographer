@@ -123,7 +123,9 @@ enum class SceneBaseSpecularModel : std::uint32_t { legacy, correlated_smith_dir
 // Indirect lighting. `legacy` keeps scalar ambient occlusion and single-scatter
 // split-sum reflection. `vanta_photoreal` uses the terms VANTA's mesh shader
 // applies: colored multi-bounce ambient occlusion, multiple-scattering GGX
-// energy compensation, horizon-clamped reflection and specular occlusion.
+// energy compensation, horizon-clamped reflection and specular occlusion, and
+// VANTA's contact-hardening shadow filter (blocker search, then a filter width
+// that grows with the receiver-to-blocker gap).
 enum class SceneIndirectLightingModel : std::uint32_t { legacy, vanta_photoreal };
 
 // D3D12 scene-only material compilation keeps the exact authored source digest

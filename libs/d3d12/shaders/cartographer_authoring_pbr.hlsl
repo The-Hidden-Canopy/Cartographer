@@ -66,6 +66,51 @@ Texture2D<float4> refraction_color : register(t9);
 Texture2D<float> refraction_depth : register(t10);
 #endif
 float4 light_word(uint x) { return authoring_lighting.Load(int3(x,0,0)); }
+// Word 3 w selects VANTA's photoreal lighting model (AuthoringLightingModel).
+bool vanta_lighting() { return light_word(3).w==1; }
+// VANTA contact-hardening filter: a 3x3 blocker search at the PCF radius sets
+// the filter width from the receiver-to-blocker gap, so contact shadows stay
+// sharp and soften with distance. Radius 1 is VANTA's 4x4 tent. Returns -1
+// for invalid map depth, as shadow_visibility does.
+float vanta_shadow_tap(int2 tap,int2 size,float2 uv,float receiver,float2 gradient,float bias,
+    inout bool invalid_depth) {
+    tap=clamp(tap,int2(0,0),size-1);
+    float depth=authoring_shadow.Load(int3(tap,0));
+    if(!isfinite(depth) || depth<0 || depth>1) { invalid_depth=true; return 1; }
+    float r=receiver+dot(gradient,(float2(tap)+.5)/float2(size)-uv);
+    return (r<0 || r>1 || r-bias<=depth)?1:0;
+}
+float vanta_shadow_visibility(float2 uv,float receiver,float2 gradient,float bias,int radius,int2 size) {
+    bool invalid_depth=false;
+    float2 texel=uv*float2(size)-.5,f=frac(texel);
+    float lit=0;
+    if(radius==1) {
+        float wx[4]={1-f.x,1,1,f.x},wy[4]={1-f.y,1,1,f.y};
+        [unroll] for(int y=0;y<4;++y) [unroll] for(int x=0;x<4;++x)
+            lit+=vanta_shadow_tap(int2(floor(texel))+int2(x-1,y-1),size,uv,receiver,gradient,bias,
+                invalid_depth)*wx[x]*wy[y];
+        return invalid_depth ? -1 : lit/9;
+    }
+    float softness=float(radius),blockers=0,count=0;
+    [unroll] for(int by=-1;by<=1;++by) [unroll] for(int bx=-1;bx<=1;++bx) {
+        int2 tap=clamp(int2(round(texel+float2(bx,by)*softness)),int2(0,0),size-1);
+        float depth=authoring_shadow.Load(int3(tap,0));
+        if(!isfinite(depth) || depth<0 || depth>1) return -1;
+        float r=receiver+dot(gradient,(float2(tap)+.5)/float2(size)-uv)-bias;
+        if(depth<r) { blockers+=depth; ++count; }
+    }
+    if(count==0) return 1;
+    float gap=max(receiver-bias-blockers/count,0);
+    float width=clamp(softness*clamp(gap*18,.25,1),.45,softness);
+    [unroll] for(int y=-1;y<=1;++y) [unroll] for(int x=-1;x<=1;++x) {
+        float2 tap=texel+float2(x,y)*width;int2 base=int2(floor(tap));float2 w=frac(tap);
+        lit+=vanta_shadow_tap(base,size,uv,receiver,gradient,bias,invalid_depth)*(1-w.x)*(1-w.y)+
+             vanta_shadow_tap(base+int2(1,0),size,uv,receiver,gradient,bias,invalid_depth)*w.x*(1-w.y)+
+             vanta_shadow_tap(base+int2(0,1),size,uv,receiver,gradient,bias,invalid_depth)*(1-w.x)*w.y+
+             vanta_shadow_tap(base+int2(1,1),size,uv,receiver,gradient,bias,invalid_depth)*w.x*w.y;
+    }
+    return invalid_depth ? -1 : lit/9;
+}
 float shadow_visibility(float3 world,float3 normal,float3 light) {
     float4 settings=light_word(5);
     if(settings.x==0) return 1;
@@ -82,6 +127,8 @@ float shadow_visibility(float3 world,float3 normal,float3 light) {
     float2 gradient=abs(plane.z)>1e-5 ? float2(plane.x,-plane.y)/plane.z*light_word(6).y : 0;
     float bias=settings.z+settings.w*(1-saturate(abs(dot(normal,light))));
     int radius=int(light_word(6).x);float visible=0,taps=0;
+    if(radius>0 && vanta_lighting())
+        return vanta_shadow_visibility(uv,q.z,gradient,bias,radius,int2(width,height));
     [loop] for(int y=-radius;y<=radius;++y) [loop] for(int x=-radius;x<=radius;++x) {
         int2 tap=clamp(center+int2(x,y),int2(0,0),int2(width-1,height-1));
         float depth=authoring_shadow.Load(int3(tap,0));
@@ -661,7 +708,7 @@ float4 PSMain(VertexOutput input, uint primitive : SV_PrimitiveID,
     const float environment_ao=1;
 #endif
     hdr+=environment_evaluate(normal,specular_normal,coat_normal,view,base_color*(1.0-transmission),f0,roughness,metallic,clearcoat,
-        clearcoat_roughness,environment_ao,light_word(7));
+        clearcoat_roughness,environment_ao,light_word(7),geometric_normal,vanta_lighting());
 #ifdef CARTO_AUTHORING_SURFACE
     if(transmission>0) {
         // Glass preview: use the refracted environment, or an admitted opaque

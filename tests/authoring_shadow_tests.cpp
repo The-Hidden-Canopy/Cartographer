@@ -42,6 +42,10 @@ void sampling_contract() {
     r.shadows.slope_bias = -1;
     check(!production::render_authoring_viewport(f.document, r),
           "invalid shadow bias fails before rendering");
+    r.shadows.slope_bias = 0.001;
+    r.lighting_model = static_cast<production::AuthoringLightingModel>(7U);
+    check(!production::render_authoring_viewport(f.document, r),
+          "unknown lighting model fails before rendering");
 }
 void scene_contract() {
     auto f = shadow_fixture();
@@ -50,6 +54,11 @@ void scene_contract() {
     auto unlit = r;
     unlit.shadows.enabled = false;
     const auto direct = take(production::render_authoring_viewport(f.document, unlit));
+    auto vanta = r;
+    vanta.lighting_model = production::AuthoringLightingModel::vanta_photoreal;
+    check(take(production::render_authoring_viewport(f.document, vanta)).display_rgba8 ==
+              shadowed.display_rgba8,
+          "the CPU reference renderer keeps the standard model for VANTA requests");
     unsigned dark = 0, lit = 0;
     for (std::size_t p = 0; p < direct.objects.size(); ++p) {
         check(direct.objects[p] == shadowed.objects[p] && direct.depth[p] == shadowed.depth[p],

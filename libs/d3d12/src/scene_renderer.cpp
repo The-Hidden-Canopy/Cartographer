@@ -2196,9 +2196,10 @@ Result<SceneRenderImage> render_scene_impl(
     }
     if (request.indirect_lighting_model == SceneIndirectLightingModel::vanta_photoreal) {
         result.limitations.push_back(
-            "VANTA indirect lighting: colored multi-bounce AO, multiscatter GGX split-sum, "
-            "horizon-clamped reflection and specular occlusion; contact-hardening shadows are "
-            "not ported and visual parity with VANTA is not yet accepted");
+            "VANTA lighting: colored multi-bounce AO, multiscatter GGX split-sum, "
+            "horizon-clamped reflection, specular occlusion and contact-hardening shadow "
+            "filtering at a fixed 2-texel softness; screen-space contact shadows are not "
+            "ported and visual parity with VANTA is not yet accepted");
     }
     if (request.base_specular_model == SceneBaseSpecularModel::correlated_smith_direct) {
         result.limitations.push_back(

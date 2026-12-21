@@ -163,7 +163,7 @@ int main(int argc, char** argv) {
             "[--exposure EV] [--light dx dy dz r g b] "
             "[--camera-up ux uy uz] [--vertical-fov radians] [--clip-range near far] "
             "[--gpu-timing] "
-            "[--antialias fxaa|none] "
+            "[--antialias fxaa|none] [--lighting legacy|vanta] "
             "[--graph-parameter graph-id name scalar|color|normal values...] "
             "[--graph-surface-input graph-id input-name scalar|color|normal values...] "
             "[--texture id exact-current-source-mip-artifact] [--hdr-emissive id linear-float.pfm] [--hdr-base-color id linear-float.pfm] [--diffuse-irradiance-sh file] "
@@ -182,6 +182,8 @@ int main(int argc, char** argv) {
         std::optional<scene::ObjectId> authored_camera_object;
         d3d12::SceneRenderAntialiasing antialiasing =
             d3d12::SceneRenderAntialiasing::fxaa;
+        d3d12::SceneIndirectLightingModel lighting_model =
+            d3d12::SceneIndirectLightingModel::legacy;
         render::PbrLight light{{0.3, 0.7, 1.0}, {3.0, 3.0, 3.0}};
         std::uint32_t width = 0U, height = 0U; bool has_camera = false;
         bool has_camera_up = false;
@@ -324,6 +326,13 @@ int main(int argc, char** argv) {
                 if (value == "fxaa") antialiasing = d3d12::SceneRenderAntialiasing::fxaa;
                 else if (value == "none") antialiasing = d3d12::SceneRenderAntialiasing::none;
                 else throw std::runtime_error("--antialias must be fxaa or none");
+            }
+            else if (option == "--lighting") {
+                const auto value = next();
+                if (value == "legacy") lighting_model = d3d12::SceneIndirectLightingModel::legacy;
+                else if (value == "vanta")
+                    lighting_model = d3d12::SceneIndirectLightingModel::vanta_photoreal;
+                else throw std::runtime_error("--lighting must be legacy or vanta");
             }
             else if (option == "--light") { light.direction_to_light = vector(); light.radiance = vector(); }
             else if (option == "--texture") {
@@ -479,6 +488,7 @@ int main(int argc, char** argv) {
             identity, document, camera, width, height, std::move(textures), light,
             std::move(graph_inputs)));
         request.antialiasing = antialiasing;
+        request.indirect_lighting_model = lighting_model;
         if (environment_sh_path.has_value())
             request.environment = take(d3d12::load_scene_render_environment_sh(*environment_sh_path));
         else if (environment_image_path.has_value())

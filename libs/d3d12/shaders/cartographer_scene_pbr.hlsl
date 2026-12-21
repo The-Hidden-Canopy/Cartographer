@@ -183,6 +183,77 @@ float3 fresnel_schlick(float cos_theta, float3 f0)
     return f0 + (1.0 - f0) * pow(1.0 - cos_theta, 5.0);
 }
 
+#if CARTO_VANTA_INDIRECT
+// Contact-hardening shadow filter from VANTA's mesh_standard.frag: a 3x3
+// blocker search sets the filter width from the receiver-to-blocker gap, so
+// shadows are sharp where an object touches the receiver and soften with
+// distance. Nine bilinear taps then filter at that width. The softness is
+// VANTA's PCF radius in shadow-map texels. Edge taps outside the map are lit.
+static const float kVantaShadowSoftness = 2.0;
+
+float vanta_shadow_lit(int2 pixel, int2 dimensions, float2 uv, float receiver,
+    float2 receiver_gradient)
+{
+    if (pixel.x < 0 || pixel.y < 0 || pixel.x >= dimensions.x || pixel.y >= dimensions.y)
+        return 1.0;
+    const float stored = shadow_depth_texture.Load(int3(pixel, 0)).r;
+    const float2 sample_uv = (float2(pixel) + 0.5) / float2(dimensions);
+    return receiver + dot(receiver_gradient, sample_uv - uv) <= stored ? 1.0 : 0.0;
+}
+
+float vanta_contact_hardening_shadow(float2 uv, float receiver, float2 receiver_gradient,
+    int2 dimensions)
+{
+    const float2 texel = uv * float2(dimensions) - 0.5;
+    float blocker_sum = 0.0;
+    float blocker_count = 0.0;
+    [unroll]
+    for (int by = -1; by <= 1; ++by)
+    {
+        [unroll]
+        for (int bx = -1; bx <= 1; ++bx)
+        {
+            const int2 pixel = int2(round(texel + float2(bx, by) * kVantaShadowSoftness));
+            if (pixel.x < 0 || pixel.y < 0 || pixel.x >= dimensions.x || pixel.y >= dimensions.y)
+                continue;
+            const float stored = shadow_depth_texture.Load(int3(pixel, 0)).r;
+            const float2 sample_uv = (float2(pixel) + 0.5) / float2(dimensions);
+            if (stored < receiver + dot(receiver_gradient, sample_uv - uv))
+            {
+                blocker_sum += stored;
+                blocker_count += 1.0;
+            }
+        }
+    }
+    if (blocker_count == 0.0)
+        return 1.0;
+    const float receiver_gap = max(receiver - blocker_sum / blocker_count, 0.0);
+    const float radius = clamp(kVantaShadowSoftness * clamp(receiver_gap * 18.0, 0.25, 1.0),
+        0.45, kVantaShadowSoftness);
+    float lit = 0.0;
+    [unroll]
+    for (int y = -1; y <= 1; ++y)
+    {
+        [unroll]
+        for (int x = -1; x <= 1; ++x)
+        {
+            const float2 tap = texel + float2(x, y) * radius;
+            const int2 base = int2(floor(tap));
+            const float2 f = frac(tap);
+            lit += vanta_shadow_lit(base, dimensions, uv, receiver, receiver_gradient) *
+                    (1.0 - f.x) * (1.0 - f.y) +
+                vanta_shadow_lit(base + int2(1, 0), dimensions, uv, receiver, receiver_gradient) *
+                    f.x * (1.0 - f.y) +
+                vanta_shadow_lit(base + int2(0, 1), dimensions, uv, receiver, receiver_gradient) *
+                    (1.0 - f.x) * f.y +
+                vanta_shadow_lit(base + int2(1, 1), dimensions, uv, receiver, receiver_gradient) *
+                    f.x * f.y;
+        }
+    }
+    return lit / 9.0;
+}
+#endif
+
 // Compute outside light/visibility branches so pixel-quad derivatives remain
 // defined. Depth is compared on the receiver plane at each PCF sample center,
 // not at the center receiver depth for all nine taps.
@@ -223,8 +294,11 @@ float shadow_visibility(float4 light_position, float3 normal, float3 light_direc
         return 1.0;
     const float2 uv = float2(projected.x * 0.5 + 0.5, 0.5 - projected.y * 0.5);
     const int2 dimensions = int2(width, height);
-    const int2 center = int2(uv * float2(width, height));
     const float bias = max(0.0005, 0.0015 * (1.0 - saturate(dot(normal, light_direction))));
+#if CARTO_VANTA_INDIRECT
+    return vanta_contact_hardening_shadow(uv, projected.z - bias, receiver_gradient, dimensions);
+#else
+    const int2 center = int2(uv * float2(width, height));
     float visibility = 0.0;
     [unroll]
     for (int y = -1; y <= 1; ++y)
@@ -245,6 +319,7 @@ float shadow_visibility(float4 light_position, float3 normal, float3 light_direc
         }
     }
     return visibility / 9.0;
+#endif
 }
 
 float3 evaluate_diffuse_irradiance_over_pi(float3 normal)
