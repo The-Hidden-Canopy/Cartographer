@@ -15,10 +15,26 @@
 
 namespace carto::production {
 
-inline constexpr std::uint32_t kProductionRecipeVersion = 1U;
+// Version 2 names artifact kinds by their stable text name. Version 1 stored
+// the enum's integer value, and two trees wrote incompatible orders for the
+// cloth kinds under that same version number (see RecipeV1KindOrder).
+inline constexpr std::uint32_t kProductionRecipeVersion = 2U;
+inline constexpr std::uint32_t kProductionRecipeLegacyVersion = 1U;
 inline constexpr std::size_t kMaxProductionRecipeBytes = 4U * 1024U * 1024U;
 inline constexpr std::size_t kMaxRecipeProductRequests = 256U;
 inline constexpr std::size_t kMaxRecipeSources = 4'096U;
+
+// The integer order a version-1 recipe was written with. Version-1 bytes do
+// not record it, so the caller must state it from provenance.
+//
+// public_v1: the public order (6 = cloth-rest-pose, 7 = cloth-simulation).
+//   ProductionRecipe::deserialize assumes this order for version-1 input.
+// pre_consolidation: the earlier companion-tree order (6 = cloth-simulation,
+//   7 = cloth-rest-pose, 8 = a kind this tree does not define, refused).
+enum class RecipeV1KindOrder : std::uint8_t {
+    public_v1,
+    pre_consolidation,
+};
 
 // One demanded product family inside a recipe. The algorithm and settings
 // digest name the exact derivation; the representation kind optionally
@@ -65,8 +81,14 @@ public:
 
     [[nodiscard]] core::Result<void> validate() const;
     [[nodiscard]] std::string serialize() const;
+    // Reads version 2, and version 1 in the public_v1 order.
     [[nodiscard]] static core::Result<ProductionRecipe> deserialize(
         std::string_view text);
+    // Explicit, provenance-aware reading of version-1 bytes. Only version-1
+    // input is accepted; the result re-serializes as the current version.
+    [[nodiscard]] static core::Result<ProductionRecipe> migrate_v1(
+        std::string_view text,
+        RecipeV1KindOrder order);
     [[nodiscard]] core::Result<assets::Sha256Digest> canonical_digest() const;
 };
 

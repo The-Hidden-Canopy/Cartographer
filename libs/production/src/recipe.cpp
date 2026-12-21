@@ -4,6 +4,7 @@
 #include <charconv>
 #include <iomanip>
 #include <limits>
+#include <optional>
 #include <set>
 #include <sstream>
 #include <span>
@@ -76,6 +77,44 @@ bool valid_execution_form(ExecutionForm form) {
         return true;
     }
     return false;
+}
+
+constexpr ArtifactKind kAllArtifactKinds[] = {
+    ArtifactKind::render_mesh,
+    ArtifactKind::material_package,
+    ArtifactKind::residency_page,
+    ArtifactKind::publication_package,
+    ArtifactKind::evidence_bundle,
+    ArtifactKind::baked_texture,
+    ArtifactKind::cloth_rest_pose,
+    ArtifactKind::cloth_simulation,
+};
+
+std::optional<ArtifactKind> artifact_kind_from_recipe_name(std::string_view name) {
+    for (const auto kind : kAllArtifactKinds) {
+        if (name == artifact_kind_name(kind)) return kind;
+    }
+    return std::nullopt;
+}
+
+// Maps a version-1 integer to a kind under the stated order. Values below 6
+// were never reordered. Anything else is refused rather than guessed.
+std::optional<ArtifactKind> artifact_kind_from_v1(unsigned value, RecipeV1KindOrder order) {
+    if (value < 6U) {
+        const auto kind = static_cast<ArtifactKind>(value);
+        return valid_artifact_kind(kind) ? std::optional<ArtifactKind>{kind} : std::nullopt;
+    }
+    switch (order) {
+    case RecipeV1KindOrder::public_v1:
+        if (value == 6U) return ArtifactKind::cloth_rest_pose;
+        if (value == 7U) return ArtifactKind::cloth_simulation;
+        return std::nullopt;
+    case RecipeV1KindOrder::pre_consolidation:
+        if (value == 6U) return ArtifactKind::cloth_simulation;
+        if (value == 7U) return ArtifactKind::cloth_rest_pose;
+        return std::nullopt;
+    }
+    return std::nullopt;
 }
 
 template <typename T>
@@ -227,7 +266,7 @@ std::string ProductionRecipe::serialize() const {
     }
     output << "PRODUCTS " << products.size() << '\n';
     for (const auto& product : products) {
-        output << "PRODUCT " << static_cast<unsigned>(product.kind) << ' '
+        output << "PRODUCT " << artifact_kind_name(product.kind) << ' '
                << (product.required ? 1U : 0U) << ' ' << std::quoted(product.algorithm)
                << ' ' << product.settings_digest.hex() << ' '
                << std::quoted(product.representation_kind) << '\n';
@@ -236,8 +275,15 @@ std::string ProductionRecipe::serialize() const {
     return output.str();
 }
 
-core::Result<ProductionRecipe> ProductionRecipe::deserialize(std::string_view text) {
-    if (text.size() > kMaxSerializedBytes) {
+namespace {
+
+enum class RecipeReadMode { current, migrate_v1 };
+
+core::Result<ProductionRecipe> read_recipe(
+    std::string_view text,
+    RecipeReadMode mode,
+    RecipeV1KindOrder v1_order) {
+    if (text.size() > ProductionRecipe::kMaxSerializedBytes) {
         return core::Result<ProductionRecipe>::failure(validation(
             "production recipe exceeds its serialized size limit"));
     }
@@ -247,11 +293,19 @@ core::Result<ProductionRecipe> ProductionRecipe::deserialize(std::string_view te
         return core::Result<ProductionRecipe>::failure(validation(
             "production recipe header is invalid"));
     }
-    if (version != kSchemaVersion) {
+    if (mode == RecipeReadMode::migrate_v1) {
+        if (version != kProductionRecipeLegacyVersion) {
+            return core::Result<ProductionRecipe>::failure(core::Diagnostic(
+                core::ErrorCode::version_mismatch,
+                "only version-1 production recipes can be migrated"));
+        }
+    } else if (version != kProductionRecipeVersion &&
+        version != kProductionRecipeLegacyVersion) {
         return core::Result<ProductionRecipe>::failure(core::Diagnostic(
             core::ErrorCode::version_mismatch,
             "production recipe schema version is unsupported"));
     }
+    const bool named_kinds = version == kProductionRecipeVersion;
 
     ProductionRecipe recipe;
     std::uint64_t revision = 0U;
@@ -316,7 +370,7 @@ core::Result<ProductionRecipe> ProductionRecipe::deserialize(std::string_view te
     }
 
     std::size_t count = 0U;
-    if (!require_token(input, "SOURCES") || !read_count(input, kMaxSources, count)) {
+    if (!require_token(input, "SOURCES") || !read_count(input, ProductionRecipe::kMaxSources, count)) {
         return core::Result<ProductionRecipe>::failure(validation(
             "production recipe source count is invalid"));
     }
@@ -337,16 +391,26 @@ core::Result<ProductionRecipe> ProductionRecipe::deserialize(std::string_view te
         recipe.sources.push_back(std::move(source));
     }
 
-    if (!require_token(input, "PRODUCTS") || !read_count(input, kMaxProducts, count)) {
+    if (!require_token(input, "PRODUCTS") || !read_count(input, ProductionRecipe::kMaxProducts, count)) {
         return core::Result<ProductionRecipe>::failure(validation(
             "production recipe product count is invalid"));
     }
     recipe.products.reserve(count);
     for (std::size_t index = 0U; index < count; ++index) {
         RecipeProductRequest product;
-        unsigned kind = 0U;
-        if (!require_token(input, "PRODUCT") ||
-            !read_unsigned(input, kind) ||
+        std::optional<ArtifactKind> kind;
+        if (require_token(input, "PRODUCT")) {
+            if (named_kinds) {
+                std::string name;
+                if (input >> name) kind = artifact_kind_from_recipe_name(name);
+            } else {
+                unsigned encoded = 0U;
+                if (read_unsigned(input, encoded)) {
+                    kind = artifact_kind_from_v1(encoded, v1_order);
+                }
+            }
+        }
+        if (!kind.has_value() ||
             !read_bool(input, product.required) ||
             !(input >> std::quoted(product.algorithm))) {
             return core::Result<ProductionRecipe>::failure(validation(
@@ -358,7 +422,7 @@ core::Result<ProductionRecipe> ProductionRecipe::deserialize(std::string_view te
             return core::Result<ProductionRecipe>::failure(validation(
                 "production recipe product representation is invalid"));
         }
-        product.kind = static_cast<ArtifactKind>(kind);
+        product.kind = *kind;
         product.settings_digest = settings.value();
         recipe.products.push_back(std::move(product));
     }
@@ -371,10 +435,36 @@ core::Result<ProductionRecipe> ProductionRecipe::deserialize(std::string_view te
         return core::Result<ProductionRecipe>::failure(validation(
             "production recipe contains trailing data"));
     }
+    if (mode == RecipeReadMode::migrate_v1 &&
+        v1_order == RecipeV1KindOrder::pre_consolidation) {
+        // Products sort by kind name. Swapping the two cloth kinds can change
+        // that order, so a migrated product list is re-sorted before validation.
+        std::sort(recipe.products.begin(), recipe.products.end(),
+            [](const RecipeProductRequest& left, const RecipeProductRequest& right) {
+                return left.canonical() < right.canonical();
+            });
+    }
     if (auto result = recipe.validate(); !result) {
         return core::Result<ProductionRecipe>::failure(result.error());
     }
     return core::Result<ProductionRecipe>::success(std::move(recipe));
+}
+
+} // namespace
+
+core::Result<ProductionRecipe> ProductionRecipe::deserialize(std::string_view text) {
+    return read_recipe(text, RecipeReadMode::current, RecipeV1KindOrder::public_v1);
+}
+
+core::Result<ProductionRecipe> ProductionRecipe::migrate_v1(
+    std::string_view text,
+    RecipeV1KindOrder order) {
+    if (order != RecipeV1KindOrder::public_v1 &&
+        order != RecipeV1KindOrder::pre_consolidation) {
+        return core::Result<ProductionRecipe>::failure(invalid(
+            "production recipe migration order is invalid"));
+    }
+    return read_recipe(text, RecipeReadMode::migrate_v1, order);
 }
 
 core::Result<assets::Sha256Digest> ProductionRecipe::canonical_digest() const {

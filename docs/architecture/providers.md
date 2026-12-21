@@ -49,11 +49,21 @@ requested stack; providers remain responsible for validating their inputs.
 ## Cloth artifact compatibility
 
 The production receipt API distinguishes `cloth-simulation` from a derived
-`cloth-rest-pose` artifact. Recipe version 1 encodes artifact kinds as
-integers: public recipes use 6 for a cloth rest pose and 7 for a cloth
-simulation. Some pre-consolidation recipes used those two values in the
-opposite order under the same version number. Their bytes are ambiguous without
-provenance; do not open them as current recipes without an explicit,
-source-aware migration. The current reader does not perform that migration.
+`cloth-rest-pose` artifact. Recipe version 2 writes each artifact kind by name
+(`PRODUCT cloth-rest-pose ...`), so kind identity no longer depends on enum
+order, and the reader refuses names it does not know.
+
+Recipe version 1 encoded artifact kinds as integers: public recipes use 6 for a
+cloth rest pose and 7 for a cloth simulation. Some pre-consolidation recipes
+used those two values in the opposite order under the same version number, and
+also used 8 for a kind the public build does not define. Their bytes are ambiguous without
+provenance. `ProductionRecipe::deserialize` still opens version 1 text, but
+always in the public order. A caller that knows a version 1 recipe came from a
+pre-consolidation build must open it with
+`ProductionRecipe::migrate_v1(text, RecipeV1KindOrder::pre_consolidation)`,
+which swaps the two cloth kinds, re-sorts the products and validates the
+result. Value 8 is refused in both orders because the public build has no
+matching kind. Saving either result writes version 2. Recipe digests, and
+therefore cook keys, change with the version 2 encoding.
 This API alone does not imply that a cloth solver or editor integration is
 available in the public build.

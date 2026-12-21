@@ -254,7 +254,7 @@ void hostile_recipes_fail_closed() {
     const std::string encoded = recipe.serialize();
 
     std::string future = encoded;
-    future.replace(0U, std::string{"CARTOGRAPHER_PRODUCTION_RECIPE 1"}.size(),
+    future.replace(0U, std::string{"CARTOGRAPHER_PRODUCTION_RECIPE 2"}.size(),
         "CARTOGRAPHER_PRODUCTION_RECIPE 99");
     require(!production::ProductionRecipe::deserialize(future),
         "future recipe versions fail precisely");
@@ -302,11 +302,111 @@ void hostile_recipes_fail_closed() {
 
 } // namespace
 
+namespace {
+
+std::string replace_all(std::string text, std::string_view from, std::string_view to) {
+    std::size_t at = 0U;
+    while ((at = text.find(from, at)) != std::string::npos) {
+        text.replace(at, from.size(), to);
+        at += to.size();
+    }
+    return text;
+}
+
+// Rewrites a current recipe as version-1 text, with each kind name replaced by
+// the integer that the given table assigns to it.
+std::string as_version_1(
+    const std::string& current,
+    const std::vector<std::pair<std::string_view, unsigned>>& kinds) {
+    std::string text = current;
+    const std::string header = "CARTOGRAPHER_PRODUCTION_RECIPE 2\n";
+    require(text.rfind(header, 0U) == 0U, "current recipes carry the version-2 header");
+    text.replace(0U, header.size(), "CARTOGRAPHER_PRODUCTION_RECIPE 1\n");
+    for (const auto& [name, value] : kinds) {
+        text = replace_all(std::move(text), "PRODUCT " + std::string(name) + " ",
+            "PRODUCT " + std::to_string(value) + " ");
+    }
+    return text;
+}
+
+const std::vector<std::pair<std::string_view, unsigned>> kPublicV1Kinds = {
+    {"render-mesh", 0U}, {"material-package", 1U}, {"residency-page", 2U},
+    {"publication-package", 3U}, {"evidence-bundle", 4U}, {"baked-texture", 5U},
+    {"cloth-rest-pose", 6U}, {"cloth-simulation", 7U}};
+
+void version_1_recipes_read_and_migrate_explicitly() {
+    const auto profile = make_profile();
+    const auto profile_digest = profile.canonical_digest();
+    require(static_cast<bool>(profile_digest), "fixture profile digest computes");
+    auto recipe = make_recipe(profile_digest.value());
+    recipe.products.push_back(make_request(
+        production::ArtifactKind::cloth_rest_pose, "carto.cloth.rest-pose-bake.v1",
+        "prepared-receipt", false));
+    recipe.products.push_back(make_request(
+        production::ArtifactKind::cloth_simulation, "carto.cloth.cpu.xpbd-reference.v5",
+        "cloth-simulation", false));
+    std::sort(recipe.products.begin(), recipe.products.end(),
+        [](const auto& left, const auto& right) {
+            return left.canonical() < right.canonical();
+        });
+    const std::string current = recipe.serialize();
+    require(current.find("PRODUCT cloth-rest-pose ") != std::string::npos &&
+            current.find("PRODUCT cloth-simulation ") != std::string::npos,
+        "version-2 recipes name artifact kinds instead of numbering them");
+
+    const std::string legacy = as_version_1(current, kPublicV1Kinds);
+    require(legacy.find("PRODUCT 6 ") != std::string::npos &&
+            legacy.find("PRODUCT 7 ") != std::string::npos,
+        "fixture produces public version-1 integers");
+    const auto opened = production::ProductionRecipe::deserialize(legacy);
+    require(opened && opened.value().serialize() == current,
+        "public version-1 recipes still open and re-save as version 2");
+    const auto migrated_public = production::ProductionRecipe::migrate_v1(
+        legacy, production::RecipeV1KindOrder::public_v1);
+    require(migrated_public && migrated_public.value().serialize() == current,
+        "explicit public migration matches the default reader");
+
+    const auto migrated_old = production::ProductionRecipe::migrate_v1(
+        legacy, production::RecipeV1KindOrder::pre_consolidation);
+    require(static_cast<bool>(migrated_old), "pre-consolidation migration succeeds");
+    const auto find_algorithm = [&](production::ArtifactKind kind) {
+        for (const auto& product : migrated_old.value().products) {
+            if (product.kind == kind) return product.algorithm;
+        }
+        return std::string{};
+    };
+    require(find_algorithm(production::ArtifactKind::cloth_simulation) ==
+                "carto.cloth.rest-pose-bake.v1" &&
+            find_algorithm(production::ArtifactKind::cloth_rest_pose) ==
+                "carto.cloth.cpu.xpbd-reference.v5",
+        "pre-consolidation migration swaps the two cloth integers");
+    require(static_cast<bool>(migrated_old.value().canonical_digest()),
+        "a migrated recipe validates after re-sorting its products");
+
+    const std::string unknown_kind = replace_all(legacy, "PRODUCT 6 ", "PRODUCT 8 ");
+    require(!production::ProductionRecipe::deserialize(unknown_kind) &&
+            !production::ProductionRecipe::migrate_v1(
+                unknown_kind, production::RecipeV1KindOrder::pre_consolidation),
+        "version-1 kinds this build cannot name are refused");
+    require(!production::ProductionRecipe::migrate_v1(
+                current, production::RecipeV1KindOrder::public_v1),
+        "only version-1 text can be migrated");
+    require(!production::ProductionRecipe::deserialize(
+                replace_all(current, "PRODUCT cloth-rest-pose ", "PRODUCT 6 ")),
+        "version-2 recipes refuse integer kinds");
+    require(!production::ProductionRecipe::deserialize(
+                replace_all(current, "PRODUCT cloth-rest-pose ", "PRODUCT cloth-future ")),
+        "version-2 recipes refuse unknown kind names");
+}
+
+} // namespace
+
 int main() {
     recipe_round_trips_with_stable_digest();
     expansion_is_deterministic_and_complete();
     unsupported_capabilities_refuse_or_skip();
     hostile_recipes_fail_closed();
+    version_1_recipes_read_and_migrate_explicitly();
     std::cout << "production recipe tests passed\n";
     return EXIT_SUCCESS;
 }
