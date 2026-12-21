@@ -56,6 +56,10 @@ add_executable(cartographer_desktop WIN32
     studio_plugin_geometry_preview.hpp
     studio_sweep_source.hpp
     uv_inspector.hpp
+    engineering_studio.cpp
+    engineering_studio.hpp
+    studio_file_dialog.hpp
+    studio_host.hpp
 )
 
 target_link_libraries(cartographer_desktop
