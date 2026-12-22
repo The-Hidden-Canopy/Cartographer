@@ -261,11 +261,14 @@ cmake --build --preset desktop-render-preview-release --parallel
 
 This requires a Vulkan SDK, D3D12-capable device and an available DXC runtime.
 In the Model workspace, enable **Rendered viewport** to request the material
-preview. The preview is read-only. Turn it off to return to editing after the
-current live canvas is presented; if the project changes during the handoff,
-the desktop asks you to resume explicitly. That interlock avoids applying
-edits against a rendered image whose input
-projection has not been verified. Rendered materials use authored scene
+preview. In object and face selection modes, a click selects from the displayed
+frame's own object and face buffers, admitted only when that frame matches the
+current project revision, view and canvas; otherwise the click is refused with
+the reason. Transform, sculpt and knife tools still need the live canvas: turn
+the preview off to return to them after the current live canvas is presented;
+if the project changes during the handoff, the desktop asks you to resume
+explicitly. That interlock avoids applying edits against a rendered image whose
+input projection has not been verified. Rendered materials use authored scene
 lighting; use **Environment** to import an HDR environment, or add an authored
 directional light, when the scene is unlit. The ordinary
 `desktop-vulkan-release` preset remains unchanged, and building this preset

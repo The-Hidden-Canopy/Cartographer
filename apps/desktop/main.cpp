@@ -51,6 +51,7 @@
 #include "studio_fur_guide_stroke.hpp"
 #include "studio_native_chrome.hpp"
 #include "studio_scene_camera.hpp"
+#include "studio_rendered_pick.hpp"
 #include "studio_rendered_preview.hpp"
 #include "studio_style.hpp"
 #include "studio_draft.hpp"
@@ -11543,6 +11544,53 @@ struct DesktopState final : carto::studio::StudioHost {
         skin_weight_message = "Review the sampled weights, then apply the stroke.";
     }
 
+    // Selection inside the rendered viewport reads the displayed image's own
+    // object/face buffers. It is admitted only for the frame the host would
+    // request now (see studio_rendered_pick.hpp); every refusal is reported.
+    bool route_rendered_pointer(const carto::ui::NativePointerEvent& event, bool camera_moving) {
+        if (!material_viewport_enabled || surface != ShellSurface::workspace) return false;
+        const auto selection_operation = carto::ui::selection_operation_for_native_pointer(event);
+        if (!selection_operation.has_value()) return false;
+        const auto snapshot = ui.snapshot();
+        const bool object_or_face = snapshot.selection.mode == carto::editor::SelectionMode::object ||
+            snapshot.selection.mode == carto::editor::SelectionMode::face;
+        carto::studio::RenderedPickInputs inputs;
+        inputs.displayed = material_viewport_displayed;
+        inputs.image_present = material_viewport_image.has_value();
+        inputs.image_generation = material_viewport_generation;
+        inputs.snapshot_generation = snapshot.project_generation;
+        inputs.image_revision = material_viewport_image ? material_viewport_image->source_revision.value() : 0U;
+        inputs.snapshot_revision = snapshot.project_revision.value();
+        inputs.canvas_current = native_viewport_hits.valid &&
+            native_viewport_hits.scene_source == carto::ui::ViewportSceneSource::live_project &&
+            native_viewport_hits.project_generation == snapshot.project_generation &&
+            native_viewport_hits.project_revision == snapshot.project_revision;
+        if (material_viewport_image) {
+            inputs.width = material_viewport_image->width;
+            inputs.height = material_viewport_image->height;
+            inputs.object_count = material_viewport_image->objects.size();
+            inputs.face_count = material_viewport_image->faces.size();
+        }
+        inputs.selection_mode_supported = object_or_face;
+        inputs.camera_moving = camera_moving;
+        const auto pixel = carto::studio::rendered_pick_pixel(event.x, event.y,
+            native_viewport_hits.screen_origin.x, native_viewport_hits.screen_origin.y,
+            native_viewport_hits.extent.x, native_viewport_hits.extent.y, inputs.width, inputs.height);
+        if (!pixel) return false;
+        if (const auto refusal = carto::studio::rendered_pick_refusal(inputs);
+            refusal != carto::studio::RenderedPickRefusal::none) {
+            action_feedback = std::string(carto::studio::rendered_pick_refusal_message(refusal));
+            action_feedback_error = true;
+            return true;
+        }
+        const auto& image = *material_viewport_image;
+        if (!image.objects[*pixel]) return false;
+        if (snapshot.selection.mode == carto::editor::SelectionMode::face)
+            static_cast<void>(dispatch(SelectFaceAction{image.objects[*pixel], image.faces[*pixel], *selection_operation}));
+        else static_cast<void>(dispatch(SelectObjectAction{image.objects[*pixel], *selection_operation}));
+        return true;
+    }
+
     bool route_native_pointer(const carto::ui::NativePointerEvent& event) {
         if (material_viewport_enabled || viewport_edit_paused) return false;
         if (mesh_loop_cut_seed_pick_active) {
@@ -11573,31 +11621,10 @@ struct DesktopState final : carto::studio::StudioHost {
             return true;
         }
 
-        if (!(material_viewport_displayed && material_viewport_authored_camera)) {
-            if (begin_native_condition_gizmo_drag(event, snapshot, point)) return true;
-            if (begin_native_transform_drag(event, snapshot, point)) return true;
-        }
-        if (material_viewport_displayed && material_viewport_generation != snapshot.project_generation) return false;
-        if (material_viewport_displayed && material_viewport_image &&
-            material_viewport_image->source_revision == snapshot.project_revision &&
-            (snapshot.selection.mode == carto::editor::SelectionMode::object ||
-             snapshot.selection.mode == carto::editor::SelectionMode::face)) {
-            const auto& image = *material_viewport_image;
-            if (image.objects.size() != std::uint64_t(image.width)*image.height ||
-                image.faces.size() != image.objects.size()) return false;
-            const auto x = static_cast<std::uint32_t>(std::clamp(
-                (point.x - viewport.Min.x) / native_viewport_hits.extent.x * static_cast<float>(image.width),
-                0.0F, static_cast<float>(image.width - 1U)));
-            const auto y = static_cast<std::uint32_t>(std::clamp(
-                (point.y - viewport.Min.y) / native_viewport_hits.extent.y * static_cast<float>(image.height),
-                0.0F, static_cast<float>(image.height - 1U)));
-            const auto pixel = static_cast<std::size_t>(y) * image.width + x;
-            if (!image.objects[pixel]) return false;
-            if (snapshot.selection.mode == carto::editor::SelectionMode::face)
-                static_cast<void>(dispatch(SelectFaceAction{image.objects[pixel], image.faces[pixel], *selection_operation}));
-            else static_cast<void>(dispatch(SelectObjectAction{image.objects[pixel], *selection_operation}));
-            return true;
-        }
+        // Rendered-viewport selection is routed by route_rendered_pointer; this
+        // path only ever sees the live canvas.
+        if (begin_native_condition_gizmo_drag(event, snapshot, point)) return true;
+        if (begin_native_transform_drag(event, snapshot, point)) return true;
 
         std::optional<carto::ui::ProjectedSurfaceHitResolution> perspective_surface_hit;
         if (perspective_camera_active) {
@@ -16861,7 +16888,8 @@ struct DesktopState final : carto::studio::StudioHost {
             work_surface_camera_panning;
         ImGui::BeginDisabled(gesture_active);
         if (ImGui::Checkbox("Rendered viewport", &material_viewport_enabled)) {
-            // The displayed image cannot be correlated with an input event.
+            // Live-canvas hit caches cannot be correlated with the displayed
+            // image; only selection from the image's own buffers is admitted.
             viewport_edit_paused = true;
             if (material_viewport_enabled) preview_return_gate.cancel();
             else preview_return_gate.request_mode_exit(
@@ -16883,7 +16911,8 @@ struct DesktopState final : carto::studio::StudioHost {
             preview_return_gate.pending();
         if (viewport_edit_paused && !preview_return_gate.pending()) {
             if (material_viewport_enabled) {
-                ImGui::TextUnformatted("Preview only. Turn it off to return to viewport editing.");
+                ImGui::TextUnformatted("Click selects objects or faces in the rendered view. "
+                    "Turn it off for transform, sculpt and knife tools.");
             } else {
                 const bool return_gesture_active = native_transform_drag.has_value() ||
                     native_sculpt_stroke.has_value() || native_knife_stroke.has_value() ||
@@ -42431,8 +42460,20 @@ struct DesktopState final : carto::studio::StudioHost {
         }
 
         // Pan remains available, but editing never uses a cache from a
-        // preview or a transition whose displayed frame is unknown.
+        // preview or a transition whose displayed frame is unknown. In the
+        // rendered viewport, object and face selection reads the displayed
+        // frame's own buffers when that frame is verified current.
         if (material_viewport_enabled || viewport_edit_paused) {
+            if (material_viewport_enabled && hovered && ImGui::IsMouseClicked(ImGuiMouseButton_Left)) {
+                const auto event = make_event(carto::ui::NativePointerButton::primary, modifiers, true);
+                if (!begin_work_surface_camera_pan(event, space_down, io.KeyAlt) &&
+                    !carto::ui::native_pointer_requests_pan(carto::ui::NativePointerButton::primary,
+                        work_surface_pan_tool_active, space_down, io.KeyAlt)) {
+                    const bool camera_moving = work_surface_camera_panning || io.MouseWheel != 0.0F ||
+                        io.MouseWheelH != 0.0F;
+                    static_cast<void>(route_rendered_pointer(event, camera_moving));
+                }
+            }
             native_event_window = nullptr;
             return;
         }

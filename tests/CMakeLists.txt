@@ -1565,6 +1565,14 @@ endif()
 carto_target(cartographer_desktop_file_picker_rules_tests)
 add_test(NAME cartographer_desktop_file_picker_rules_tests COMMAND cartographer_desktop_file_picker_rules_tests)
 
+add_executable(cartographer_desktop_rendered_pick_tests desktop_rendered_pick_tests.cpp)
+target_include_directories(cartographer_desktop_rendered_pick_tests
+    PRIVATE ${PROJECT_SOURCE_DIR}/apps/desktop
+)
+carto_target(cartographer_desktop_rendered_pick_tests)
+add_test(NAME cartographer_desktop_rendered_pick_tests
+    COMMAND cartographer_desktop_rendered_pick_tests)
+
 add_executable(cartographer_desktop_viewshed_tests desktop_viewshed_tests.cpp)
 target_include_directories(cartographer_desktop_viewshed_tests
     PRIVATE ${PROJECT_SOURCE_DIR}/apps/desktop
