@@ -331,6 +331,28 @@ carto_target(cartographer_procedural_surface_tests)
 add_test(NAME cartographer_procedural_surface_tests
     COMMAND cartographer_procedural_surface_tests)
 
+add_executable(cartographer_procedural_inspection_tests
+    procedural_inspection_tests.cpp
+)
+target_link_libraries(cartographer_procedural_inspection_tests
+    PRIVATE
+        carto_procedural
+)
+carto_target(cartographer_procedural_inspection_tests)
+add_test(NAME cartographer_procedural_inspection_tests
+    COMMAND cartographer_procedural_inspection_tests)
+
+add_executable(cartographer_procedural_minimize_tests
+    procedural_minimize_tests.cpp
+)
+target_link_libraries(cartographer_procedural_minimize_tests
+    PRIVATE
+        carto_procedural
+)
+carto_target(cartographer_procedural_minimize_tests)
+add_test(NAME cartographer_procedural_minimize_tests
+    COMMAND cartographer_procedural_minimize_tests)
+
 add_executable(cartographer_engineering_tests
     engineering_tests.cpp
 )
