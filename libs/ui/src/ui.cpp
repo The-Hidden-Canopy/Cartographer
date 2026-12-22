@@ -562,7 +562,8 @@ bool valid(Workspace value) noexcept {
         value == Workspace::condition ||
         value == Workspace::cad || value == Workspace::build ||
         value == Workspace::material || value == Workspace::animate ||
-        value == Workspace::review || value == Workspace::ai;
+        value == Workspace::review || value == Workspace::ai ||
+        value == Workspace::production;
 }
 
 bool valid(Panel value) noexcept {
@@ -579,7 +580,7 @@ bool valid(BottomPanel value) noexcept {
 
 bool valid(ProjectRecordKind value) noexcept {
     return static_cast<int>(value) >= static_cast<int>(ProjectRecordKind::scene_hierarchy) &&
-        static_cast<int>(value) <= static_cast<int>(ProjectRecordKind::source_assets);
+        static_cast<int>(value) <= static_cast<int>(ProjectRecordKind::character_review_gates);
 }
 
 std::vector<WorkspaceDefinition> make_workspace_registry() {
@@ -635,14 +636,20 @@ std::vector<WorkspaceDefinition> make_workspace_registry() {
          BottomPanel::assets, true, {},
          {R::scene_hierarchy, R::mesh_topology, R::surface_attributes, R::source_assets},
          {R::materials}},
-        future(Workspace::animate, "animate", "Animate", timeline_panels, BottomPanel::timeline,
-               "animation tools are not available in this build",
-               {R::scene_hierarchy, R::mesh_topology}, {R::rigs_and_motion, R::garments}),
+        // Character keeps the persisted id "animate". Rig, skin, animate,
+        // face and sim are its tool modes (workspace::CharacterMode).
+        {Workspace::animate, "animate", "Character", timeline_panels, BottomPanel::timeline,
+         true, {}, {R::scene_hierarchy, R::mesh_topology}, {R::rigs_and_motion, R::garments}},
         {Workspace::review, "review", "Review", model_panels, BottomPanel::problems,
          true, {}, {R::scene_hierarchy, R::mesh_topology, R::surface_attributes, R::materials,
-         R::presentation}, {}},
+         R::presentation, R::rigs_and_motion}, {R::character_review_gates}},
         {Workspace::ai, "ai", "AI", graph_panels, BottomPanel::graph, true, {},
          {R::scene_hierarchy, R::mesh_topology, R::materials}, {}},
+        // Production prepares, bakes and publishes derived artifacts from
+        // the project. It changes no project record family.
+        {Workspace::production, "production", "Production", asset_panels, BottomPanel::assets,
+         true, {}, {R::scene_hierarchy, R::mesh_topology, R::surface_attributes, R::materials,
+         R::source_assets}, {}},
     };
 }
 
@@ -924,7 +931,8 @@ core::Result<UiPreferences> parse_preferences(std::string_view text) {
         {"engineering", Workspace::engineering}, {"condition", Workspace::condition},
         {"cad", Workspace::cad},
         {"build", Workspace::build}, {"material", Workspace::material},
-        {"animate", Workspace::animate}, {"review", Workspace::review}, {"ai", Workspace::ai}});
+        {"animate", Workspace::animate}, {"review", Workspace::review}, {"ai", Workspace::ai},
+        {"production", Workspace::production}});
     const auto parsed_density = parse_enum<Density>(density.value(), {
         {"compact", Density::compact}, {"standard", Density::standard}, {"touch", Density::touch}});
     const auto parsed_theme = parse_enum<Theme>(theme.value(), {
@@ -2423,6 +2431,7 @@ const char* workspace_name(Workspace workspace) noexcept {
     case Workspace::animate: return "animate";
     case Workspace::review: return "review";
     case Workspace::ai: return "ai";
+    case Workspace::production: return "production";
     }
     return "unknown";
 }
@@ -2487,6 +2496,20 @@ std::optional<Workspace> workspace_record_writer(ProjectRecordKind kind) {
     return std::nullopt;
 }
 
+Workspace workspace_for_character_mode(workspace::CharacterMode mode) noexcept {
+    switch (mode) {
+    case workspace::CharacterMode::rig:
+    case workspace::CharacterMode::skin:
+    case workspace::CharacterMode::animate:
+    case workspace::CharacterMode::face:
+    case workspace::CharacterMode::sim:
+        return Workspace::animate;
+    case workspace::CharacterMode::review:
+        return Workspace::review;
+    }
+    return Workspace::animate;
+}
+
 const char* project_record_kind_name(ProjectRecordKind kind) noexcept {
     switch (kind) {
     case ProjectRecordKind::scene_hierarchy: return "scene_hierarchy";
@@ -2504,6 +2527,7 @@ const char* project_record_kind_name(ProjectRecordKind kind) noexcept {
     case ProjectRecordKind::rigs_and_motion: return "rigs_and_motion";
     case ProjectRecordKind::aging_layers: return "aging_layers";
     case ProjectRecordKind::source_assets: return "source_assets";
+    case ProjectRecordKind::character_review_gates: return "character_review_gates";
     }
     return "unknown";
 }

@@ -4006,8 +4006,10 @@ void workspace_record_families_have_one_writer() {
     REQUIRE(carto::ui::workspace_record_writer(ProjectRecordKind::materials) == Workspace::material);
     REQUIRE(carto::ui::workspace_record_writer(ProjectRecordKind::connection_graph) == Workspace::engineering);
     REQUIRE(!carto::ui::workspace_record_writer(ProjectRecordKind::scientific_model).has_value());
+    REQUIRE(carto::ui::workspace_record_writer(ProjectRecordKind::rigs_and_motion) == Workspace::animate);
+    REQUIRE(carto::ui::workspace_record_writer(ProjectRecordKind::character_review_gates) == Workspace::review);
     for (const auto& definition : registry) {
-        if (definition.workspace == Workspace::review || definition.workspace == Workspace::ai) {
+        if (definition.workspace == Workspace::ai || definition.workspace == Workspace::production) {
             REQUIRE(definition.writes.empty());
         }
         for (const auto kind : definition.writes) {
@@ -4050,7 +4052,7 @@ void workspace_record_families_have_one_writer() {
 
 void workspace_registry_is_canonical_and_fail_closed() {
     const auto& registry = carto::ui::workspace_registry();
-    REQUIRE(registry.size() == 11U);
+    REQUIRE(registry.size() == 12U);
     std::vector<carto::ui::Workspace> seen;
     for (const auto& definition : registry) {
         REQUIRE(definition.validate());
@@ -4098,6 +4100,38 @@ void workspace_registry_is_canonical_and_fail_closed() {
     const auto review = carto::ui::workspace_definition(
         carto::ui::Workspace::review);
     REQUIRE(review && review.value().available);
+    // The first six studios share one project, undo and viewport as
+    // workspaces: Modeling, Material, Engineering, Production, Sculpting and
+    // Character. Character keeps the persisted id "animate".
+    for (const auto studio : {carto::ui::Workspace::model, carto::ui::Workspace::material,
+                              carto::ui::Workspace::engineering, carto::ui::Workspace::production,
+                              carto::ui::Workspace::sculpt, carto::ui::Workspace::animate}) {
+        const auto definition = carto::ui::workspace_definition(studio);
+        REQUIRE(definition && definition.value().available);
+    }
+    const auto production = carto::ui::workspace_definition(carto::ui::Workspace::production);
+    REQUIRE(production.value().id == "production" && production.value().label == "Production");
+    REQUIRE(production.value().default_bottom_panel == carto::ui::BottomPanel::assets);
+    const auto character = carto::ui::workspace_definition(carto::ui::Workspace::animate);
+    REQUIRE(character.value().id == "animate" && character.value().label == "Character");
+    REQUIRE(character.value().default_bottom_panel == carto::ui::BottomPanel::timeline);
+    REQUIRE(!carto::ui::workspace_definition(carto::ui::Workspace::build).value().available);
+
+    // Character tool modes are not a second workspace list: each belongs to
+    // exactly one registry workspace, and that workspace owns what the mode
+    // writes.
+    using carto::workspace::CharacterMode;
+    for (const auto mode : {CharacterMode::rig, CharacterMode::skin, CharacterMode::animate,
+                            CharacterMode::face, CharacterMode::sim}) {
+        REQUIRE(carto::ui::workspace_for_character_mode(mode) == carto::ui::Workspace::animate);
+    }
+    REQUIRE(carto::ui::workspace_for_character_mode(CharacterMode::review) ==
+            carto::ui::Workspace::review);
+    REQUIRE(carto::ui::workspace_definition(carto::ui::Workspace::animate).value().may_write(
+        carto::ui::ProjectRecordKind::rigs_and_motion));
+    REQUIRE(carto::ui::workspace_definition(carto::ui::Workspace::review).value().may_write(
+        carto::ui::ProjectRecordKind::character_review_gates));
+
     const auto future = carto::ui::workspace_definition(carto::ui::Workspace::cad);
     REQUIRE(future && !future.value().available);
     REQUIRE(!future.value().unavailable_reason.empty());

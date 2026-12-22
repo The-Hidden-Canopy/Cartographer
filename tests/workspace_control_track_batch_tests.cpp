@@ -2,6 +2,7 @@
 // stale revision refusal, referential validation, session binding, and journal
 // verify + replay recovery reaching an identical store digest.
 
+#include "workspace_undo_history.hpp"
 #include <carto/journal/journal.hpp>
 #include <carto/workspace/controller.hpp>
 #include <carto/workspace/proposals.hpp>
@@ -168,7 +169,7 @@ carto::workspace::CharacterSourceBundle make_bundle(carto::character::CharacterI
 
 template <typename Payload>
 carto::workspace::WorkspaceCommand make_command(
-    carto::workspace::WorkspaceDomain domain,
+    carto::workspace::CharacterMode domain,
     carto::character::CharacterId target,
     Payload payload) {
     carto::workspace::WorkspaceCommand command;
@@ -221,7 +222,7 @@ carto::workspace::WorkspaceCommand make_batch(const carto::workspace::CharacterS
         {{1001, 30000U}, 0.25, 0, 0}, true});
     payload.edits.push_back({{9U}, 1U, bundle->control_axis_tracks[1].curve_digest,
         {{1001, 30000U}, -0.0, 0, 0}, true});
-    return make_command(workspace::WorkspaceDomain::animate, carto::character::CharacterId{7U}, payload);
+    return make_command(workspace::CharacterMode::animate, carto::character::CharacterId{7U}, payload);
 }
 
 void batch_key_edits_are_atomic_and_replayable() {
@@ -230,7 +231,7 @@ void batch_key_edits_are_atomic_and_replayable() {
     namespace journal = carto::journal;
     TempDirectory temp;
     const auto path = temp.path() / "track-batch.journal";
-    workspace::WorkspaceController controller(path);
+    UndoableWorkspace controller(path);
     const auto original = track_bundle();
     const character::CharacterId id{7U};
     REQUIRE(controller.store().insert(original));
@@ -256,7 +257,7 @@ void batch_key_edits_are_atomic_and_replayable() {
     workspace::AnimateSetRootMotion legacy;
     legacy.expected_source_revision = carto::core::Revision{0U};
     legacy.policy = character::RootMotionPolicy::authored;
-    const auto legacy_command = make_command(workspace::WorkspaceDomain::animate, id, legacy);
+    const auto legacy_command = make_command(workspace::CharacterMode::animate, id, legacy);
     const auto legacy_text = legacy_command.serialize();
     REQUIRE(legacy_text.find("\"schema\":1") != std::string::npos);
     const auto decoded_legacy = workspace::WorkspaceCommand::deserialize(legacy_text);
@@ -350,7 +351,7 @@ void batch_key_edits_are_atomic_and_replayable() {
     // Another command and its undo leave content unchanged but advance revision;
     // the older batch inverse must remain valid under LIFO history semantics.
     legacy.expected_source_revision = carto::core::Revision{1U};
-    REQUIRE(controller.apply(make_command(workspace::WorkspaceDomain::animate, id, legacy)));
+    REQUIRE(controller.apply(make_command(workspace::CharacterMode::animate, id, legacy)));
     REQUIRE(controller.undo());
     REQUIRE(controller.store().find(id)->serialize() == after_apply);
     REQUIRE(controller.undo());
@@ -358,7 +359,7 @@ void batch_key_edits_are_atomic_and_replayable() {
     REQUIRE(controller.store().revision() == carto::core::Revision{4U});
     const auto entries = controller.journal().read_all();
     REQUIRE(entries && entries.value().size() == 4U && controller.journal().verify());
-    workspace::WorkspaceController recovery(temp.path() / "batch-replay.journal");
+    UndoableWorkspace recovery(temp.path() / "batch-replay.journal");
     REQUIRE(recovery.store().insert(original));
     const auto replay = controller.journal().replay_from(carto::core::Revision{},
         [&](const journal::JournalEntry& entry) {
@@ -395,14 +396,14 @@ void batch_erase_restores_signed_zero_key_bits() {
     const auto original_bits = key_bits(existing);
     REQUIRE(std::signbit(existing.value) && std::signbit(existing.tangent_in) &&
         std::signbit(existing.tangent_out));
-    workspace::WorkspaceController controller(temp.path() / "erase-signed-zero.journal");
+    UndoableWorkspace controller(temp.path() / "erase-signed-zero.journal");
     REQUIRE(controller.store().insert(original));
     workspace::AnimateEditControlTracks payload;
     payload.expected_source_revision = controller.store().revision();
     payload.expected_store_digest = controller.store().canonical_digest().value();
     payload.edits.push_back({original_track.control, original_track.axis,
         original_track.curve_digest, existing, false});
-    const auto command = make_command(workspace::WorkspaceDomain::animate, id, payload);
+    const auto command = make_command(workspace::CharacterMode::animate, id, payload);
     REQUIRE(controller.apply(command));
     REQUIRE(controller.store().find(id)->control_axis_tracks[0].curve.keys.size() == 1U);
     REQUIRE(controller.undo());
@@ -412,7 +413,7 @@ void batch_erase_restores_signed_zero_key_bits() {
         restored->serialize() == original.serialize());
     const auto entries = controller.journal().read_all();
     REQUIRE(entries && entries.value().size() == 2U && controller.journal().verify());
-    workspace::WorkspaceController recovery(temp.path() / "erase-signed-zero-replay.journal");
+    UndoableWorkspace recovery(temp.path() / "erase-signed-zero-replay.journal");
     REQUIRE(recovery.store().insert(original));
     const auto replay = controller.journal().replay_from(carto::core::Revision{},
         [&](const journal::JournalEntry& entry) {

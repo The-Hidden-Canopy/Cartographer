@@ -292,7 +292,7 @@ struct WorkspaceCommand {
     static constexpr std::size_t kMaxControlSetBytes = 128U;
     static constexpr std::size_t kMaxGateIdBytes = 128U;
 
-    WorkspaceDomain domain = WorkspaceDomain::rig;
+    CharacterMode domain = CharacterMode::rig;
     character::CharacterId target_character;
     WorkspaceCommandPayload payload;
 

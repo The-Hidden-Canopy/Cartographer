@@ -153,15 +153,15 @@ core::Result<std::optional<Enum>> nullable_enum_member(
     return core::Result<std::optional<Enum>>::success(value.value());
 }
 
-core::Result<WorkspaceDomain> domain_from(std::string_view name) {
+core::Result<CharacterMode> domain_from(std::string_view name) {
     for (std::uint8_t raw = 0U;
-         raw <= static_cast<std::uint8_t>(WorkspaceDomain::review); ++raw) {
-        const auto domain_value = static_cast<WorkspaceDomain>(raw);
-        if (workspace_domain_name(domain_value) == name) {
-            return core::Result<WorkspaceDomain>::success(domain_value);
+         raw <= static_cast<std::uint8_t>(CharacterMode::review); ++raw) {
+        const auto domain_value = static_cast<CharacterMode>(raw);
+        if (character_mode_name(domain_value) == name) {
+            return core::Result<CharacterMode>::success(domain_value);
         }
     }
-    return core::Result<WorkspaceDomain>::failure(
+    return core::Result<CharacterMode>::failure(
         codec::malformed("workspace domain is unknown"));
 }
 
@@ -178,7 +178,7 @@ core::Result<WorkspaceCommandKind> kind_from(std::string_view name) {
         codec::malformed("workspace command kind is unknown"));
 }
 
-WorkspaceDomain kind_domain(WorkspaceCommandKind kind) noexcept {
+CharacterMode kind_domain(WorkspaceCommandKind kind) noexcept {
     switch (kind) {
     case WorkspaceCommandKind::rig_add_joint:
     case WorkspaceCommandKind::rig_remove_joint:
@@ -188,19 +188,19 @@ WorkspaceDomain kind_domain(WorkspaceCommandKind kind) noexcept {
     case WorkspaceCommandKind::rig_set_control_axes:
     case WorkspaceCommandKind::rig_bind_attachment:
     case WorkspaceCommandKind::rig_unbind_attachment:
-        return WorkspaceDomain::rig;
+        return CharacterMode::rig;
     case WorkspaceCommandKind::skin_paint_stamp:
     case WorkspaceCommandKind::skin_set_weight_lock:
     case WorkspaceCommandKind::skin_rebind_layer:
-        return WorkspaceDomain::skin;
+        return CharacterMode::skin;
     case WorkspaceCommandKind::animate_set_key:
     case WorkspaceCommandKind::animate_remove_key:
     case WorkspaceCommandKind::animate_set_root_motion:
     case WorkspaceCommandKind::animate_edit_control_tracks:
-        return WorkspaceDomain::animate;
+        return CharacterMode::animate;
     case WorkspaceCommandKind::face_add_morph_target:
     case WorkspaceCommandKind::face_remove_morph_target:
-        return WorkspaceDomain::face;
+        return CharacterMode::face;
     case WorkspaceCommandKind::sim_bind_garment:
     case WorkspaceCommandKind::sim_unbind_garment:
     case WorkspaceCommandKind::sim_enqueue_bake:
@@ -208,11 +208,11 @@ WorkspaceDomain kind_domain(WorkspaceCommandKind kind) noexcept {
     case WorkspaceCommandKind::sim_discard_bake:
     case WorkspaceCommandKind::sim_attach_bake_receipt:
     case WorkspaceCommandKind::sim_clear_bake_receipt:
-        return WorkspaceDomain::sim;
+        return CharacterMode::sim;
     case WorkspaceCommandKind::review_record_gate:
-        return WorkspaceDomain::review;
+        return CharacterMode::review;
     }
-    return WorkspaceDomain::rig;
+    return CharacterMode::rig;
 }
 
 // ---- record fragments ----------------------------------------------------
@@ -1568,7 +1568,7 @@ core::Revision WorkspaceCommand::expected_source_revision() const noexcept {
 
 core::Result<void> WorkspaceCommand::validate() const {
     if (static_cast<std::uint8_t>(domain) >
-        static_cast<std::uint8_t>(WorkspaceDomain::review)) {
+        static_cast<std::uint8_t>(CharacterMode::review)) {
         return core::Result<void>::failure(invalid(
             "workspace command domain is unknown"));
     }
@@ -1588,7 +1588,7 @@ std::string WorkspaceCommand::serialize() const {
     codec::ObjectWriter writer;
     writer.add("schema", static_cast<std::uint64_t>(kind() == WorkspaceCommandKind::animate_edit_control_tracks
         ? kTrackCommandSchemaVersion : kCommandSchemaVersion));
-    writer.add("domain", workspace_domain_name(domain));
+    writer.add("domain", character_mode_name(domain));
     writer.add("target_character", target_character.value);
     writer.add("kind", workspace_command_kind_name(kind()));
     writer.add_raw("payload", payload_json(payload));

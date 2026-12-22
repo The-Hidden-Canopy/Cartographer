@@ -35,28 +35,28 @@ core::Result<SelectionKind> selection_kind_from(std::string_view name) {
         "workspace selection kind is unknown"));
 }
 
-core::Result<WorkspaceDomain> domain_from(std::string_view name) {
+core::Result<CharacterMode> domain_from(std::string_view name) {
     for (std::uint8_t raw = 0U;
-         raw <= static_cast<std::uint8_t>(WorkspaceDomain::review); ++raw) {
-        const auto domain = static_cast<WorkspaceDomain>(raw);
-        if (workspace_domain_name(domain) == name) {
-            return core::Result<WorkspaceDomain>::success(domain);
+         raw <= static_cast<std::uint8_t>(CharacterMode::review); ++raw) {
+        const auto domain = static_cast<CharacterMode>(raw);
+        if (character_mode_name(domain) == name) {
+            return core::Result<CharacterMode>::success(domain);
         }
     }
-    return core::Result<WorkspaceDomain>::failure(validation(
+    return core::Result<CharacterMode>::failure(validation(
         "workspace domain is unknown"));
 }
 
 } // namespace
 
-std::string_view workspace_domain_name(WorkspaceDomain domain) noexcept {
+std::string_view character_mode_name(CharacterMode domain) noexcept {
     switch (domain) {
-    case WorkspaceDomain::rig: return "rig";
-    case WorkspaceDomain::skin: return "skin";
-    case WorkspaceDomain::animate: return "animate";
-    case WorkspaceDomain::face: return "face";
-    case WorkspaceDomain::sim: return "sim";
-    case WorkspaceDomain::review: return "review";
+    case CharacterMode::rig: return "rig";
+    case CharacterMode::skin: return "skin";
+    case CharacterMode::animate: return "animate";
+    case CharacterMode::face: return "face";
+    case CharacterMode::sim: return "sim";
+    case CharacterMode::review: return "review";
     }
     return "unknown";
 }
@@ -145,7 +145,7 @@ core::Result<void> WorkspaceSession::validate() const {
 
 std::string WorkspaceSession::serialize() const {
     codec::ObjectWriter writer;
-    writer.add("domain", workspace_domain_name(domain));
+    writer.add("domain", character_mode_name(domain));
     writer.add("target_character", target_character.value);
     writer.add("active_tool", active_tool.token);
     std::string selection_json = "[";

@@ -13,12 +13,18 @@
 
 namespace carto::workspace {
 
-// The six native authoring workspaces (ch19). A session is a projection and
+// The tool modes of character authoring (ch19). These are not workspaces:
+// the application's one workspace list is carto::ui::Workspace, and
+// ui::workspace_for_character_mode() names the workspace each mode belongs
+// to (Character for rig through sim, Review for review gates). The numeric
+// values are serialized in journaled commands and must not change.
+//
+// A session is a projection and
 // controller of canonical source, never an alternate mutable model: it holds
 // active-tool state, the target character, stable-id selections and persisted
 // view state, and nothing else. Runtime handles, evaluated poses and playback
 // state are deliberately absent.
-enum class WorkspaceDomain : std::uint8_t {
+enum class CharacterMode : std::uint8_t {
     rig,
     skin,
     animate,
@@ -27,7 +33,7 @@ enum class WorkspaceDomain : std::uint8_t {
     review,
 };
 
-[[nodiscard]] std::string_view workspace_domain_name(WorkspaceDomain domain) noexcept;
+[[nodiscard]] std::string_view character_mode_name(CharacterMode domain) noexcept;
 
 // The active tool as a bounded, locale-neutral token ("joint.move",
 // "weight.paint", "curve.edit"). An empty token means no tool is active.
@@ -97,7 +103,7 @@ private:
 struct WorkspaceSession {
     static constexpr std::size_t kMaxSelectionEntries = 4'096U;
 
-    WorkspaceDomain domain = WorkspaceDomain::rig;
+    CharacterMode domain = CharacterMode::rig;
     // Zero means the session has no target character yet.
     character::CharacterId target_character;
     WorkspaceTool active_tool;

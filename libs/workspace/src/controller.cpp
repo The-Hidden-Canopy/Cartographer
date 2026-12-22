@@ -31,7 +31,7 @@ core::Diagnostic stale(std::string message) {
 
 // Every command kind belongs to exactly one workspace domain; a payload
 // presented under the wrong domain is refused before anything else runs.
-core::Result<WorkspaceDomain> domain_of(WorkspaceCommandKind kind) {
+core::Result<CharacterMode> domain_of(WorkspaceCommandKind kind) {
     switch (kind) {
     case WorkspaceCommandKind::rig_add_joint:
     case WorkspaceCommandKind::rig_remove_joint:
@@ -41,19 +41,19 @@ core::Result<WorkspaceDomain> domain_of(WorkspaceCommandKind kind) {
     case WorkspaceCommandKind::rig_set_control_axes:
     case WorkspaceCommandKind::rig_bind_attachment:
     case WorkspaceCommandKind::rig_unbind_attachment:
-        return core::Result<WorkspaceDomain>::success(WorkspaceDomain::rig);
+        return core::Result<CharacterMode>::success(CharacterMode::rig);
     case WorkspaceCommandKind::skin_paint_stamp:
     case WorkspaceCommandKind::skin_set_weight_lock:
     case WorkspaceCommandKind::skin_rebind_layer:
-        return core::Result<WorkspaceDomain>::success(WorkspaceDomain::skin);
+        return core::Result<CharacterMode>::success(CharacterMode::skin);
     case WorkspaceCommandKind::animate_set_key:
     case WorkspaceCommandKind::animate_remove_key:
     case WorkspaceCommandKind::animate_set_root_motion:
     case WorkspaceCommandKind::animate_edit_control_tracks:
-        return core::Result<WorkspaceDomain>::success(WorkspaceDomain::animate);
+        return core::Result<CharacterMode>::success(CharacterMode::animate);
     case WorkspaceCommandKind::face_add_morph_target:
     case WorkspaceCommandKind::face_remove_morph_target:
-        return core::Result<WorkspaceDomain>::success(WorkspaceDomain::face);
+        return core::Result<CharacterMode>::success(CharacterMode::face);
     case WorkspaceCommandKind::sim_bind_garment:
     case WorkspaceCommandKind::sim_unbind_garment:
     case WorkspaceCommandKind::sim_enqueue_bake:
@@ -61,11 +61,11 @@ core::Result<WorkspaceDomain> domain_of(WorkspaceCommandKind kind) {
     case WorkspaceCommandKind::sim_discard_bake:
     case WorkspaceCommandKind::sim_attach_bake_receipt:
     case WorkspaceCommandKind::sim_clear_bake_receipt:
-        return core::Result<WorkspaceDomain>::success(WorkspaceDomain::sim);
+        return core::Result<CharacterMode>::success(CharacterMode::sim);
     case WorkspaceCommandKind::review_record_gate:
-        return core::Result<WorkspaceDomain>::success(WorkspaceDomain::review);
+        return core::Result<CharacterMode>::success(CharacterMode::review);
     }
-    return core::Result<WorkspaceDomain>::failure(invalid(
+    return core::Result<CharacterMode>::failure(invalid(
         "workspace command kind is unknown"));
 }
 
@@ -897,25 +897,20 @@ core::Result<void> mutate_bundle(
 WorkspaceController::WorkspaceController(std::filesystem::path journal_path)
     : journal_(std::move(journal_path)) {
     for (std::size_t index = 0U; index < sessions_.size(); ++index) {
-        sessions_[index].domain = static_cast<WorkspaceDomain>(index);
+        sessions_[index].domain = static_cast<CharacterMode>(index);
     }
 }
 
-WorkspaceSession& WorkspaceController::session(WorkspaceDomain domain) noexcept {
+WorkspaceSession& WorkspaceController::session(CharacterMode domain) noexcept {
     return sessions_[static_cast<std::size_t>(domain)];
 }
 
-const WorkspaceSession& WorkspaceController::session(WorkspaceDomain domain) const noexcept {
+const WorkspaceSession& WorkspaceController::session(CharacterMode domain) const noexcept {
     return sessions_[static_cast<std::size_t>(domain)];
 }
 
 core::Result<WorkspaceApplyReceipt> WorkspaceController::apply(
     const WorkspaceCommand& command) {
-    return apply_impl(command, true);
-}
-
-core::Result<WorkspaceApplyReceipt> WorkspaceController::apply_impl(
-    const WorkspaceCommand& command, bool record_undo) {
     if (auto result = command.validate(); !result) {
         return core::Result<WorkspaceApplyReceipt>::failure(result.error());
     }
@@ -1011,33 +1006,25 @@ core::Result<WorkspaceApplyReceipt> WorkspaceController::apply_impl(
     if (!target_session.target_character) {
         target_session.target_character = command.target_character;
     }
-    if (record_undo) {
-        undo_stack_.push_back({std::move(inverse.value()), undo_content_digest});
-    }
     return core::Result<WorkspaceApplyReceipt>::success(WorkspaceApplyReceipt{
-        entry.value().revision_after, entry.value().entry_hash});
+        entry.value().revision_after, entry.value().entry_hash,
+        WorkspaceUndoRecord{std::move(inverse.value()), undo_content_digest}});
 }
 
-core::Result<WorkspaceApplyReceipt> WorkspaceController::undo() {
-    if (undo_stack_.empty()) {
-        return core::Result<WorkspaceApplyReceipt>::failure(core::Diagnostic(
-            core::ErrorCode::invalid_state, "workspace has nothing to undo"));
-    }
-    // Keep the inverse until the forward undo entry has actually committed.
-    // Failed validation or journal append must leave the operation retryable.
-    const auto& frame = undo_stack_.back();
-    if (frame.expected_content_digest && workspace_content_digest(store_) != *frame.expected_content_digest)
+core::Result<WorkspaceApplyReceipt> WorkspaceController::apply_undo(
+    const WorkspaceUndoRecord& record) {
+    // The record is the caller's; nothing here consumes it, so a failed
+    // validation or journal append leaves the operation retryable.
+    if (record.expected_content_digest && workspace_content_digest(store_) != *record.expected_content_digest)
         return core::Result<WorkspaceApplyReceipt>::failure(stale("workspace content changed before track undo"));
-    WorkspaceCommand inverse = frame.inverse;
+    WorkspaceCommand inverse = record.inverse;
     rewrite_expected_revision(inverse, store_.revision());
-    if (frame.expected_content_digest) {
+    if (record.expected_content_digest) {
         const auto current_digest = store_.canonical_digest();
         if (!current_digest) return core::Result<WorkspaceApplyReceipt>::failure(current_digest.error());
         std::get<AnimateEditControlTracks>(inverse.payload).expected_store_digest = current_digest.value();
     }
-    auto result = apply_impl(inverse, false);
-    if (result) undo_stack_.pop_back();
-    return result;
+    return apply(inverse);
 }
 
 } // namespace carto::workspace

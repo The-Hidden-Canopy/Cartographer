@@ -2,6 +2,7 @@
 // stale revision refusal, referential validation, session binding, and journal
 // verify + replay recovery reaching an identical store digest.
 
+#include "workspace_undo_history.hpp"
 #include <carto/journal/journal.hpp>
 #include <carto/workspace/controller.hpp>
 #include <carto/workspace/proposals.hpp>
@@ -166,7 +167,7 @@ carto::workspace::CharacterSourceBundle make_bundle(carto::character::CharacterI
 
 template <typename Payload>
 carto::workspace::WorkspaceCommand make_command(
-    carto::workspace::WorkspaceDomain domain,
+    carto::workspace::CharacterMode domain,
     carto::character::CharacterId target,
     Payload payload) {
     carto::workspace::WorkspaceCommand command;
@@ -192,12 +193,12 @@ carto::workspace::RigAddJoint add_joint_command_payload(
 void workspace_applies_and_undoes_rig_commands() {
     namespace workspace = carto::workspace;
     TempDirectory temp;
-    workspace::WorkspaceController controller(temp.path() / "rig.journal");
+    UndoableWorkspace controller(temp.path() / "rig.journal");
     const auto original = make_bundle(carto::character::CharacterId{7U});
     REQUIRE(controller.store().insert(original));
 
     auto add_joint = make_command(
-        workspace::WorkspaceDomain::rig, carto::character::CharacterId{7U},
+        workspace::CharacterMode::rig, carto::character::CharacterId{7U},
         add_joint_command_payload(carto::core::Revision{0U},
                                   carto::kinematic::JointId{2U},
                                   carto::kinematic::JointId{1U}));
@@ -231,7 +232,7 @@ void workspace_applies_and_undoes_skin_commands() {
     namespace character = carto::character;
     namespace kinematic = carto::kinematic;
     TempDirectory temp;
-    workspace::WorkspaceController controller(temp.path() / "skin.journal");
+    UndoableWorkspace controller(temp.path() / "skin.journal");
     const auto original = make_bundle(character::CharacterId{7U});
     REQUIRE(controller.store().insert(original));
 
@@ -241,7 +242,7 @@ void workspace_applies_and_undoes_skin_commands() {
     absent_vertex.influences.push_back(
         kinematic::JointInfluence{kinematic::JointId{1U}, 1.0});
     const auto rejected_absent_vertex = controller.apply(make_command(
-        workspace::WorkspaceDomain::skin, character::CharacterId{7U}, absent_vertex));
+        workspace::CharacterMode::skin, character::CharacterId{7U}, absent_vertex));
     REQUIRE(!rejected_absent_vertex);
     REQUIRE(rejected_absent_vertex.error().code == carto::core::ErrorCode::not_found);
     REQUIRE(controller.store().revision() == carto::core::Revision{0U});
@@ -255,7 +256,7 @@ void workspace_applies_and_undoes_skin_commands() {
     stamp.influences.push_back(
         kinematic::JointInfluence{kinematic::JointId{1U}, 1.0});
     const auto stamped = controller.apply(make_command(
-        workspace::WorkspaceDomain::skin, character::CharacterId{7U}, stamp));
+        workspace::CharacterMode::skin, character::CharacterId{7U}, stamp));
     REQUIRE(stamped);
     const auto* bundle = controller.store().find(character::CharacterId{7U});
     REQUIRE(bundle->skin->influences.size() == 1U);
@@ -273,7 +274,7 @@ void workspace_applies_and_undoes_skin_commands() {
     lock.vertex = 10U;
     lock.locked = true;
     const auto locked = controller.apply(make_command(
-        workspace::WorkspaceDomain::skin, character::CharacterId{7U}, lock));
+        workspace::CharacterMode::skin, character::CharacterId{7U}, lock));
     REQUIRE(locked);
     bundle = controller.store().find(character::CharacterId{7U});
     REQUIRE(bundle->weight_locks.size() == 1U);
@@ -289,7 +290,7 @@ void workspace_applies_and_undoes_skin_commands() {
     REQUIRE(digest);
     rebind.joint_graph_digest = digest.value();
     const auto rebound = controller.apply(make_command(
-        workspace::WorkspaceDomain::skin, character::CharacterId{7U}, rebind));
+        workspace::CharacterMode::skin, character::CharacterId{7U}, rebind));
     REQUIRE(rebound);
     current = controller.store().find(character::CharacterId{7U});
     REQUIRE(current->skin_layer->joint_graph_digest == digest.value());
@@ -303,7 +304,7 @@ void workspace_applies_and_undoes_animate_commands() {
     namespace workspace = carto::workspace;
     namespace character = carto::character;
     TempDirectory temp;
-    workspace::WorkspaceController controller(temp.path() / "animate.journal");
+    UndoableWorkspace controller(temp.path() / "animate.journal");
     const auto original = make_bundle(character::CharacterId{7U});
     REQUIRE(controller.store().insert(original));
 
@@ -313,7 +314,7 @@ void workspace_applies_and_undoes_animate_commands() {
     set_key.time = character::RationalTime{12, 24U};
     set_key.value = 3.0;
     const auto keyed = controller.apply(make_command(
-        workspace::WorkspaceDomain::animate, character::CharacterId{7U}, set_key));
+        workspace::CharacterMode::animate, character::CharacterId{7U}, set_key));
     REQUIRE(keyed);
     const auto* bundle = controller.store().find(character::CharacterId{7U});
     REQUIRE(bundle->channel->scalar_keyframes.size() == 2U);
@@ -328,13 +329,13 @@ void workspace_applies_and_undoes_animate_commands() {
     // channel must always carry at least one keyframe.
     set_key.expected_source_revision = carto::core::Revision{2U};
     REQUIRE(controller.apply(make_command(
-        workspace::WorkspaceDomain::animate, character::CharacterId{7U}, set_key)));
+        workspace::CharacterMode::animate, character::CharacterId{7U}, set_key)));
     workspace::AnimateRemoveKey remove_key;
     remove_key.expected_source_revision = carto::core::Revision{3U};
     remove_key.channel = carto::temporal::ChannelId{1U};
     remove_key.time = character::RationalTime{0, 24U};
     const auto removed = controller.apply(make_command(
-        workspace::WorkspaceDomain::animate, character::CharacterId{7U}, remove_key));
+        workspace::CharacterMode::animate, character::CharacterId{7U}, remove_key));
     REQUIRE(removed);
     bundle = controller.store().find(character::CharacterId{7U});
     REQUIRE(bundle->channel->scalar_keyframes.size() == 1U);
@@ -352,7 +353,7 @@ void workspace_applies_and_undoes_animate_commands() {
     root_motion.expected_source_revision = carto::core::Revision{6U};
     root_motion.policy = character::RootMotionPolicy::authored;
     const auto motion = controller.apply(make_command(
-        workspace::WorkspaceDomain::animate, character::CharacterId{7U}, root_motion));
+        workspace::CharacterMode::animate, character::CharacterId{7U}, root_motion));
     REQUIRE(motion);
     bundle = controller.store().find(character::CharacterId{7U});
     REQUIRE(bundle->motion->root_motion == character::RootMotionPolicy::authored);
@@ -367,7 +368,7 @@ void workspace_undo_retries_after_journal_refusal_and_restores_key_edits() {
     namespace journal = carto::journal;
     TempDirectory temp;
     const auto path = temp.path() / "undo-failure.journal";
-    workspace::WorkspaceController controller(path);
+    UndoableWorkspace controller(path);
     const character::CharacterId id{7U};
     const auto original = make_bundle(id);
     REQUIRE(controller.store().insert(original));
@@ -377,7 +378,7 @@ void workspace_undo_retries_after_journal_refusal_and_restores_key_edits() {
     key.channel = carto::temporal::ChannelId{1U};
     key.time = character::RationalTime{0, 24U};
     key.value = 3.0;
-    REQUIRE(controller.apply(make_command(workspace::WorkspaceDomain::animate, id, key)));
+    REQUIRE(controller.apply(make_command(workspace::CharacterMode::animate, id, key)));
     const auto* changed = controller.store().find(id);
     REQUIRE(changed && changed->channel && changed->channel->scalar_keyframes.size() == 1U &&
         changed->channel->scalar_keyframes.front().value == 3.0);
@@ -414,7 +415,7 @@ void workspace_undo_retries_after_journal_refusal_and_restores_key_edits() {
     key.expected_source_revision = carto::core::Revision{2U};
     key.time = character::RationalTime{12, 24U};
     key.value = 7.0;
-    REQUIRE(controller.apply(make_command(workspace::WorkspaceDomain::animate, id, key)));
+    REQUIRE(controller.apply(make_command(workspace::CharacterMode::animate, id, key)));
     const auto* inserted = controller.store().find(id);
     REQUIRE(inserted && inserted->channel && inserted->channel->scalar_keyframes.size() == 2U &&
         inserted->channel->scalar_keyframes[1U].time == 0.5 &&
@@ -424,7 +425,7 @@ void workspace_undo_retries_after_journal_refusal_and_restores_key_edits() {
     REQUIRE(restored && restored->serialize() == original.serialize());
     const auto final_entries = controller.journal().read_all();
     REQUIRE(final_entries && final_entries.value().size() == 4U && controller.journal().verify());
-    workspace::WorkspaceController recovery(temp.path() / "undo-replay.journal");
+    UndoableWorkspace recovery(temp.path() / "undo-replay.journal");
     REQUIRE(recovery.store().insert(original));
     const auto replayed = controller.journal().replay_from(
         carto::core::Revision{}, [&](const journal::JournalEntry& entry) {
@@ -453,7 +454,7 @@ void workspace_preserves_signed_zero_keys() {
     REQUIRE(original.validate());
     REQUIRE(std::signbit(original.channel->scalar_keyframes.front().time));
     REQUIRE(original.channel->serialize().find("SCALAR_KEY -0 0\n") != std::string::npos);
-    workspace::WorkspaceController refused(temp.path() / "negative-time.journal");
+    UndoableWorkspace refused(temp.path() / "negative-time.journal");
     REQUIRE(refused.store().insert(original));
     const auto original_bytes = original.serialize();
     const auto digest = refused.store().canonical_digest();
@@ -465,14 +466,14 @@ void workspace_preserves_signed_zero_keys() {
     set.channel = carto::temporal::ChannelId{1U};
     set.time = character::RationalTime{0, 24U};
     set.value = 3.0;
-    const auto refused_set = refused.apply(make_command(workspace::WorkspaceDomain::animate, id, set));
+    const auto refused_set = refused.apply(make_command(workspace::CharacterMode::animate, id, set));
     REQUIRE(!refused_set && refused_set.error().code == carto::core::ErrorCode::unsupported &&
         refused_set.error().message.find("negative-zero timestamp") != std::string::npos);
     workspace::AnimateRemoveKey remove;
     remove.expected_source_revision = carto::core::Revision{0U};
     remove.channel = set.channel;
     remove.time = set.time;
-    const auto refused_remove = refused.apply(make_command(workspace::WorkspaceDomain::animate, id, remove));
+    const auto refused_remove = refused.apply(make_command(workspace::CharacterMode::animate, id, remove));
     REQUIRE(!refused_remove && refused_remove.error().code == carto::core::ErrorCode::unsupported &&
         refused_remove.error().message.find("negative-zero timestamp") != std::string::npos);
     REQUIRE(refused.store().revision() == carto::core::Revision{0U} &&
@@ -490,20 +491,20 @@ void workspace_preserves_signed_zero_keys() {
     REQUIRE(negative_value.validate());
     REQUIRE(std::signbit(negative_value.channel->scalar_keyframes.front().value));
     REQUIRE(negative_value.channel->serialize().find("SCALAR_KEY 0 -0\n") != std::string::npos);
-    workspace::WorkspaceController accepted(temp.path() / "negative-value.journal");
+    UndoableWorkspace accepted(temp.path() / "negative-value.journal");
     REQUIRE(accepted.store().insert(negative_value));
-    REQUIRE(accepted.apply(make_command(workspace::WorkspaceDomain::animate, id, set)));
+    REQUIRE(accepted.apply(make_command(workspace::CharacterMode::animate, id, set)));
     REQUIRE(accepted.undo());
     auto* restored = accepted.store().find(id);
     REQUIRE(restored && std::signbit(restored->channel->scalar_keyframes.front().value) &&
         restored->serialize() == negative_value.serialize());
     remove.expected_source_revision = carto::core::Revision{2U};
-    REQUIRE(accepted.apply(make_command(workspace::WorkspaceDomain::animate, id, remove)));
+    REQUIRE(accepted.apply(make_command(workspace::CharacterMode::animate, id, remove)));
     REQUIRE(accepted.undo());
     restored = accepted.store().find(id);
     REQUIRE(restored && std::signbit(restored->channel->scalar_keyframes.front().value) &&
         restored->serialize() == negative_value.serialize());
-    workspace::WorkspaceController recovery(temp.path() / "negative-value-replay.journal");
+    UndoableWorkspace recovery(temp.path() / "negative-value-replay.journal");
     REQUIRE(recovery.store().insert(negative_value));
     const auto replayed = accepted.journal().replay_from(
         carto::core::Revision{}, [&](const journal::JournalEntry& entry) {
@@ -523,18 +524,18 @@ void workspace_preserves_signed_zero_keys() {
 void workspace_refuses_stale_revisions_without_mutation() {
     namespace workspace = carto::workspace;
     TempDirectory temp;
-    workspace::WorkspaceController controller(temp.path() / "stale.journal");
+    UndoableWorkspace controller(temp.path() / "stale.journal");
     const auto original = make_bundle(carto::character::CharacterId{7U});
     REQUIRE(controller.store().insert(original));
     REQUIRE(controller.apply(make_command(
-        workspace::WorkspaceDomain::rig, carto::character::CharacterId{7U},
+        workspace::CharacterMode::rig, carto::character::CharacterId{7U},
         add_joint_command_payload(carto::core::Revision{0U},
                                   carto::kinematic::JointId{2U},
                                   carto::kinematic::JointId{1U}))));
 
     // The same command is now stale: the store moved to revision 1.
     const auto stale_again = controller.apply(make_command(
-        workspace::WorkspaceDomain::rig, carto::character::CharacterId{7U},
+        workspace::CharacterMode::rig, carto::character::CharacterId{7U},
         add_joint_command_payload(carto::core::Revision{0U},
                                   carto::kinematic::JointId{3U},
                                   carto::kinematic::JointId{1U})));
@@ -543,7 +544,7 @@ void workspace_refuses_stale_revisions_without_mutation() {
     REQUIRE(controller.store().revision() == carto::core::Revision{1U});
 
     auto far_future = make_command(
-        workspace::WorkspaceDomain::rig, carto::character::CharacterId{7U},
+        workspace::CharacterMode::rig, carto::character::CharacterId{7U},
         add_joint_command_payload(carto::core::Revision{9U},
                                   carto::kinematic::JointId{3U},
                                   carto::kinematic::JointId{1U}));
@@ -564,12 +565,12 @@ void workspace_refuses_referential_violations() {
     namespace character = carto::character;
     namespace kinematic = carto::kinematic;
     TempDirectory temp;
-    workspace::WorkspaceController controller(temp.path() / "referential.journal");
+    UndoableWorkspace controller(temp.path() / "referential.journal");
     REQUIRE(controller.store().insert(make_bundle(character::CharacterId{7U})));
 
     // Unknown parent joint.
     const auto missing_parent = controller.apply(make_command(
-        workspace::WorkspaceDomain::rig, character::CharacterId{7U},
+        workspace::CharacterMode::rig, character::CharacterId{7U},
         add_joint_command_payload(carto::core::Revision{0U},
                                   kinematic::JointId{2U}, kinematic::JointId{99U})));
     REQUIRE(!missing_parent);
@@ -577,18 +578,18 @@ void workspace_refuses_referential_violations() {
 
     // Removing a joint that still carries children.
     REQUIRE(controller.apply(make_command(
-        workspace::WorkspaceDomain::rig, character::CharacterId{7U},
+        workspace::CharacterMode::rig, character::CharacterId{7U},
         add_joint_command_payload(carto::core::Revision{0U},
                                   kinematic::JointId{2U}, kinematic::JointId{1U}))));
     REQUIRE(controller.apply(make_command(
-        workspace::WorkspaceDomain::rig, character::CharacterId{7U},
+        workspace::CharacterMode::rig, character::CharacterId{7U},
         add_joint_command_payload(carto::core::Revision{1U},
                                   kinematic::JointId{3U}, kinematic::JointId{2U}))));
     workspace::RigRemoveJoint remove_childed;
     remove_childed.expected_source_revision = carto::core::Revision{2U};
     remove_childed.joint = kinematic::JointId{2U};
     const auto childed = controller.apply(make_command(
-        workspace::WorkspaceDomain::rig, character::CharacterId{7U}, remove_childed));
+        workspace::CharacterMode::rig, character::CharacterId{7U}, remove_childed));
     REQUIRE(!childed);
     REQUIRE(childed.error().code == carto::core::ErrorCode::validation_failed);
 
@@ -598,7 +599,7 @@ void workspace_refuses_referential_violations() {
     control.control = character::ControlId{5U};
     control.affected_joints.push_back(kinematic::JointId{77U});
     const auto bad_control = controller.apply(make_command(
-        workspace::WorkspaceDomain::rig, character::CharacterId{7U}, control));
+        workspace::CharacterMode::rig, character::CharacterId{7U}, control));
     REQUIRE(!bad_control);
     REQUIRE(bad_control.error().code == carto::core::ErrorCode::not_found);
 
@@ -608,7 +609,7 @@ void workspace_refuses_referential_violations() {
     remove_referenced.expected_source_revision = carto::core::Revision{2U};
     remove_referenced.joint = kinematic::JointId{1U};
     const auto referenced = controller.apply(make_command(
-        workspace::WorkspaceDomain::rig, character::CharacterId{7U}, remove_referenced));
+        workspace::CharacterMode::rig, character::CharacterId{7U}, remove_referenced));
     REQUIRE(!referenced);
     REQUIRE(referenced.error().code == carto::core::ErrorCode::validation_failed);
 
@@ -618,7 +619,7 @@ void workspace_refuses_referential_violations() {
     bad_stamp.vertex = 30U;
     bad_stamp.influences.push_back(kinematic::JointInfluence{kinematic::JointId{55U}, 1.0});
     const auto bad_paint = controller.apply(make_command(
-        workspace::WorkspaceDomain::skin, character::CharacterId{7U}, bad_stamp));
+        workspace::CharacterMode::skin, character::CharacterId{7U}, bad_stamp));
     REQUIRE(!bad_paint);
     REQUIRE(bad_paint.error().code == carto::core::ErrorCode::not_found);
 
@@ -628,7 +629,7 @@ void workspace_refuses_referential_violations() {
     wrong_channel.channel = carto::temporal::ChannelId{999U};
     wrong_channel.time = character::RationalTime{1, 24U};
     const auto missing_channel = controller.apply(make_command(
-        workspace::WorkspaceDomain::animate, character::CharacterId{7U}, wrong_channel));
+        workspace::CharacterMode::animate, character::CharacterId{7U}, wrong_channel));
     REQUIRE(!missing_channel);
     REQUIRE(missing_channel.error().code == carto::core::ErrorCode::not_found);
 
@@ -637,7 +638,7 @@ void workspace_refuses_referential_violations() {
     outside_duration.channel = carto::temporal::ChannelId{1U};
     outside_duration.time = character::RationalTime{24 * 60, 24U};
     const auto outside = controller.apply(make_command(
-        workspace::WorkspaceDomain::animate, character::CharacterId{7U}, outside_duration));
+        workspace::CharacterMode::animate, character::CharacterId{7U}, outside_duration));
     REQUIRE(!outside);
     REQUIRE(outside.error().code == carto::core::ErrorCode::validation_failed);
 
@@ -646,7 +647,7 @@ void workspace_refuses_referential_violations() {
     stale_rebind.expected_source_revision = carto::core::Revision{2U};
     stale_rebind.joint_graph_digest = tag_digest("stale-graph");
     const auto stale_layer = controller.apply(make_command(
-        workspace::WorkspaceDomain::skin, character::CharacterId{7U}, stale_rebind));
+        workspace::CharacterMode::skin, character::CharacterId{7U}, stale_rebind));
     REQUIRE(!stale_layer);
     REQUIRE(stale_layer.error().code == carto::core::ErrorCode::stale_data);
 
@@ -662,22 +663,22 @@ void workspace_refuses_session_domain_mismatch() {
     namespace character = carto::character;
     namespace kinematic = carto::kinematic;
     TempDirectory temp;
-    workspace::WorkspaceController controller(temp.path() / "session.journal");
+    UndoableWorkspace controller(temp.path() / "session.journal");
     REQUIRE(controller.store().insert(make_bundle(character::CharacterId{7U})));
     REQUIRE(controller.store().insert(make_bundle(character::CharacterId{8U})));
 
     // The rig session binds to character 7 on first contact.
     REQUIRE(controller.apply(make_command(
-        workspace::WorkspaceDomain::rig, character::CharacterId{7U},
+        workspace::CharacterMode::rig, character::CharacterId{7U},
         add_joint_command_payload(carto::core::Revision{0U},
                                   kinematic::JointId{2U}, kinematic::JointId{1U}))));
-    REQUIRE(controller.session(workspace::WorkspaceDomain::rig).target_character ==
+    REQUIRE(controller.session(workspace::CharacterMode::rig).target_character ==
             character::CharacterId{7U});
 
     // A rig command against another character refuses: the session is a
     // projection of one target, never a wildcard over the store.
     const auto other_target = controller.apply(make_command(
-        workspace::WorkspaceDomain::rig, character::CharacterId{8U},
+        workspace::CharacterMode::rig, character::CharacterId{8U},
         add_joint_command_payload(carto::core::Revision{1U},
                                   kinematic::JointId{2U}, kinematic::JointId{1U})));
     REQUIRE(!other_target);
@@ -686,7 +687,7 @@ void workspace_refuses_session_domain_mismatch() {
     // A rig payload presented under the skin domain refuses before the
     // revision gate or any store access.
     auto wrong_domain = make_command(
-        workspace::WorkspaceDomain::skin, character::CharacterId{7U},
+        workspace::CharacterMode::skin, character::CharacterId{7U},
         add_joint_command_payload(carto::core::Revision{1U},
                                   kinematic::JointId{4U}, kinematic::JointId{1U}));
     const auto mismatched = controller.apply(wrong_domain);
@@ -699,11 +700,11 @@ void workspace_journals_commands_and_replays_to_identical_digest() {
     namespace character = carto::character;
     namespace kinematic = carto::kinematic;
     TempDirectory temp;
-    workspace::WorkspaceController controller(temp.path() / "history.journal");
+    UndoableWorkspace controller(temp.path() / "history.journal");
     REQUIRE(controller.store().insert(make_bundle(character::CharacterId{7U})));
 
     REQUIRE(controller.apply(make_command(
-        workspace::WorkspaceDomain::rig, character::CharacterId{7U},
+        workspace::CharacterMode::rig, character::CharacterId{7U},
         add_joint_command_payload(carto::core::Revision{0U},
                                   kinematic::JointId{2U}, kinematic::JointId{1U}))));
     workspace::SkinPaintStamp stamp;
@@ -711,21 +712,21 @@ void workspace_journals_commands_and_replays_to_identical_digest() {
     stamp.vertex = 10U;
     stamp.influences.push_back(kinematic::JointInfluence{kinematic::JointId{1U}, 1.0});
     REQUIRE(controller.apply(make_command(
-        workspace::WorkspaceDomain::skin, character::CharacterId{7U}, stamp)));
+        workspace::CharacterMode::skin, character::CharacterId{7U}, stamp)));
     workspace::AnimateSetKey set_key;
     set_key.expected_source_revision = carto::core::Revision{2U};
     set_key.channel = carto::temporal::ChannelId{1U};
     set_key.time = character::RationalTime{12, 24U};
     set_key.value = 3.0;
     REQUIRE(controller.apply(make_command(
-        workspace::WorkspaceDomain::animate, character::CharacterId{7U}, set_key)));
+        workspace::CharacterMode::animate, character::CharacterId{7U}, set_key)));
     // Undo is itself a forward journal entry.
     REQUIRE(controller.undo());
     workspace::AnimateSetRootMotion root_motion;
     root_motion.expected_source_revision = carto::core::Revision{4U};
     root_motion.policy = character::RootMotionPolicy::authored;
     REQUIRE(controller.apply(make_command(
-        workspace::WorkspaceDomain::animate, character::CharacterId{7U}, root_motion)));
+        workspace::CharacterMode::animate, character::CharacterId{7U}, root_motion)));
 
     REQUIRE(controller.journal().verify());
     const auto entries = controller.journal().read_all();
@@ -734,7 +735,7 @@ void workspace_journals_commands_and_replays_to_identical_digest() {
 
     // Recovery: replay every journaled command from the empty revision into
     // a fresh controller holding the same initial snapshot.
-    workspace::WorkspaceController recovery(temp.path() / "recovery.journal");
+    UndoableWorkspace recovery(temp.path() / "recovery.journal");
     REQUIRE(recovery.store().insert(make_bundle(character::CharacterId{7U})));
     const auto replayed = controller.journal().replay_from(
         carto::core::Revision{}, [&](const carto::journal::JournalEntry& entry) {
@@ -800,7 +801,7 @@ carto::workspace::ProposalReview rejected_review_for_test(
 void proposal_envelope_round_trips_through_canonical_codec() {
     namespace workspace = carto::workspace;
     TempDirectory temp;
-    workspace::WorkspaceController controller(temp.path() / "proposal.journal");
+    UndoableWorkspace controller(temp.path() / "proposal.journal");
     REQUIRE(controller.store().insert(make_bundle(carto::character::CharacterId{7U})));
 
     workspace::local::RigChainOptions options;
@@ -851,7 +852,7 @@ void proposal_envelope_round_trips_through_canonical_codec() {
 void proposal_deserialize_rejects_hostile_input() {
     namespace workspace = carto::workspace;
     TempDirectory temp;
-    workspace::WorkspaceController controller(temp.path() / "hostile.journal");
+    UndoableWorkspace controller(temp.path() / "hostile.journal");
     REQUIRE(controller.store().insert(make_bundle(carto::character::CharacterId{7U})));
 
     workspace::local::RigChainOptions options;
@@ -1027,7 +1028,7 @@ void proposal_validators_enforce_bounds_and_recipe_binding() {
     // Recipe digest binding: identical envelopes with different recipes are
     // different proposals.
     TempDirectory temp;
-    workspace::WorkspaceController controller(temp.path() / "recipe.journal");
+    UndoableWorkspace controller(temp.path() / "recipe.journal");
     REQUIRE(controller.store().insert(make_bundle(carto::character::CharacterId{7U})));
     workspace::local::RigChainOptions options;
     options.joint_count = 2U;
@@ -1057,8 +1058,8 @@ void proposal_generators_are_deterministic() {
     TempDirectory temp;
     // Two identical stores: every generator must produce byte-identical
     // proposals for identical source.
-    workspace::WorkspaceController first(temp.path() / "first.journal");
-    workspace::WorkspaceController second(temp.path() / "second.journal");
+    UndoableWorkspace first(temp.path() / "first.journal");
+    UndoableWorkspace second(temp.path() / "second.journal");
     REQUIRE(first.store().insert(make_bundle(carto::character::CharacterId{7U})));
     REQUIRE(second.store().insert(make_bundle(carto::character::CharacterId{7U})));
 
@@ -1155,14 +1156,14 @@ void proposal_generators_are_deterministic() {
     REQUIRE(skin_envelope.value().kind == workspace::ProposalKind::skin);
     REQUIRE(motion_envelope.value().kind == workspace::ProposalKind::motion);
     REQUIRE(motion_envelope.value().operation_sequence.front().domain ==
-            workspace::WorkspaceDomain::animate);
+            workspace::CharacterMode::animate);
 }
 
 void proposal_materializes_only_as_journaled_commands() {
     namespace workspace = carto::workspace;
     namespace character = carto::character;
     TempDirectory temp;
-    workspace::WorkspaceController controller(temp.path() / "materialize.journal");
+    UndoableWorkspace controller(temp.path() / "materialize.journal");
     REQUIRE(controller.store().insert(make_bundle(character::CharacterId{7U})));
     const auto digest_before = controller.store().canonical_digest();
     REQUIRE(digest_before);
@@ -1203,7 +1204,7 @@ void proposal_materializes_only_as_journaled_commands() {
         workspace::WorkspaceCommand command =
             envelope.value().operation_sequence[index];
         REQUIRE(command.validate());
-        REQUIRE(command.domain == workspace::WorkspaceDomain::rig);
+        REQUIRE(command.domain == workspace::CharacterMode::rig);
         restamp_expected(command, controller.store().revision());
         const auto receipt = controller.apply(command);
         REQUIRE(receipt);
@@ -1270,7 +1271,7 @@ void proposal_stale_operations_fail_closed_and_skin_respects_locks() {
 
     // Stale proposal: operations built against revision 0 refuse once the
     // store moved on, exactly like manually authored stale commands.
-    workspace::WorkspaceController controller(temp.path() / "stale-proposal.journal");
+    UndoableWorkspace controller(temp.path() / "stale-proposal.journal");
     REQUIRE(controller.store().insert(make_bundle(character::CharacterId{7U})));
     workspace::local::RigChainOptions options;
     options.joint_count = 2U;
@@ -1297,7 +1298,7 @@ void proposal_stale_operations_fail_closed_and_skin_respects_locks() {
     REQUIRE(entries.value().size() == 1U);
 
     // Skin proposals exclude artist-locked vertices entirely.
-    workspace::WorkspaceController skin_controller(temp.path() / "locks.journal");
+    UndoableWorkspace skin_controller(temp.path() / "locks.journal");
     workspace::CharacterSourceBundle bundle = make_bundle(character::CharacterId{7U});
     bundle.skin->influences.emplace(
         20U, std::vector<kinematic::JointInfluence>{
@@ -1335,7 +1336,7 @@ void proposal_stale_operations_fail_closed_and_skin_respects_locks() {
     REQUIRE(found->second.front().joint == kinematic::JointId{1U});
 
     // A character whose influenced vertices are all locked yields no proposal.
-    workspace::WorkspaceController locked_controller(temp.path() / "locked.journal");
+    UndoableWorkspace locked_controller(temp.path() / "locked.journal");
     workspace::CharacterSourceBundle locked_bundle =
         make_bundle(character::CharacterId{7U});
     locked_bundle.weight_locks.push_back(10U);
@@ -1349,7 +1350,7 @@ void proposal_stale_operations_fail_closed_and_skin_respects_locks() {
     const auto missing_character = workspace::local::propose_rig_chain(
         skin_controller.store(), character::CharacterId{99U}, options);
     REQUIRE(!missing_character);
-    workspace::WorkspaceController bare_controller(temp.path() / "bare.journal");
+    UndoableWorkspace bare_controller(temp.path() / "bare.journal");
     REQUIRE(bare_controller.store().insert(make_bundle(character::CharacterId{8U})));
     const auto* bare_bundle = bare_controller.store().find(character::CharacterId{8U});
     REQUIRE(bare_bundle != nullptr);

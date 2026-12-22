@@ -55,7 +55,7 @@ enum class ProposalEffect : std::uint8_t {
 
 [[nodiscard]] std::string_view proposal_effect_name(ProposalEffect effect) noexcept;
 
-[[nodiscard]] WorkspaceDomain proposal_domain(ProposalKind kind) noexcept;
+[[nodiscard]] CharacterMode proposal_domain(ProposalKind kind) noexcept;
 [[nodiscard]] ProposalEffect command_effect(WorkspaceCommandKind kind) noexcept;
 
 // One honest uncertainty statement about one proposed operation.

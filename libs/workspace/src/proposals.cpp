@@ -354,13 +354,13 @@ std::string_view proposal_effect_name(ProposalEffect effect) noexcept {
     return "unknown";
 }
 
-WorkspaceDomain proposal_domain(ProposalKind kind) noexcept {
+CharacterMode proposal_domain(ProposalKind kind) noexcept {
     switch (kind) {
-    case ProposalKind::rig: return WorkspaceDomain::rig;
-    case ProposalKind::skin: return WorkspaceDomain::skin;
-    case ProposalKind::motion: return WorkspaceDomain::animate;
+    case ProposalKind::rig: return CharacterMode::rig;
+    case ProposalKind::skin: return CharacterMode::skin;
+    case ProposalKind::motion: return CharacterMode::animate;
     }
-    return WorkspaceDomain::rig;
+    return CharacterMode::rig;
 }
 
 ProposalEffect command_effect(WorkspaceCommandKind kind) noexcept {
@@ -1174,7 +1174,7 @@ core::Result<AuthoringProposal> build_rig_proposal(
         payload.kind = candidate.kind;
         payload.semantic_type = candidate.semantic_type;
         WorkspaceCommand command;
-        command.domain = WorkspaceDomain::rig;
+        command.domain = CharacterMode::rig;
         command.target_character = target;
         command.payload = WorkspaceCommandPayload{std::move(payload)};
         target_ids.push_back("joint:" + std::to_string(candidate.joint.value));
@@ -1223,7 +1223,7 @@ core::Result<AuthoringProposal> build_skin_proposal(
         payload.vertex = stamp.vertex;
         payload.influences = stamp.influences;
         WorkspaceCommand command;
-        command.domain = WorkspaceDomain::skin;
+        command.domain = CharacterMode::skin;
         command.target_character = target;
         command.payload = WorkspaceCommandPayload{std::move(payload)};
         target_ids.push_back("vertex:" + std::to_string(stamp.vertex));
@@ -1273,7 +1273,7 @@ core::Result<AuthoringProposal> build_motion_proposal(
         payload.time = key.time;
         payload.value = key.value;
         WorkspaceCommand command;
-        command.domain = WorkspaceDomain::animate;
+        command.domain = CharacterMode::animate;
         command.target_character = target;
         command.payload = WorkspaceCommandPayload{std::move(payload)};
         target_ids.push_back("channel:" + std::to_string(key.channel.value) + ":" +

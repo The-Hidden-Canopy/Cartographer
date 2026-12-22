@@ -16200,6 +16200,53 @@ struct DesktopState final : carto::studio::MaterialStudioHost {
         }
     }
 
+    // One availability rule for the File menu and the Production workspace.
+    struct ProductionAvailability {
+        bool preparation_active = false;
+        bool can_export = false;
+        bool has_selection = false;
+    };
+    [[nodiscard]] ProductionAvailability production_availability(const UiSnapshot& snapshot) const {
+        ProductionAvailability result;
+        result.preparation_active = preparation_job != nullptr &&
+            !carto::production::preparation_job_state_is_terminal(
+                preparation_job->snapshot().state);
+        result.can_export = snapshot.project_path.has_value() && !snapshot.dirty;
+        result.has_selection = !snapshot.selection.objects.empty() ||
+            snapshot.selection.component_object.has_value();
+        return result;
+    }
+
+    // The Production workspace: prepare, publish and export derived content
+    // from the saved project. It changes no project record family.
+    void draw_production_strip(const UiSnapshot& snapshot) {
+        const auto production = production_availability(snapshot);
+        ImGui::TextDisabled("Production");
+        if (!production.can_export)
+            ImGui::TextWrapped("Save the project to prepare, publish or export it.");
+        ImGui::BeginDisabled(!production.can_export || production.preparation_active);
+        if (ImGui::Button("Prepare scene")) prepare_content(snapshot, false);
+        ImGui::SameLine();
+        ImGui::BeginDisabled(!production.has_selection);
+        if (ImGui::Button("Prepare selection")) prepare_content(snapshot, true);
+        ImGui::EndDisabled();
+        ImGui::EndDisabled();
+        ImGui::SameLine();
+        ImGui::BeginDisabled(!production.preparation_active);
+        if (ImGui::Button("Cancel preparation")) static_cast<void>(preparation_job->request_cancel());
+        ImGui::EndDisabled();
+        ImGui::SameLine();
+        ImGui::BeginDisabled(!snapshot.project_path.has_value() || production.preparation_active);
+        if (ImGui::Button("Publication status")) show_prepared_publication_status(snapshot);
+        ImGui::EndDisabled();
+        ImGui::SameLine();
+        ImGui::BeginDisabled(!production.can_export);
+        if (ImGui::Button("Export glTF")) export_interchange(snapshot, false);
+        ImGui::EndDisabled();
+        if (production.preparation_active) ImGui::TextDisabled("Preparation is running.");
+        ImGui::Separator();
+    }
+
     void draw_workspace_bar(const UiSnapshot& snapshot) {
         for (const auto& definition : carto::ui::workspace_registry()) {
             const auto workspace = definition.workspace;
@@ -16292,13 +16339,10 @@ struct DesktopState final : carto::studio::MaterialStudioHost {
                 }
 
             }
-            const bool preparation_active = preparation_job != nullptr &&
-                !carto::production::preparation_job_state_is_terminal(
-                    preparation_job->snapshot().state);
-            const bool can_export = snapshot.project_path.has_value() && !snapshot.dirty;
-            const bool has_preparation_selection =
-                !snapshot.selection.objects.empty() ||
-                snapshot.selection.component_object.has_value();
+            const auto production = production_availability(snapshot);
+            const bool preparation_active = production.preparation_active;
+            const bool can_export = production.can_export;
+            const bool has_preparation_selection = production.has_selection;
             if (ImGui::MenuItem("Prepare scene", "Ctrl+Alt+B", false,
                                 can_export && !preparation_active)) {
                 prepare_content(snapshot, false);
@@ -39728,6 +39772,8 @@ struct DesktopState final : carto::studio::MaterialStudioHost {
                 ImGui::TextColored(color(snapshot.colors.semantic_warning), "UI: %s", problem.message.c_str());
             }
         } else if (snapshot.bottom_panel == carto::ui::BottomPanel::assets) {
+            if (snapshot.workspace_kind == carto::ui::Workspace::production)
+                draw_production_strip(snapshot);
             const auto browser = carto::studio::build_mesh_asset_browser(
                 snapshot.objects, asset_browser_search.data(), snapshot.source_assets);
             if (!browser) {

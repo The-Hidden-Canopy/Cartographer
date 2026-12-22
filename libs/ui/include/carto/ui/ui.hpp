@@ -19,6 +19,7 @@
 #include <carto/market/market.hpp>
 #include <carto/runtime_api/client.hpp>
 #include <carto/surface/core.hpp>
+#include <carto/workspace/session.hpp>
 
 #include <array>
 #include <cstddef>
@@ -101,6 +102,7 @@ enum class Workspace {
     animate,
     review,
     ai,
+    production,
 };
 
 enum class Panel {
@@ -143,6 +145,7 @@ enum class ProjectRecordKind {
     rigs_and_motion,
     aging_layers,
     source_assets,
+    character_review_gates,
 };
 
 // A workspace definition is UI configuration, not project truth. The
@@ -1118,6 +1121,10 @@ struct EngineeringPathProjection {
 // The single workspace that owns writes to `kind`, if any.
 [[nodiscard]] std::optional<Workspace> workspace_record_writer(ProjectRecordKind kind);
 [[nodiscard]] const char* project_record_kind_name(ProjectRecordKind kind) noexcept;
+// The one workspace each character tool mode belongs to: Character for rig
+// through sim, Review for review gates. Character modes are tool modes inside
+// a workspace, never a second workspace list.
+[[nodiscard]] Workspace workspace_for_character_mode(workspace::CharacterMode mode) noexcept;
 [[nodiscard]] const char* panel_name(Panel panel) noexcept;
 [[nodiscard]] const char* bottom_panel_name(BottomPanel panel) noexcept;
 [[nodiscard]] const char* mesh_import_format_name(MeshImportFormat format) noexcept;
