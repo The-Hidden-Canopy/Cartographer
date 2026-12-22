@@ -5602,7 +5602,8 @@ struct DesktopState final : carto::studio::StudioHost {
     }
 
     // Bounded, atomically replaced local preferences holding the selected
-    // arrangement marker plus the current viewport view settings (kind, color
+    // arrangement marker, the material viewport lighting model, plus the
+    // current viewport view settings (kind, color
     // and spatial mode, and the current view's retained camera pose). The
     // view-settings payload reuses the studio codec verbatim; malformed or
     // oversized content falls back to defaults without touching the dock INIs.
@@ -5622,6 +5623,7 @@ struct DesktopState final : carto::studio::StudioHost {
         // header must not partially change the active arrangement. The marker
         // commits only once the whole header validated.
         carto::studio::WorkspaceArrangement parsed_arrangement = active_arrangement;
+        int parsed_lighting_model = material_lighting_model;
         std::string payload;
         bool payload_ready = false;
         std::size_t cursor = 0U;
@@ -5634,6 +5636,7 @@ struct DesktopState final : carto::studio::StudioHost {
                 if (line == "view_settings:") {
                     payload_ready = true;
                     active_arrangement = parsed_arrangement;
+                    material_lighting_model = parsed_lighting_model;
                     continue;
                 }
                 const std::size_t separator = line.find('=');
@@ -5647,6 +5650,15 @@ struct DesktopState final : carto::studio::StudioHost {
                         carto::studio::DockingWorkspace::classify_arrangement(value);
                     if (!classified.has_value()) return;
                     parsed_arrangement = *classified;
+                } else if (key == "lighting") {
+                    // Material viewport lighting model chosen in Display & shading.
+                    if (value == "standard") {
+                        parsed_lighting_model = 0;
+                    } else if (value == "vanta_photoreal") {
+                        parsed_lighting_model = 1;
+                    } else {
+                        return;
+                    }
                 } else {
                     return;
                 }
@@ -5658,6 +5670,7 @@ struct DesktopState final : carto::studio::StudioHost {
         if (!payload_ready) {
             // Header-only file: still a valid header, so the marker commits.
             active_arrangement = parsed_arrangement;
+            material_lighting_model = parsed_lighting_model;
             return;
         }
         if (!payload.empty()) {
@@ -5689,6 +5702,8 @@ struct DesktopState final : carto::studio::StudioHost {
         std::string text;
         text += "version=1\narrangement=";
         text += carto::studio::DockingWorkspace::arrangement_name(active_arrangement);
+        text += "\nlighting=";
+        text += material_lighting_model == 1 ? "vanta_photoreal" : "standard";
         text += "\nview_settings:\n";
         text += encoded;
 
