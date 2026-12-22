@@ -22,6 +22,9 @@
 #include <carto/production/prepared_publication.hpp>
 #include <carto/providers/registry.hpp>
 #include <carto/plugin_package/install.hpp>
+#include <carto/procedural/inspection.hpp>
+#include <carto/procedural/journal.hpp>
+#include <carto/procedural/recipe.hpp>
 #include <carto/project/project.hpp>
 #include <carto/project/condition_link_guard.hpp>
 #if defined(CARTO_CLI_HAS_LINKED_SCENE_PROVIDER)
@@ -967,6 +970,115 @@ int validate(const std::filesystem::path& path) {
               << "schema=" << document.value().schema_version() << " objects="
               << document.value().scene().size() << " meshes=" << document.value().meshes().size()
               << " revision=" << document.value().revision().value() << "\n";
+    return EXIT_SUCCESS;
+}
+
+// Read-only checks of the procedural contract files: shape, canonical bytes
+// and digest. Fitting a recipe to a generator needs that generator's
+// provider, which this CLI does not carry; the receipt says so.
+int inspect_asset_recipe(const std::filesystem::path& path) {
+    const auto text = read_bounded_text(path, carto::procedural::AssetRecipe::kMaxSerializedBytes, "asset recipe");
+    if (!text) { print_error(text.error()); return EXIT_FAILURE; }
+    const auto recipe = carto::procedural::AssetRecipe::deserialize(text.value());
+    if (!recipe) { print_error(recipe.error()); return EXIT_FAILURE; }
+    const auto canonical = recipe.value().serialize();
+    const auto digest = recipe.value().digest();
+    if (!canonical || !digest) { print_error(canonical ? digest.error() : canonical.error()); return EXIT_FAILURE; }
+    std::cout << "asset_recipe " << path << '\n'
+              << "generator=" << recipe.value().generator << " version=" << recipe.value().version
+              << " seed=" << recipe.value().seed << " numbers=" << recipe.value().numbers.size()
+              << " choices=" << recipe.value().choices.size() << '\n'
+              << "canonical_bytes=" << (canonical.value() == text.value() ? "yes" : "no")
+              << " digest=" << digest.value().hex() << '\n'
+              << "generator_fit=unchecked (needs the generator's provider)\n";
+    return EXIT_SUCCESS;
+}
+
+int inspect_recipe_journal(const std::filesystem::path& path) {
+    const auto text = read_bounded_text(path, carto::procedural::RecipeJournal::kMaxSerializedBytes, "recipe journal");
+    if (!text) { print_error(text.error()); return EXIT_FAILURE; }
+    const auto journal = carto::procedural::RecipeJournal::deserialize(text.value());
+    if (!journal) { print_error(journal.error()); return EXIT_FAILURE; }
+    const auto digest = journal.value().digest();
+    if (!digest) { print_error(digest.error()); return EXIT_FAILURE; }
+    std::size_t inspected = 0U;
+    for (const auto& step : journal.value().steps) if (step.summary) ++inspected;
+    std::cout << "recipe_journal " << path << '\n'
+              << "actor=" << journal.value().actor << " generator=" << journal.value().start.generator
+              << " version=" << journal.value().start.version << " steps=" << journal.value().steps.size()
+              << " inspected_steps=" << inspected << " digest=" << digest.value().hex() << '\n';
+    for (std::size_t i = 0U; i < journal.value().steps.size(); ++i) {
+        const auto& step = journal.value().steps[i];
+        std::cout << "step " << i << ' ' << carto::procedural::recipe_edit_kind_name(step.edit.kind);
+        if (step.edit.kind != carto::procedural::RecipeEditKind::set_seed) std::cout << ' ' << step.edit.parameter;
+        std::cout << " recipe=" << step.recipe_digest.hex() << " output=" << step.output_digest.hex()
+                  << " summary=" << (step.summary ? carto::procedural::inspection_summary_name(*step.summary)
+                                                  : std::string_view{"none"}) << '\n';
+    }
+    std::cout << "replay=unchecked (needs the generator's provider)\n";
+    return EXIT_SUCCESS;
+}
+
+int inspect_inspection_requirements(const std::filesystem::path& path) {
+    const auto text = read_bounded_text(path, carto::procedural::InspectionRequirements::kMaxSerializedBytes,
+                                        "inspection requirements");
+    if (!text) { print_error(text.error()); return EXIT_FAILURE; }
+    const auto requirements = carto::procedural::InspectionRequirements::deserialize(text.value());
+    if (!requirements) { print_error(requirements.error()); return EXIT_FAILURE; }
+    const auto digest = requirements.value().digest();
+    if (!digest) { print_error(digest.error()); return EXIT_FAILURE; }
+    std::cout << "inspection_requirements " << path << '\n'
+              << "document=" << requirements.value().document_id << " revision=" << requirements.value().revision
+              << " characteristics=" << requirements.value().characteristics.size()
+              << " digest=" << digest.value().hex() << '\n';
+    for (const auto& item : requirements.value().characteristics) {
+        std::cout << "characteristic " << item.id << ' ' << carto::procedural::inspection_measure_name(item.measure)
+                  << " lower=" << (item.lower ? std::to_string(*item.lower) : std::string{"none"})
+                  << " upper=" << (item.upper ? std::to_string(*item.upper) : std::string{"none"}) << '\n';
+    }
+    return EXIT_SUCCESS;
+}
+
+// Reports the schema a .carto was written with and what opening it would do,
+// without changing the file.
+int inspect_project_schema(const std::filesystem::path& path) {
+    const auto text = read_bounded_text(path, 4096U * 1024U * 1024ULL, "project");
+    if (!text) { print_error(text.error()); return EXIT_FAILURE; }
+    using carto::project::ProjectDocument;
+    const auto version = ProjectDocument::read_schema_version(text.value());
+    if (!version) { print_error(version.error()); return EXIT_FAILURE; }
+    std::cout << "project_schema " << path << '\n'
+              << "file_schema=" << version.value()
+              << " readable=" << ProjectDocument::kMinimumReadableSchemaVersion << '-'
+              << ProjectDocument::newest_readable_schema_version()
+              << " writes=" << ProjectDocument::kSchemaVersion << '\n';
+    const auto document = ProjectDocument::deserialize(text.value());
+    if (!document) {
+        std::cout << "open=refused\n";
+        print_error(document.error());
+        return EXIT_FAILURE;
+    }
+    std::cout << "open=" << (document.value().loaded_from_older_schema() ? "upgrades" : "current")
+              << " saved_schema=" << document.value().schema_version() << '\n';
+    return EXIT_SUCCESS;
+}
+
+// Opens the project through the same human Open action the desktop uses, so
+// an older schema is upgraded with its original kept beside it.
+int upgrade_project(const std::filesystem::path& path) {
+    carto::application::ApplicationSession session;
+    const auto opened = carto::application::HumanApplicationAccess::dispatch(
+        session, carto::application::OpenProjectAction{path});
+    if (!opened) { print_error(opened.error()); return EXIT_FAILURE; }
+    if (!opened.value().project_upgrade) {
+        std::cout << "upgrade=none reason=current_schema\n";
+        return EXIT_SUCCESS;
+    }
+    const auto& upgrade = *opened.value().project_upgrade;
+    std::cout << "upgrade=" << (upgrade.file_rewritten ? "saved" : "in_memory")
+              << " from_schema=" << upgrade.from_schema << " to_schema=" << upgrade.to_schema;
+    if (upgrade.file_rewritten) std::cout << " backup=" << upgrade.backup_path.string();
+    std::cout << '\n' << carto::application::project_upgrade_summary(upgrade) << '\n';
     return EXIT_SUCCESS;
 }
 
@@ -9675,6 +9787,11 @@ void usage(std::ostream& output) {
            << "  cartographer_cli scientific-reference-demo <project.carto>\n"
            << "  cartographer_cli validate <project.carto>\n"
            << "  cartographer_cli inspect-scientific <project.carto>\n"
+           << "  cartographer_cli inspect-project-schema <project.carto>\n"
+           << "  cartographer_cli upgrade-project <project.carto>\n"
+           << "  cartographer_cli inspect-asset-recipe <recipe.txt>\n"
+           << "  cartographer_cli inspect-recipe-journal <journal.txt>\n"
+           << "  cartographer_cli inspect-inspection-requirements <requirements.txt>\n"
            << "  cartographer_cli inspect-garment <project.carto> <mesh-id> [--expect-sha256 <garment-digest>]\n"
            << "  cartographer_cli export-sequence-fasta <project.carto> <sequence.fasta>\n"
            << "  cartographer_cli import-sequence-fasta <sequence.fasta> <assembly> <sample-reference> <project.carto>\n"
@@ -9804,6 +9921,21 @@ int main(int argc, char** argv) {
     }
     if (command == "inspect-scientific" && argc == 3) {
         return inspect_scientific(argv[2]);
+    }
+    if (command == "inspect-asset-recipe" && argc == 3) {
+        return inspect_asset_recipe(argv[2]);
+    }
+    if (command == "inspect-recipe-journal" && argc == 3) {
+        return inspect_recipe_journal(argv[2]);
+    }
+    if (command == "inspect-inspection-requirements" && argc == 3) {
+        return inspect_inspection_requirements(argv[2]);
+    }
+    if (command == "inspect-project-schema" && argc == 3) {
+        return inspect_project_schema(argv[2]);
+    }
+    if (command == "upgrade-project" && argc == 3) {
+        return upgrade_project(argv[2]);
     }
     if (command == "inspect-garment") {
         if (argc == 4) return inspect_garment(argv[2], argv[3], std::nullopt);

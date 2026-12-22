@@ -15,6 +15,7 @@ target_link_libraries(cartographer_cli
         carto_io
         carto_production
         carto_providers
+        carto_procedural
         carto_plugin_package
         carto_web_geometry_compile
         carto_web_geometry_package

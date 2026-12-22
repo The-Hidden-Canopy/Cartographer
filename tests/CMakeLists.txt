@@ -81,6 +81,18 @@ target_link_libraries(cartographer_modifier_stack_tests PRIVATE carto_geometry)
 carto_target(cartographer_modifier_stack_tests)
 add_test(NAME cartographer_modifier_stack_tests COMMAND cartographer_modifier_stack_tests)
 
+if(TARGET cartographer_cli)
+    add_test(
+        NAME cartographer_contract_cli_tests
+        COMMAND
+            ${CMAKE_COMMAND}
+            "-DCARTO_CLI=$<TARGET_FILE:cartographer_cli>"
+            "-DCARTO_FIXTURE_PROJECT=${PROJECT_SOURCE_DIR}/examples/first-block/first-block.carto"
+            "-DCARTO_BINARY_DIR=${CMAKE_CURRENT_BINARY_DIR}"
+            -P "${CMAKE_CURRENT_SOURCE_DIR}/run_contract_cli_tests.cmake"
+    )
+endif()
+
 add_executable(cartographer_project_upgrade_tests project_upgrade_tests.cpp)
 target_link_libraries(cartographer_project_upgrade_tests PRIVATE carto_application)
 target_compile_definitions(cartographer_project_upgrade_tests PRIVATE
