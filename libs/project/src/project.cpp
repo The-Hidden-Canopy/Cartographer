@@ -6624,6 +6624,7 @@ core::Result<void> ProjectDocument::validate() const {
 void ProjectDocument::swap(ProjectDocument& other) noexcept {
     name_.swap(other.name_);
     source_namespace_.swap(other.source_namespace_);
+    std::swap(loaded_schema_version_, other.loaded_schema_version_);
     scene_.swap(other.scene_);
     meshes_.swap(other.meshes_);
     topology_receipts_.swap(other.topology_receipts_);
@@ -7016,7 +7017,60 @@ std::string ProjectDocument::serialize() const {
     return output.str();
 }
 
+core::Result<std::uint32_t> ProjectDocument::read_schema_version(std::string_view text) {
+    std::istringstream input{std::string(text.substr(0U, std::min<std::size_t>(text.size(), 256U)))};
+    input.imbue(std::locale::classic());
+    std::string magic;
+    if (!(input >> magic) || magic != kMagic) {
+        return core::Result<std::uint32_t>::failure(
+            parse_error("this is not a Cartographer project file (its header is missing or invalid)"));
+    }
+    auto version = read_uint(input, "schema version");
+    if (!version) return core::Result<std::uint32_t>::failure(version.error());
+    if (version.value() > std::numeric_limits<std::uint32_t>::max()) {
+        return core::Result<std::uint32_t>::failure(parse_error("project schema version is out of range"));
+    }
+    return core::Result<std::uint32_t>::success(static_cast<std::uint32_t>(version.value()));
+}
+
 core::Result<ProjectDocument> ProjectDocument::deserialize(std::string_view text) {
+    if (text.size() > kMaxSerializedProjectBytes) {
+        return core::Result<ProjectDocument>::failure(parse_error(
+            "project text exceeds the configured Cartographer project size limit"));
+    }
+    const auto version = read_schema_version(text);
+    if (!version) return core::Result<ProjectDocument>::failure(version.error());
+    const std::string readable = "schemas " + std::to_string(kMinimumReadableSchemaVersion) + " to " +
+        std::to_string(newest_readable_schema_version());
+    if (version.value() > newest_readable_schema_version()) {
+        return core::Result<ProjectDocument>::failure(Diagnostic(ErrorCode::version_mismatch,
+            "This project was saved with Cartographer project schema " + std::to_string(version.value()) +
+            ", which is newer than this build reads (" + readable + "). Open it with a Cartographer "
+            "build that reads schema " + std::to_string(version.value()) + ". The file was not changed."));
+    }
+    if (version.value() < kMinimumReadableSchemaVersion) {
+        return core::Result<ProjectDocument>::failure(Diagnostic(ErrorCode::version_mismatch,
+            "This project declares schema " + std::to_string(version.value()) + ", which no Cartographer "
+            "build wrote; this build reads " + readable + ". The file was not changed."));
+    }
+    auto parsed = deserialize_current_model(text);
+    if (!parsed) {
+        if (version.value() >= kSchemaVersion) return parsed;
+        // An older file that the current reader refuses needs a migration for
+        // the record that failed; say so instead of reporting a bare parse error.
+        auto explained = Diagnostic(parsed.error().code,
+            "This project uses Cartographer project schema " + std::to_string(version.value()) +
+            " and could not be upgraded to schema " + std::to_string(kSchemaVersion) + ": " +
+            parsed.error().message + ". Upgrading it needs a schema " + std::to_string(version.value()) +
+            " migration for that record in Cartographer. The file was not changed.");
+        explained.context = parsed.error().context;
+        return core::Result<ProjectDocument>::failure(std::move(explained));
+    }
+    parsed.value().loaded_schema_version_ = version.value();
+    return parsed;
+}
+
+core::Result<ProjectDocument> ProjectDocument::deserialize_current_model(std::string_view text) {
     if (text.size() > kMaxSerializedProjectBytes) {
         return core::Result<ProjectDocument>::failure(parse_error(
             "project text exceeds the configured Cartographer project size limit"));

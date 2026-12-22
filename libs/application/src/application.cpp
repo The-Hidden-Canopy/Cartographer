@@ -26,6 +26,7 @@
 #include <limits>
 #include <set>
 #include <span>
+#include <fstream>
 #include <sstream>
 #include <string_view>
 #include <tuple>
@@ -2688,7 +2689,73 @@ ApplicationSession::ApplicationSession(
     static_cast<void>(tools_.register_builtin_tools());
 }
 
+std::string project_upgrade_summary(const ProjectUpgradeReceipt& upgrade) {
+    const std::string schemas = "project schema " + std::to_string(upgrade.from_schema) +
+        " to " + std::to_string(upgrade.to_schema);
+    if (upgrade.file_rewritten) {
+        return "Upgraded this project from " + schemas + " and saved it. The original file is kept at " +
+            upgrade.backup_path.filename().string() + " for older Cartographer builds.";
+    }
+    return "Opened this project from " + schemas + " in memory; the file on disk stays at schema " +
+        std::to_string(upgrade.from_schema) + " until you save it.";
+}
+
 namespace {
+
+// Keeps the exact bytes of an older project beside it before an upgrade
+// rewrites it: <stem>.schema-<N>.carto, or a numbered name when a different
+// file already holds that name. An identical existing backup is reused.
+core::Result<std::filesystem::path> keep_project_upgrade_backup(
+    const std::filesystem::path& project_path, std::uint32_t from_schema) {
+    using Result = core::Result<std::filesystem::path>;
+    const auto read_bytes = [](const std::filesystem::path& path) -> std::optional<std::string> {
+        std::error_code error;
+        const auto native = core::native_io_path(path, error);
+        if (error) return std::nullopt;
+        std::ifstream input(native, std::ios::binary);
+        if (!input) return std::nullopt;
+        std::ostringstream bytes;
+        bytes << input.rdbuf();
+        if (!input.good() && !input.eof()) return std::nullopt;
+        return bytes.str();
+    };
+    const auto original = read_bytes(project_path);
+    if (!original) return Result::failure(core::Diagnostic(core::ErrorCode::io_error,
+        "the project could not be read again to keep a backup before upgrading; the file was not changed"));
+    const auto stem = project_path.stem().string() + ".schema-" + std::to_string(from_schema);
+    const auto extension = project_path.extension().string();
+    for (unsigned attempt = 1U; attempt <= 99U; ++attempt) {
+        auto candidate = project_path.parent_path() /
+            (stem + (attempt == 1U ? std::string{} : "-" + std::to_string(attempt)) + extension);
+        std::error_code error;
+        const auto native = core::native_io_path(candidate, error);
+        if (error) break;
+        if (std::filesystem::exists(native, error)) {
+            if (error) break;
+            const auto existing = read_bytes(candidate);
+            if (existing && *existing == *original) return Result::success(std::move(candidate));
+            continue;
+        }
+        {
+            std::ofstream output(native, std::ios::binary | std::ios::trunc);
+            output.write(original->data(), static_cast<std::streamsize>(original->size()));
+            output.flush();
+            if (!output) {
+                std::filesystem::remove(native, error);
+                break;
+            }
+        }
+        const auto written = read_bytes(candidate);
+        if (!written || *written != *original) {
+            std::filesystem::remove(native, error);
+            break;
+        }
+        return Result::success(std::move(candidate));
+    }
+    return Result::failure(core::Diagnostic(core::ErrorCode::io_error,
+        "a backup of the schema " + std::to_string(from_schema) +
+        " project could not be written beside it, so it was not upgraded; the file was not changed"));
+}
 
 // Shared recovery classification for the leased static inspection entry
 // point and for an open that already holds the project writer lease. Callers
@@ -5696,6 +5763,23 @@ core::Result<DispatchReceipt> ApplicationSession::open_project(const OpenProject
     if (!prepared_journal) {
         return failure(prepared_journal.error().with_context("open project journal"));
     }
+    // An older file is upgraded on open while the writer lease is held: the
+    // original bytes are kept beside it first, then the current schema is
+    // saved atomically. Any failure leaves the original file untouched.
+    std::optional<ProjectUpgradeReceipt> upgrade;
+    if (loaded.value().loaded_from_older_schema()) {
+        upgrade = ProjectUpgradeReceipt{loaded.value().loaded_schema_version(),
+            loaded.value().schema_version(), false, {}};
+        if (!linked_scene && action.options.upgrade_older_schema) {
+            auto backup = keep_project_upgrade_backup(action.path, upgrade->from_schema);
+            if (!backup) return failure(backup.error().with_context("upgrade project"));
+            const auto saved = loaded.value().save_atomic_unlocked(action.path);
+            if (!saved) return failure(saved.error().with_context(
+                "upgrade project; the original file was not changed"));
+            upgrade->file_rewritten = true;
+            upgrade->backup_path = std::move(backup).value();
+        }
+    }
     const core::Revision before = document_.revision();
     document_ = std::move(loaded.value());
     viewport_mesh_cache_.clear();
@@ -5711,7 +5795,9 @@ core::Result<DispatchReceipt> ApplicationSession::open_project(const OpenProject
     } else {
         ++project_generation_;
     }
-    return accepted("Open Project", before);
+    auto receipt = accepted("Open Project", before);
+    if (receipt && upgrade) receipt.value().project_upgrade = std::move(upgrade);
+    return receipt;
 }
 
 core::Result<DispatchReceipt> ApplicationSession::recover_project(

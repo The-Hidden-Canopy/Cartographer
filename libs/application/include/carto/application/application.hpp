@@ -1103,6 +1103,22 @@ struct ParameterPayload {
     std::optional<bool> preserve_face_deletion_attributes{};
 };
 
+// What opening an older-schema project did. A file this build can rewrite
+// is upgraded on open: its exact original bytes are kept at backup_path and
+// the project is saved at to_schema. A linked CONDITION scene is not
+// rewritten on open, because its companions are bound to the file, and an
+// open with upgrade_older_schema off leaves the file as it is; both are
+// upgraded in memory only and file_rewritten stays false.
+struct ProjectUpgradeReceipt {
+    std::uint32_t from_schema = 0U;
+    std::uint32_t to_schema = 0U;
+    bool file_rewritten = false;
+    std::filesystem::path backup_path;
+};
+
+// One sentence for the person who opened the project.
+[[nodiscard]] std::string project_upgrade_summary(const ProjectUpgradeReceipt& upgrade);
+
 struct DispatchReceipt {
     std::string action;
     core::Revision revision_before;
@@ -1118,6 +1134,8 @@ struct DispatchReceipt {
     // the durable journal; that receipt carries OperationSource::recovery so
     // callers can surface the automatic provenance like explicit recovery.
     bool automatic_recovery_applied = false;
+    // Set only when an open read a project written with an older schema.
+    std::optional<ProjectUpgradeReceipt> project_upgrade{};
 };
 
 struct NewProjectAction {
@@ -1131,6 +1149,11 @@ struct OpenProjectOptions {
     // through the same replay path as the explicit recovery action; any other
     // state keeps the existing open behavior.
     bool auto_recover = false;
+    // An older-schema project is upgraded on open: a backup of the original
+    // is kept beside it and the current schema is saved. Turn this off for
+    // reads that must leave the file untouched; the project is then upgraded
+    // in memory only, and the file changes on the next save.
+    bool upgrade_older_schema = true;
 };
 
 struct OpenProjectAction {

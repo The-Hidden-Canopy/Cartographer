@@ -5803,6 +5803,9 @@ struct DesktopState final : carto::studio::MaterialStudioHost {
             action_feedback += "\nWarning: " +
                 std::to_string(result.value().warnings.size() - shown_warnings) +
                 " additional warnings are not shown.";
+        if (result.value().project_upgrade)
+            action_feedback += "\n" + carto::application::project_upgrade_summary(
+                *result.value().project_upgrade);
         action_feedback_error = false;
         return true;
     }
@@ -40548,8 +40551,10 @@ int run(HINSTANCE instance, int show_command) {
             fixture && state.material_profile_remaining) {
             // Local diagnostic entry point uses the same project action as File/Open.
             // It neither saves nor changes the source scene for the timing workload.
+            carto::application::OpenProjectOptions fixture_options;
+            fixture_options.upgrade_older_schema = false;
             static_cast<void>(state.dispatch(carto::application::OpenProjectAction{
-                std::filesystem::path(fixture)}));
+                std::filesystem::path(fixture), false, fixture_options}));
             state.material_viewport_enabled = true;
             state.viewport_edit_paused = true;
             state.material_viewport_authored_camera = true;

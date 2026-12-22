@@ -394,7 +394,17 @@ public:
 
     [[nodiscard]] static core::Result<ProjectDocument> create(std::string name);
     [[nodiscard]] static core::Result<ProjectDocument> load(const std::filesystem::path& path);
+    // Reads any schema from kMinimumReadableSchemaVersion up to the newest
+    // this build writes into the current model. A file this build cannot read
+    // is refused with a message naming its schema and the work needed to
+    // open it; nothing is ever written by a read.
     [[nodiscard]] static core::Result<ProjectDocument> deserialize(std::string_view text);
+    // Reads only the header and returns the schema the text was written with.
+    [[nodiscard]] static core::Result<std::uint32_t> read_schema_version(std::string_view text);
+    // The newest schema this build can read.
+    [[nodiscard]] static constexpr std::uint32_t newest_readable_schema_version() noexcept {
+        return kRetargetClipSchemaVersion;
+    }
 
     [[nodiscard]] core::Result<SaveReceipt> save_atomic(const std::filesystem::path& path) const;
     [[nodiscard]] std::string serialize() const;
@@ -532,6 +542,15 @@ public:
     [[nodiscard]] core::Revision revision() const noexcept { return revision_; }
     [[nodiscard]] std::uint32_t schema_version() const noexcept {
         return retarget_clips_.empty() ? kSchemaVersion : kRetargetClipSchemaVersion;
+    }
+    // The schema of the text this document was read from; zero for a
+    // document that was created rather than read. Saving always writes
+    // schema_version(), so a smaller value means the file is out of date.
+    [[nodiscard]] std::uint32_t loaded_schema_version() const noexcept {
+        return loaded_schema_version_;
+    }
+    [[nodiscard]] bool loaded_from_older_schema() const noexcept {
+        return loaded_schema_version_ != 0U && loaded_schema_version_ < schema_version();
     }
 
 private:
@@ -825,8 +844,11 @@ private:
         const std::filesystem::path& path) const;
     void bump_revision() noexcept { revision_ = revision_.next(); }
 
+    [[nodiscard]] static core::Result<ProjectDocument> deserialize_current_model(std::string_view text);
+
     std::string name_ = "Untitled";
     std::string source_namespace_;
+    std::uint32_t loaded_schema_version_ = 0U;
     scene::Scene scene_;
     std::map<std::uint64_t, geometry::EditableMesh> meshes_;
     std::map<std::string, geometry::CurvePath> curve_paths_;
