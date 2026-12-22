@@ -1219,6 +1219,52 @@ void native_shadow_cases(d3d12::AuthoringViewport &renderer, const std::filesyst
     std::cout << "native directional shadow spatial coverage, masked transmission, warm reuse, "
                  "camera/motion and reopen passed\n";
 }
+void native_contact_shadow_cases(d3d12::AuthoringViewport &renderer) {
+    auto f = shadow_fixture();
+    auto r = shadow_request(f);
+    r.width = r.height = 192;
+    r.lighting_model = production::AuthoringLightingModel::vanta_photoreal;
+    r.shadows.radius = 2;
+    auto source = std::make_shared<const project::ProjectDocument>(f.document);
+    const auto plain = take(renderer.render(source, r));
+    auto contact_request = r;
+    contact_request.screen_contact_shadows = true;
+    const auto contact = take(renderer.render(source, contact_request));
+    check(contact.draw_calls > plain.draw_calls,
+          "screen contact shadows add an opaque surface re-shading pass");
+    check(contact.logical_resident_bytes >= plain.logical_resident_bytes + std::uint64_t(r.width) * r.height * 4U,
+          "screen contact shadows report their depth snapshot");
+    unsigned darker = 0, compared = 0;
+    for (std::size_t p = 0; p < plain.image.objects.size(); ++p) {
+        check(plain.image.objects[p] == contact.image.objects[p] &&
+                  plain.image.depth[p] == contact.image.depth[p],
+              "screen contact shadows preserve picking and depth");
+        if (!plain.image.objects[p]) continue;
+        ++compared;
+        const auto before = plain.image.linear_hdr[p].x, after = contact.image.linear_hdr[p].x;
+        check(std::isfinite(after) && after <= before * 1.002 + 1e-4,
+              "screen contact shadows only remove primary light");
+        darker += after < before * .98;
+    }
+    std::cout << "contact shadow samples: compared=" << compared << " darker=" << darker << '\n';
+    check(compared > 1000, "contact shadow test covers visible surfaces");
+    auto standard = contact_request;
+    standard.lighting_model = production::AuthoringLightingModel::standard;
+    auto standard_plain = standard;
+    standard_plain.screen_contact_shadows = false;
+    check(take(renderer.render(source, standard)).image.display_rgba8 ==
+              take(renderer.render(source, standard_plain)).image.display_rgba8,
+          "standard lighting ignores screen contact shadow requests");
+    auto starved = contact_request;
+    starved.refraction.snapshot_budget_bytes = 0;
+    const auto fallback = take(renderer.render(source, starved));
+    check(std::any_of(fallback.image.diagnostics.begin(), fallback.image.diagnostics.end(),
+              [](const auto &d) { return d.find("Screen contact shadows unavailable") != std::string::npos; }),
+          "an exhausted snapshot budget reports contact shadows as unavailable");
+    check(take(renderer.render(source, contact_request)).image.display_rgba8 == contact.image.display_rgba8,
+          "contact shadows recover after a budget fallback with identical appearance");
+}
+
 void native_surface_cases(d3d12::AuthoringViewport &renderer, const std::filesystem::path &output) {
     auto f = fixture();
     mutate(f.document, [&](auto &tx) { okay(tx.replace_mesh(f.front_mesh, uv_triangle())); });
@@ -1589,6 +1635,12 @@ int main(int argc, char **argv) {
             check(test_device->debug_receipts().empty(), "scene refraction GPU debug validation is clean");
             return 0;
         }
+        if (argc == 2 && std::string_view(argv[1]) == "--contact-shadows-only") {
+            native_contact_shadow_cases(*renderer);
+            for (const auto &message : test_device->debug_receipts()) std::cerr << message << '\n';
+            check(test_device->debug_receipts().empty(), "contact shadow GPU debug validation is clean");
+            return 0;
+        }
         if (argc == 2 && std::string_view(argv[1]) == "--vertex-color-only") {
             native_vertex_color_cases(*renderer);
             return 0;
@@ -1818,6 +1870,7 @@ int main(int argc, char **argv) {
                              argc > 1 ? std::filesystem::path(argv[1]) : std::filesystem::path{});
         native_shadow_cases(*renderer,
                             argc > 1 ? std::filesystem::path(argv[1]) : std::filesystem::path{});
+        native_contact_shadow_cases(*renderer);
         native_environment_cases(*renderer, argc > 1 ? std::filesystem::path(argv[1])
                                                      : std::filesystem::path{});
         native_glass_fresnel_cases(*renderer);

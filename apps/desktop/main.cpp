@@ -4050,6 +4050,8 @@ struct DesktopState final : carto::studio::StudioHost {
     int material_area_light_quality = 0;
     // 0 standard, 1 VANTA photoreal (production::AuthoringLightingModel).
     int material_lighting_model = 0;
+    // VANTA screen-space contact shadows; used only with VANTA photoreal.
+    bool material_contact_shadows = false;
     int material_environment_quality = 0;
     bool material_viewport_screen_refraction = true;
     std::string material_viewport_key;
@@ -5624,6 +5626,7 @@ struct DesktopState final : carto::studio::StudioHost {
         // commits only once the whole header validated.
         carto::studio::WorkspaceArrangement parsed_arrangement = active_arrangement;
         int parsed_lighting_model = material_lighting_model;
+        bool parsed_contact_shadows = material_contact_shadows;
         std::string payload;
         bool payload_ready = false;
         std::size_t cursor = 0U;
@@ -5637,6 +5640,7 @@ struct DesktopState final : carto::studio::StudioHost {
                     payload_ready = true;
                     active_arrangement = parsed_arrangement;
                     material_lighting_model = parsed_lighting_model;
+                    material_contact_shadows = parsed_contact_shadows;
                     continue;
                 }
                 const std::size_t separator = line.find('=');
@@ -5659,6 +5663,14 @@ struct DesktopState final : carto::studio::StudioHost {
                     } else {
                         return;
                     }
+                } else if (key == "contact_shadows") {
+                    if (value == "on") {
+                        parsed_contact_shadows = true;
+                    } else if (value == "off") {
+                        parsed_contact_shadows = false;
+                    } else {
+                        return;
+                    }
                 } else {
                     return;
                 }
@@ -5671,6 +5683,7 @@ struct DesktopState final : carto::studio::StudioHost {
             // Header-only file: still a valid header, so the marker commits.
             active_arrangement = parsed_arrangement;
             material_lighting_model = parsed_lighting_model;
+            material_contact_shadows = parsed_contact_shadows;
             return;
         }
         if (!payload.empty()) {
@@ -5704,6 +5717,8 @@ struct DesktopState final : carto::studio::StudioHost {
         text += carto::studio::DockingWorkspace::arrangement_name(active_arrangement);
         text += "\nlighting=";
         text += material_lighting_model == 1 ? "vanta_photoreal" : "standard";
+        text += "\ncontact_shadows=";
+        text += material_contact_shadows ? "on" : "off";
         text += "\nview_settings:\n";
         text += encoded;
 
@@ -17751,6 +17766,11 @@ struct DesktopState final : carto::studio::StudioHost {
                 ImGui::Combo("Lighting", &material_lighting_model, "Standard\0 VANTA photoreal\0");
                 if (ImGui::IsItemHovered())
                     ImGui::SetTooltip("VANTA photoreal adds colored multi-bounce occlusion, multiple-scattering reflection, specular occlusion and contact-hardening shadows. GPU viewport only; the CPU reference stays standard.");
+                ImGui::BeginDisabled(material_lighting_model != 1);
+                ImGui::Checkbox("Contact shadows", &material_contact_shadows);
+                ImGui::EndDisabled();
+                if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
+                    ImGui::SetTooltip("VANTA's screen-space contact shadow for the main light. Adds a second pass over opaque surfaces. Needs VANTA photoreal lighting and shadows on.");
                 ImGui::Checkbox("Scene refraction", &material_viewport_screen_refraction);
                 if (ImGui::IsItemHovered())
                     ImGui::SetTooltip("Uses a bounded opaque-scene snapshot on the GPU. Misses and budget limits use the environment; layered glass is approximate.");
@@ -18177,6 +18197,7 @@ struct DesktopState final : carto::studio::StudioHost {
                 request.lighting_model = carto::production::AuthoringLightingModel::vanta_photoreal;
                 // VANTA's contact-hardening filter needs a radius above one texel.
                 request.shadows.radius = 2;
+                request.screen_contact_shadows = material_contact_shadows;
             }
             if (material_environment_quality > 0) {
                 constexpr carto::production::EnvironmentLightingQuality quality[] = {
@@ -18255,6 +18276,7 @@ struct DesktopState final : carto::studio::StudioHost {
                 << ':' << request.camera.value_or(carto::scene::ObjectId{}).value
                 << ':' << material_viewport_authored_camera << ':' << request.area_light_samples_per_axis
                 << ':' << static_cast<int>(request.lighting_model)
+                << ':' << request.screen_contact_shadows
                 << ':' << material_environment_quality
                 << ':' << request.refraction.enabled;
 #if defined(CARTO_DESKTOP_ASYNC_READBACK) || defined(CARTO_DESKTOP_RESIDENT_WORKER)

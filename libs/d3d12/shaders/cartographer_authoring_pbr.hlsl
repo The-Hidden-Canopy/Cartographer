@@ -65,6 +65,14 @@ Texture2D<float> authoring_shadow : register(t7);
 Texture2D<float4> refraction_color : register(t9);
 Texture2D<float> refraction_depth : register(t10);
 #endif
+#ifdef CARTO_CONTACT_SHADOW
+#ifdef CARTO_SCENE_REFRACTION
+#error "contact shadows and scene refraction use separate pipelines"
+#endif
+// Opaque depth snapshot for VANTA's screen-space contact shadow. It shares the
+// reserved scene-copy slot 10; material maps stay in 11..16.
+Texture2D<float> contact_depth : register(t10);
+#endif
 float4 light_word(uint x) { return authoring_lighting.Load(int3(x,0,0)); }
 // Word 3 w selects VANTA's photoreal lighting model (AuthoringLightingModel).
 bool vanta_lighting() { return light_word(3).w==1; }
@@ -111,6 +119,59 @@ float vanta_shadow_visibility(float2 uv,float receiver,float2 gradient,float bia
     }
     return invalid_depth ? -1 : lit/9;
 }
+#ifdef CARTO_CONTACT_SHADOW
+float4x4 contact_inverse(float4x4 m) {
+    const float b00=m[0][0]*m[1][1]-m[0][1]*m[1][0],b01=m[0][0]*m[1][2]-m[0][2]*m[1][0];
+    const float b02=m[0][0]*m[1][3]-m[0][3]*m[1][0],b03=m[0][1]*m[1][2]-m[0][2]*m[1][1];
+    const float b04=m[0][1]*m[1][3]-m[0][3]*m[1][1],b05=m[0][2]*m[1][3]-m[0][3]*m[1][2];
+    const float b06=m[2][0]*m[3][1]-m[2][1]*m[3][0],b07=m[2][0]*m[3][2]-m[2][2]*m[3][0];
+    const float b08=m[2][0]*m[3][3]-m[2][3]*m[3][0],b09=m[2][1]*m[3][2]-m[2][2]*m[3][1];
+    const float b10=m[2][1]*m[3][3]-m[2][3]*m[3][1],b11=m[2][2]*m[3][3]-m[2][3]*m[3][2];
+    const float det=b00*b11-b01*b10+b02*b09+b03*b08-b04*b07+b05*b06;
+    float4x4 r;
+    r[0]=float4(m[1][1]*b11-m[1][2]*b10+m[1][3]*b09,m[0][2]*b10-m[0][1]*b11-m[0][3]*b09,
+                m[3][1]*b05-m[3][2]*b04+m[3][3]*b03,m[2][2]*b04-m[2][1]*b05-m[2][3]*b03);
+    r[1]=float4(m[1][2]*b08-m[1][0]*b11-m[1][3]*b07,m[0][0]*b11-m[0][2]*b08+m[0][3]*b07,
+                m[3][2]*b02-m[3][0]*b05-m[3][3]*b01,m[2][0]*b05-m[2][2]*b02+m[2][3]*b01);
+    r[2]=float4(m[1][0]*b10-m[1][1]*b08+m[1][3]*b06,m[0][1]*b08-m[0][0]*b10-m[0][3]*b06,
+                m[3][0]*b04-m[3][1]*b02+m[3][3]*b00,m[2][1]*b02-m[2][0]*b04-m[2][3]*b00);
+    r[3]=float4(m[1][1]*b07-m[1][0]*b09-m[1][2]*b06,m[0][0]*b09-m[0][1]*b07+m[0][2]*b06,
+                m[3][1]*b01-m[3][0]*b03-m[3][2]*b00,m[2][0]*b03-m[2][1]*b01+m[2][2]*b00);
+    return r/det;
+}
+// VANTA mesh_standard.frag screen_contact_shadow: a 12-step, 0.35-unit march
+// toward the light against the opaque depth snapshot. Each hit is rebuilt as
+// a world point, coplanar receivers are ignored, and the miss distance to the
+// ray softens the occlusion with distance along it.
+float screen_contact_shadow(float3 p,float3 n,float3 l) {
+    uint width,height;contact_depth.GetDimensions(width,height);
+    const float2 extent=float2(width,height);
+    const float4x4 inverse_clip=contact_inverse(view_projection);
+    const float3 origin=p+n*.025;
+    float visibility=1;
+    [loop] for(uint i=1u;i<=12u;++i) {
+        const float t=.35*float(i)/12.0;
+        const float4 clip=mul(view_projection,float4(origin+l*t,1));
+        if(!all(isfinite(clip)) || clip.w<=1e-8) break;
+        const float3 ndc=clip.xyz/clip.w;
+        if(abs(ndc.x)>=1 || abs(ndc.y)>=1 || ndc.z<0 || ndc.z>1) break;
+        const int2 location=min(int2((ndc.xy*float2(.5,-.5)+.5)*extent),int2(width,height)-1);
+        const float sampled=contact_depth.Load(int3(location,0));
+        if(!isfinite(sampled) || sampled<0 || sampled>=.999999 || ndc.z<=sampled) continue;
+        const float4 candidate=mul(inverse_clip,float4(ndc.xy,sampled,1));
+        if(!all(isfinite(candidate)) || abs(candidate.w)<1e-6) continue;
+        const float3 hit=candidate.xyz/candidate.w;
+        if(!all(isfinite(hit))) continue;
+        if(dot(hit-p,n)<.015) continue;
+        const float along=dot(hit-origin,l);
+        if(along<.01 || along>t+.03) continue;
+        const float miss=length(hit-(origin+l*along));
+        const float radius=.02+t*.04;
+        visibility=min(visibility,smoothstep(radius*.25,radius,miss));
+    }
+    return visibility;
+}
+#endif
 float shadow_visibility(float3 world,float3 normal,float3 light) {
     float4 settings=light_word(5);
     if(settings.x==0) return 1;
@@ -570,9 +631,20 @@ float4 PSMain(VertexOutput input, uint primitive : SV_PrimitiveID,
         max(4.0 * coat_n_dot_l * coat_n_dot_v, 1e-12);
 #ifdef CARTO_AUTHORING_VIEWPORT
     const float4 light_radiance_range=light_word(4);
-    const float shadow=((n_dot_l>0 && n_dot_v>0) || (coat_n_dot_l>0 && coat_n_dot_v>0))
+    const bool primary_lit=(n_dot_l>0 && n_dot_v>0) || (coat_n_dot_l>0 && coat_n_dot_v>0);
+#ifdef CARTO_CONTACT_SHADOW
+    float shadow=primary_lit ? shadow_visibility(input.world_position,receiver_plane,light_direction) : 1;
+    if(shadow<0) return float4(0,0,0,-((abs(camera_position_and_view.w)-1)*65536+primitive+1));
+    if(primary_lit && shadow>0) {
+        // March from the surface side the camera sees, as the shading normal does.
+        const float3 contact_normal=(front_facing==(input.orientation<0.0)) ? -geometric_normal : geometric_normal;
+        shadow*=screen_contact_shadow(input.world_position,contact_normal,light_direction);
+    }
+#else
+    const float shadow=primary_lit
         ? shadow_visibility(input.world_position,receiver_plane,light_direction) : 1;
     if(shadow<0) return float4(0,0,0,-((abs(camera_position_and_view.w)-1)*65536+primitive+1));
+#endif
 #else
     const float shadow = saturate(light_radiance_range.w);
 #endif

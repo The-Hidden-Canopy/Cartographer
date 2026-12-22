@@ -59,6 +59,10 @@ void scene_contract() {
     check(take(production::render_authoring_viewport(f.document, vanta)).display_rgba8 ==
               shadowed.display_rgba8,
           "the CPU reference renderer keeps the standard model for VANTA requests");
+    vanta.screen_contact_shadows = true;
+    check(take(production::render_authoring_viewport(f.document, vanta)).display_rgba8 ==
+              shadowed.display_rgba8,
+          "the CPU reference renderer ignores screen contact shadow requests");
     unsigned dark = 0, lit = 0;
     for (std::size_t p = 0; p < direct.objects.size(); ++p) {
         check(direct.objects[p] == shadowed.objects[p] && direct.depth[p] == shadowed.depth[p],

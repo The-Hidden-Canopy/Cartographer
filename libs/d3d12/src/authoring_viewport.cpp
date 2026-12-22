@@ -287,6 +287,8 @@ Prepared prepare(const project::ProjectDocument &document,
     auto phase = Clock::now();
     need(document.validate());
     timing.prepare_validate_ms += elapsed(phase);
+    const bool contact_surfaces = request.screen_contact_shadows &&
+        request.lighting_model == production::AuthoringLightingModel::vanta_photoreal;
     Prepared out;
     out.view = resolve_view(document, request);
     for (const auto &[id, l] : document.presentation_catalog().lights()) {
@@ -448,8 +450,10 @@ Prepared prepare(const project::ProjectDocument &document,
                 // The constant shader has no transmission lane. Even a
                 // graph-free, untextured glass material needs the surface
                 // packet so its authored optical factors reach the shader.
-                if (!program.per_fragment() && material.transmission == 0.0 &&
-                    material.anisotropy == 0.0)
+                // Screen contact shadows run only in the surface program, so
+                // they keep every packet.
+                if (!contact_surfaces && !program.per_fragment() &&
+                    material.transmission == 0.0 && material.anisotropy == 0.0)
                     packet.reset();
             }
             auto active = base;
@@ -574,6 +578,7 @@ struct AuthoringViewport::Impl {
     bool cache_meshes = true;
     std::shared_ptr<const project::ProjectDocument> cached_source;
     std::shared_ptr<const production::AuthoringTextureLibrary> cached_textures;
+    bool cached_contact_surfaces = false;
     Prepared cached_scene;
     MeshArtifactCache mesh_artifacts;
     std::uint64_t startup_cache_hits = 0, startup_cache_misses = 0;
@@ -609,7 +614,7 @@ struct AuthoringViewport::Impl {
     std::shared_ptr<Resources> targets;
     bool display_shader_read = false;
     gpu::PipelineHandle pbr, identity, display_pipeline, surface_pbr, shadow_pbr, shadow_surface,
-        refraction_pbr;
+        refraction_pbr, contact_surface;
     gpu::SamplerHandle sampler;
     gpu::BufferHandle timestamps;
     std::array<std::shared_ptr<ResidentTimingReceipt::Impl>, 4> timing_slots;
@@ -618,6 +623,11 @@ struct AuthoringViewport::Impl {
     gpu::TextureHandle refraction_color, refraction_depth;
     std::uint32_t refraction_width = 0, refraction_height = 0;
     bool refraction_shader_read = false;
+    // Opaque depth copy read by VANTA's screen-space contact shadow pass.
+    std::shared_ptr<Resources> contact_targets;
+    gpu::TextureHandle contact_depth;
+    std::uint32_t contact_width = 0, contact_height = 0;
+    bool contact_shader_read = false;
     std::array<gpu::TextureHandle, 5> textures{};
     std::uint32_t width = 0, height = 0;
     std::uint64_t generation = 0;
@@ -1217,6 +1227,62 @@ struct AuthoringViewport::Impl {
                                   {"TEXCOORD", 1, gpu::VertexFormat::float2, 68, 0}};
         refraction_pbr = need(device->create_pipeline(desc));
         frame.material_shader_compile_milliseconds += elapsed(started);
+    }
+    // Same surface program as surface_pbr plus the contact march. It re-shades
+    // opaque surfaces over the finished depth, so it neither writes depth nor
+    // rejects the equal depth the first pass stored.
+    void ensure_contact_pipeline(AuthoringGpuFrame &frame) {
+        if (contact_surface) return;
+        const auto started = Clock::now();
+        const auto code =
+            std::string("#define CARTO_FUSED_IDENTITY 1\n#define CARTO_AUTHORING_SURFACE 1\n"
+                        "#define CARTO_CLEARCOAT_MAPS 1\n#define CARTO_ANISOTROPY_MAP 1\n"
+                        "#define CARTO_CONTACT_SHADOW 1\n") +
+            carto_authoring_surface_source + carto_authoring_pbr_source;
+        const auto shader = [&](gpu::ShaderStage stage, const char *entry) {
+            return need(device->create_shader(cached_shader(
+                {"authoring.contact", stage, entry, "authoring_contact.hlsl",
+                 code, true, false}, &frame)));
+        };
+        gpu::PipelineDesc desc;
+        desc.debug_name = "authoring.contact.hdr";
+        desc.shaders = {shader(gpu::ShaderStage::vertex, "VSMain"),
+                        shader(gpu::ShaderStage::fragment, "PSMain")};
+        desc.sampled_texture_count = 17;
+        for (std::uint32_t i = 0; i < desc.sampled_texture_count; ++i)
+            desc.descriptor_bindings.push_back({0, i, gpu::ShaderStage::fragment});
+        desc.cull_mode = gpu::CullMode::none;
+        desc.color_format = gpu::Format::rgba32_float;
+        desc.depth_format = gpu::Format::depth32_float;
+        desc.depth_test = true;
+        desc.depth_write = false;
+        desc.depth_compare = gpu::CompareOp::less_or_equal;
+        desc.push_constant_bytes = 180;
+        desc.vertex_stride_bytes = sizeof(AuthoringUploadVertex);
+        desc.vertex_attributes = {{"POSITION", 0, gpu::VertexFormat::float4, 0, 0},
+                                  {"NORMAL", 0, gpu::VertexFormat::float3, 16, 0},
+                                  {"TEXCOORD", 0, gpu::VertexFormat::float2, 28, 0},
+                                  {"TANGENT", 0, gpu::VertexFormat::float4, 36, 0},
+                                  {"COLOR", 0, gpu::VertexFormat::float4, 52, 0},
+                                  {"TEXCOORD", 1, gpu::VertexFormat::float2, 68, 0}};
+        contact_surface = need(device->create_pipeline(desc));
+        frame.material_shader_compile_milliseconds += elapsed(started);
+    }
+    void ensure_contact_targets(std::uint32_t w, std::uint32_t h) {
+        if (contact_targets && contact_width == w && contact_height == h) return;
+        auto candidate = std::make_shared<Resources>(device);
+        const auto depth_copy = candidate->texture({w, h, 1, 1, 1, gpu::Format::depth32_float,
+            gpu::TextureDimension::texture_2d,
+            gpu::TextureUsage::sampled | gpu::TextureUsage::transfer_destination});
+        device_ir::DeviceCommandStream commands;
+        commands.append(device_ir::CmdTransitionResource{{depth_copy},
+            device_ir::ResourceState::undefined, device_ir::ResourceState::copy_destination});
+        need(device->wait(need(device->submit(commands))));
+        contact_targets = std::move(candidate);
+        contact_depth = depth_copy;
+        contact_width = w;
+        contact_height = h;
+        contact_shader_read = false;
     }
     void ensure_refraction_targets(std::uint32_t w, std::uint32_t h) {
         if (refraction_targets && refraction_width == w && refraction_height == h) return;
@@ -2218,8 +2284,11 @@ core::Result<AuthoringGpuFrame> AuthoringViewport::render_impl(
         const bool snapshot_cached = impl_->optimized && immutable_source;
         Prepared scene;
         if (snapshot_cached) {
+            const bool contact_surfaces = request.screen_contact_shadows &&
+                request.lighting_model == production::AuthoringLightingModel::vanta_photoreal;
             if (impl_->cached_source != immutable_source ||
-                impl_->cached_textures != request.textures) {
+                impl_->cached_textures != request.textures ||
+                impl_->cached_contact_surfaces != contact_surfaces) {
                 auto base_request = request;
                 base_request.transform_overrides.clear();
                 auto base = prepare(source, base_request, frame,
@@ -2227,6 +2296,7 @@ core::Result<AuthoringGpuFrame> AuthoringViewport::render_impl(
                 impl_->cached_scene = std::move(base);
                 impl_->cached_source = immutable_source;
                 impl_->cached_textures = request.textures;
+                impl_->cached_contact_surfaces = contact_surfaces;
             }
             if (impl_->cached_scene.geometry_bytes > request.native_geometry_byte_budget)
                 throw std::runtime_error("GPU prepared geometry byte budget exceeded");
@@ -2294,6 +2364,23 @@ core::Result<AuthoringGpuFrame> AuthoringViewport::render_impl(
             impl_->refraction_width = impl_->refraction_height = 0;
             impl_->refraction_shader_read = false;
         }
+        const bool has_opaque_surface = std::any_of(scene.draws.begin(), scene.draws.end(),
+            [](const auto &draw) { return draw.surface && !may_transmit(draw); });
+        const std::uint64_t contact_bytes = std::uint64_t(request.width) * request.height * 4U;
+        const bool contact_requested = request.screen_contact_shadows &&
+            request.lighting_model == production::AuthoringLightingModel::vanta_photoreal;
+        const bool contact_shadows = contact_requested && impl_->optimized && has_opaque_surface &&
+            scene.casts_shadows && request.shadows.enabled &&
+            contact_bytes <= request.refraction.snapshot_budget_bytes;
+        if (impl_->contact_targets && !contact_shadows) {
+            impl_->contact_targets.reset();
+            impl_->contact_depth = {};
+            impl_->contact_width = impl_->contact_height = 0;
+            impl_->contact_shader_read = false;
+        }
+        if (contact_requested && has_opaque_surface && scene.casts_shadows &&
+            request.shadows.enabled && !contact_shadows)
+            image.diagnostics.push_back("Screen contact shadows unavailable under the current renderer or snapshot budget");
         if (has_transmission && !scene_refraction)
             image.diagnostics.push_back("Scene refraction unavailable under the current renderer or snapshot budget; using environment-only transmission");
         if (has_transmission)
@@ -2310,6 +2397,10 @@ core::Result<AuthoringGpuFrame> AuthoringViewport::render_impl(
         if (scene_refraction) {
             impl_->ensure_refraction_pipeline(frame);
             impl_->ensure_refraction_targets(request.width, request.height);
+        }
+        if (contact_shadows) {
+            impl_->ensure_contact_pipeline(frame);
+            impl_->ensure_contact_targets(request.width, request.height);
         }
         frame.host_timeline.resources_ready = elapsed(entry);
         const auto geometry_started = Clock::now();
@@ -2338,6 +2429,9 @@ core::Result<AuthoringGpuFrame> AuthoringViewport::render_impl(
                 impl_->refraction_height * 20U;
             frame.logical_resident_bytes += frame.refraction_resident_bytes;
         }
+        if (impl_->contact_targets)
+            frame.logical_resident_bytes +=
+                std::uint64_t(impl_->contact_width) * impl_->contact_height * 4U;
         const double aspect = scene.view.aspect_ratio > 0 ? scene.view.aspect_ratio
                                                           : double(image.width) / image.height;
         const auto vp = camera_matrix(scene.view, aspect);
@@ -2475,7 +2569,10 @@ core::Result<AuthoringGpuFrame> AuthoringViewport::render_impl(
                 shadow_pass ? impl_->shadow_pbr : (refraction_pass ? impl_->refraction_pbr :
                     (pass == 0 ? impl_->pbr : impl_->identity));
             commands.append(device_ir::CmdBindPipeline{base_pipeline});
-            auto bound_pipeline = base_pipeline;
+            // contact_pass re-shades opaque authoring surfaces over the main
+            // pass's finished depth with VANTA's screen contact shadow.
+            const auto record_draws = [&](bool contact_pass) {
+            auto bound_pipeline = contact_pass ? gpu::PipelineHandle{} : base_pipeline;
             std::string bound_surface;
             for (std::size_t d = 0; d < scene.draws.size(); ++d) {
                 const auto &draw = scene.draws[d];
@@ -2483,11 +2580,13 @@ core::Result<AuthoringGpuFrame> AuthoringViewport::render_impl(
                 const auto &m = draw.material;
                 const bool transparent = may_transmit(draw);
                 if (shadow_pass && transparent) continue;
+                if (contact_pass && (transparent || !draw.surface)) continue;
                 if (!shadow_pass && scene_refraction &&
                     (refraction_pass ? !transparent : transparent)) continue;
                 const auto desired_pipeline =
                     draw.surface ? (shadow_pass ? impl_->shadow_surface :
-                        (refraction_pass ? impl_->refraction_pbr : impl_->surface_pbr))
+                        (contact_pass ? impl_->contact_surface :
+                        (refraction_pass ? impl_->refraction_pbr : impl_->surface_pbr)))
                                  : base_pipeline;
                 if (bound_pipeline != desired_pipeline) {
                     commands.append(device_ir::CmdBindPipeline{desired_pipeline});
@@ -2528,7 +2627,9 @@ core::Result<AuthoringGpuFrame> AuthoringViewport::render_impl(
                         surface_bindings.bindings.push_back({0, 9,
                             {refraction_pass ? impl_->refraction_color : impl_->textures[0]}, std::nullopt});
                         surface_bindings.bindings.push_back({0, 10,
-                            {refraction_pass ? impl_->refraction_depth : impl_->textures[0]}, std::nullopt});
+                            {refraction_pass ? impl_->refraction_depth :
+                                (contact_pass ? impl_->contact_depth : impl_->textures[0])},
+                            std::nullopt});
                     }
                     if (draw.surface) {
                         for (std::uint32_t slot = 5; slot < set->maps.size(); ++slot)
@@ -2588,8 +2689,28 @@ core::Result<AuthoringGpuFrame> AuthoringViewport::render_impl(
                                                           draw.submesh.first_index, 0, 0});
                 if (shadow_pass)
                     ++frame.shadow_draw_calls;
+                if (contact_pass)
+                    ++frame.draw_calls;
             }
+            };
+            record_draws(false);
             commands.append(device_ir::CmdEndRendering{});
+            if (contact_shadows && stage == 1) {
+                using S = device_ir::ResourceState;
+                if (impl_->contact_shader_read)
+                    commands.append(device_ir::CmdTransitionResource{{impl_->contact_depth},
+                                                                     S::shader_read, S::copy_destination});
+                commands.append(device_ir::CmdTransitionResource{{impl_->depth}, S::depth_write, S::copy_source});
+                commands.append(device_ir::CmdCopyTexture{impl_->depth, impl_->contact_depth});
+                commands.append(device_ir::CmdTransitionResource{{impl_->depth}, S::copy_source, S::depth_write});
+                commands.append(device_ir::CmdTransitionResource{{impl_->contact_depth},
+                                                                 S::copy_destination, S::shader_read});
+                commands.append(device_ir::CmdBeginRendering{target, depth_target});
+                commands.append(device_ir::CmdSetViewport{0, 0, float(w), float(h), 0, 1});
+                commands.append(device_ir::CmdSetScissor{0, 0, w, h});
+                record_draws(true);
+                commands.append(device_ir::CmdEndRendering{});
+            }
             if (shadow_pass) {
                 commands.append(
                     device_ir::CmdTransitionResource{{impl_->shadow_map},
@@ -2689,6 +2810,10 @@ core::Result<AuthoringGpuFrame> AuthoringViewport::render_impl(
         if (scene_refraction) {
             impl_->refraction_targets->last_use = serial;
             impl_->refraction_shader_read = true;
+        }
+        if (contact_shadows) {
+            impl_->contact_targets->last_use = serial;
+            impl_->contact_shader_read = true;
         }
         impl_->lighting->last_use = impl_->shadow_targets->last_use = serial;
         if (impl_->environment_resources)

@@ -108,6 +108,12 @@ struct AuthoringViewportRequest {
     // The default evaluates sixteen samples per visible area light.
     std::uint32_t area_light_samples_per_axis = 4;
     AuthoringLightingModel lighting_model = AuthoringLightingModel::standard;
+    // VANTA's screen-space contact shadow for the primary directional light:
+    // a short march toward the light against an opaque depth snapshot, which
+    // adds a second pass over opaque authoring-material surfaces. Applies only
+    // with vanta_photoreal on the native viewport, within the refraction
+    // snapshot budget. The CPU reference renderer ignores it.
+    bool screen_contact_shadows = false;
     // Disposable native history quality. The stateless CPU renderer remains a
     // current-frame oracle; AuthoringTemporalHistory is its explicit companion.
     struct Temporal {
