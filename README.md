@@ -216,6 +216,10 @@ Cartographer build inputs; optional service connections use provider-neutral
 contracts. Domain-specific authoring and simulation modules remain
 Cartographer-owned when their source and release status are cleared.
 
+## Linux MCP server
+
+The optional [Cartographer Linux MCP server](apps/cartographer_mcp/README.md) exposes local CLI workflows and bounded Blender-based static authoring over stdio. It requires a separately built CLI and an MCP client configuration.
+
 ## Build and test
 
 From the repository root:

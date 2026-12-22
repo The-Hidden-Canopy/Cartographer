@@ -1,0 +1,12 @@
+# Example for a Codex client running on the same Linux cloud computer.
+# Merge into that client's configuration and reconnect; paths may differ elsewhere.
+[mcp_servers.cartographer]
+command = "/workspace/cartographer-mcp-env/bin/cartographer-mcp"
+args = []
+startup_timeout_sec = 30
+tool_timeout_sec = 600
+
+[mcp_servers.cartographer.env]
+CARTOGRAPHER_CLI = "/workspace/Cartographer/build/default/apps/cli/cartographer_cli"
+CARTOGRAPHER_BLENDER = "/usr/bin/blender"
+CARTOGRAPHER_MCP_WORKSPACE = "/workspace"
