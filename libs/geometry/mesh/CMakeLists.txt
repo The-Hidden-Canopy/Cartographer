@@ -3,9 +3,11 @@ add_library(carto_geometry STATIC
     src/bridge.cpp
     src/curve_path.cpp
     src/mesh.cpp
+    src/modifier_stack.cpp
     src/primitives.cpp
     src/road_surface.cpp
     src/sign.cpp
+    src/solidify.cpp
     src/subdivision.cpp
     src/sweep.cpp
     src/topology_edit.cpp
