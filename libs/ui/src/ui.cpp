@@ -577,6 +577,11 @@ bool valid(BottomPanel value) noexcept {
         value == BottomPanel::problems || value == BottomPanel::console;
 }
 
+bool valid(ProjectRecordKind value) noexcept {
+    return static_cast<int>(value) >= static_cast<int>(ProjectRecordKind::scene_hierarchy) &&
+        static_cast<int>(value) <= static_cast<int>(ProjectRecordKind::source_assets);
+}
+
 std::vector<WorkspaceDefinition> make_workspace_registry() {
     const std::vector<Panel> model_panels{
         Panel::scene, Panel::viewport, Panel::inspector, Panel::operations, Panel::problems};
@@ -589,36 +594,55 @@ std::vector<WorkspaceDefinition> make_workspace_registry() {
         Panel::operations, Panel::problems};
     const std::vector<Panel> timeline_panels{
         Panel::scene, Panel::viewport, Panel::inspector, Panel::timeline, Panel::problems};
+    using R = ProjectRecordKind;
     const auto future = [](Workspace workspace,
                            std::string id,
                            std::string label,
                            std::vector<Panel> panels,
                            BottomPanel bottom,
-                           std::string reason) {
+                           std::string reason,
+                           std::vector<ProjectRecordKind> reads,
+                           std::vector<ProjectRecordKind> writes) {
         return WorkspaceDefinition{
             workspace, std::move(id), std::move(label), std::move(panels), bottom, false,
-            std::move(reason)};
+            std::move(reason), std::move(reads), std::move(writes)};
     };
+    // Every record family has one writing workspace. Imports of source assets
+    // are owned by Model; scientific_model has no writer in this build.
     return {
-        {Workspace::model, "model", "Model", model_panels, BottomPanel::operations, true, {}},
+        {Workspace::model, "model", "Model", model_panels, BottomPanel::operations, true, {},
+         {R::surface_attributes, R::sculpt_layers, R::materials},
+         {R::scene_hierarchy, R::mesh_topology, R::presentation, R::curves_and_sweeps,
+          R::source_assets}},
         {Workspace::sculpt, "sculpt", "Sculpt", model_panels, BottomPanel::operations,
-         true, {}},
-        {Workspace::uv, "uv", "UV", asset_panels, BottomPanel::assets, true, {}},
+         true, {}, {R::scene_hierarchy, R::mesh_topology, R::materials}, {R::sculpt_layers}},
+        {Workspace::uv, "uv", "UV", asset_panels, BottomPanel::assets, true, {},
+         {R::scene_hierarchy, R::mesh_topology, R::materials, R::source_assets},
+         {R::surface_attributes}},
         {Workspace::engineering, "engineering", "Engineering", engineering_panels,
-         BottomPanel::problems, true, {}},
+         BottomPanel::problems, true, {}, {R::scene_hierarchy, R::mesh_topology},
+         {R::connection_graph}},
         {Workspace::condition, "condition", "CONDITION", engineering_panels,
-         BottomPanel::problems, true, {}},
+         BottomPanel::problems, true, {}, {R::scene_hierarchy, R::mesh_topology, R::materials},
+         {R::world_model, R::roads, R::aging_layers}},
         future(Workspace::cad, "cad", "CAD", graph_panels, BottomPanel::graph,
-               "CAD sketch and constraint tools are not available in this build"),
+               "CAD sketch and constraint tools are not available in this build",
+               {R::scene_hierarchy, R::mesh_topology}, {}),
         future(Workspace::build, "build", "Build", asset_panels, BottomPanel::assets,
-               "build and assembly tools are not available in this build"),
+               "build and assembly tools are not available in this build",
+               {R::scene_hierarchy, R::source_assets}, {}),
         {Workspace::material, "material", "Material", asset_panels,
-         BottomPanel::assets, true, {}},
+         BottomPanel::assets, true, {},
+         {R::scene_hierarchy, R::mesh_topology, R::surface_attributes, R::source_assets},
+         {R::materials}},
         future(Workspace::animate, "animate", "Animate", timeline_panels, BottomPanel::timeline,
-               "animation tools are not available in this build"),
+               "animation tools are not available in this build",
+               {R::scene_hierarchy, R::mesh_topology}, {R::rigs_and_motion, R::garments}),
         {Workspace::review, "review", "Review", model_panels, BottomPanel::problems,
-         true, {}},
-        {Workspace::ai, "ai", "AI", graph_panels, BottomPanel::graph, true, {}},
+         true, {}, {R::scene_hierarchy, R::mesh_topology, R::surface_attributes, R::materials,
+         R::presentation}, {}},
+        {Workspace::ai, "ai", "AI", graph_panels, BottomPanel::graph, true, {},
+         {R::scene_hierarchy, R::mesh_topology, R::materials}, {}},
     };
 }
 
@@ -1713,7 +1737,29 @@ core::Result<void> WorkspaceDefinition::validate() const {
         return core::Result<void>::failure(invalid(
             "unavailable workspace definition requires a reason"));
     }
+    std::set<ProjectRecordKind> read_set;
+    for (const auto kind : reads) {
+        if (!valid(kind) || !read_set.insert(kind).second) {
+            return core::Result<void>::failure(invalid(
+                "workspace definition reads an invalid or duplicate record family"));
+        }
+    }
+    std::set<ProjectRecordKind> write_set;
+    for (const auto kind : writes) {
+        if (!valid(kind) || !write_set.insert(kind).second) {
+            return core::Result<void>::failure(invalid(
+                "workspace definition writes an invalid or duplicate record family"));
+        }
+        if (read_set.contains(kind)) {
+            return core::Result<void>::failure(invalid(
+                "workspace definition lists a record family as both read and written"));
+        }
+    }
     return core::Result<void>::success();
+}
+
+bool WorkspaceDefinition::may_write(ProjectRecordKind kind) const noexcept {
+    return std::find(writes.begin(), writes.end(), kind) != writes.end();
 }
 
 std::string WorkspaceDefinition::availability_summary() const {
@@ -2391,6 +2437,10 @@ const std::vector<WorkspaceDefinition>& workspace_registry() noexcept {
 }
 
 core::Result<WorkspaceDefinition> workspace_definition(Workspace workspace) {
+    // A registry that declares two writers for one record family serves no
+    // workspace at all.
+    static const auto registry_valid = validate_workspace_registry(workspace_registry());
+    if (!registry_valid) return core::Result<WorkspaceDefinition>::failure(registry_valid.error());
     const auto found = std::find_if(
         workspace_registry().begin(), workspace_registry().end(),
         [workspace](const WorkspaceDefinition& definition) {
@@ -2403,6 +2453,59 @@ core::Result<WorkspaceDefinition> workspace_definition(Workspace workspace) {
         return core::Result<WorkspaceDefinition>::failure(result.error());
     }
     return core::Result<WorkspaceDefinition>::success(*found);
+}
+
+core::Result<void> validate_workspace_registry(const std::vector<WorkspaceDefinition>& registry) {
+    std::set<Workspace> workspaces;
+    std::set<std::string> ids;
+    std::map<ProjectRecordKind, Workspace> writers;
+    for (const auto& definition : registry) {
+        if (auto result = definition.validate(); !result) {
+            return core::Result<void>::failure(result.error().with_context(definition.id));
+        }
+        if (!workspaces.insert(definition.workspace).second || !ids.insert(definition.id).second) {
+            return core::Result<void>::failure(invalid(
+                "workspace registry contains a duplicate workspace or id: " + definition.id));
+        }
+        for (const auto kind : definition.writes) {
+            const auto [existing, inserted] = writers.emplace(kind, definition.workspace);
+            if (!inserted) {
+                return core::Result<void>::failure(invalid_state(
+                    std::string("record family ") + project_record_kind_name(kind) +
+                    " has two writing workspaces: " + workspace_name(existing->second) +
+                    " and " + workspace_name(definition.workspace)));
+            }
+        }
+    }
+    return core::Result<void>::success();
+}
+
+std::optional<Workspace> workspace_record_writer(ProjectRecordKind kind) {
+    for (const auto& definition : workspace_registry()) {
+        if (definition.may_write(kind)) return definition.workspace;
+    }
+    return std::nullopt;
+}
+
+const char* project_record_kind_name(ProjectRecordKind kind) noexcept {
+    switch (kind) {
+    case ProjectRecordKind::scene_hierarchy: return "scene_hierarchy";
+    case ProjectRecordKind::mesh_topology: return "mesh_topology";
+    case ProjectRecordKind::surface_attributes: return "surface_attributes";
+    case ProjectRecordKind::sculpt_layers: return "sculpt_layers";
+    case ProjectRecordKind::materials: return "materials";
+    case ProjectRecordKind::presentation: return "presentation";
+    case ProjectRecordKind::curves_and_sweeps: return "curves_and_sweeps";
+    case ProjectRecordKind::roads: return "roads";
+    case ProjectRecordKind::connection_graph: return "connection_graph";
+    case ProjectRecordKind::world_model: return "world_model";
+    case ProjectRecordKind::scientific_model: return "scientific_model";
+    case ProjectRecordKind::garments: return "garments";
+    case ProjectRecordKind::rigs_and_motion: return "rigs_and_motion";
+    case ProjectRecordKind::aging_layers: return "aging_layers";
+    case ProjectRecordKind::source_assets: return "source_assets";
+    }
+    return "unknown";
 }
 
 const char* panel_name(Panel panel) noexcept {

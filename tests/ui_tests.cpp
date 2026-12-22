@@ -3995,6 +3995,59 @@ void native_key_contract_maps_core_control_without_imgui() {
             ProjectedEdgePickStatus::invalid_input);
 }
 
+void workspace_record_families_have_one_writer() {
+    using carto::ui::ProjectRecordKind;
+    using carto::ui::Workspace;
+    const auto& registry = carto::ui::workspace_registry();
+    REQUIRE(carto::ui::validate_workspace_registry(registry));
+    REQUIRE(carto::ui::workspace_record_writer(ProjectRecordKind::mesh_topology) == Workspace::model);
+    REQUIRE(carto::ui::workspace_record_writer(ProjectRecordKind::sculpt_layers) == Workspace::sculpt);
+    REQUIRE(carto::ui::workspace_record_writer(ProjectRecordKind::surface_attributes) == Workspace::uv);
+    REQUIRE(carto::ui::workspace_record_writer(ProjectRecordKind::materials) == Workspace::material);
+    REQUIRE(carto::ui::workspace_record_writer(ProjectRecordKind::connection_graph) == Workspace::engineering);
+    REQUIRE(!carto::ui::workspace_record_writer(ProjectRecordKind::scientific_model).has_value());
+    for (const auto& definition : registry) {
+        if (definition.workspace == Workspace::review || definition.workspace == Workspace::ai) {
+            REQUIRE(definition.writes.empty());
+        }
+        for (const auto kind : definition.writes) {
+            REQUIRE(definition.may_write(kind));
+            REQUIRE(std::string(carto::ui::project_record_kind_name(kind)) != "unknown");
+        }
+    }
+
+    // A second writer for an owned family is refused and names both writers.
+    auto doubled = registry;
+    for (auto& definition : doubled) {
+        if (definition.workspace == Workspace::sculpt) {
+            definition.writes.push_back(ProjectRecordKind::mesh_topology);
+            definition.reads.erase(std::remove(definition.reads.begin(), definition.reads.end(),
+                ProjectRecordKind::mesh_topology), definition.reads.end());
+        }
+    }
+    const auto refused = carto::ui::validate_workspace_registry(doubled);
+    REQUIRE(!refused);
+    REQUIRE(refused.error().message.find("mesh_topology") != std::string::npos);
+    REQUIRE(refused.error().message.find("model") != std::string::npos);
+    REQUIRE(refused.error().message.find("sculpt") != std::string::npos);
+
+    // Reading and writing the same family, and duplicate entries, are refused.
+    auto both = carto::ui::workspace_definition(Workspace::material).value();
+    both.reads.push_back(ProjectRecordKind::materials);
+    REQUIRE(!both.validate());
+    auto duplicate = carto::ui::workspace_definition(Workspace::model).value();
+    duplicate.writes.push_back(ProjectRecordKind::scene_hierarchy);
+    REQUIRE(!duplicate.validate());
+    auto out_of_range = carto::ui::workspace_definition(Workspace::review).value();
+    out_of_range.reads.push_back(static_cast<ProjectRecordKind>(999));
+    REQUIRE(!out_of_range.validate());
+
+    // Duplicate workspaces or IDs are refused at the registry level.
+    auto repeated = registry;
+    repeated.push_back(registry.front());
+    REQUIRE(!carto::ui::validate_workspace_registry(repeated));
+}
+
 void workspace_registry_is_canonical_and_fail_closed() {
     const auto& registry = carto::ui::workspace_registry();
     REQUIRE(registry.size() == 11U);
@@ -5835,6 +5888,7 @@ int main() {
         ui_command_palette_is_bounded_and_explicit_about_deferred_features();
         native_key_contract_maps_core_control_without_imgui();
         workspace_registry_is_canonical_and_fail_closed();
+        workspace_record_families_have_one_writer();
         sculpt_viewport_sampling_preserves_frontmost_surface_and_path_spacing();
         viewport_surface_pick_resolves_occlusion_and_rejects_ambiguous_source_ties();
         knife_viewport_sampling_snaps_endpoints_and_stays_on_the_selected_face();

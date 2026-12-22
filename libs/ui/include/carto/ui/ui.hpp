@@ -124,6 +124,27 @@ enum class BottomPanel {
     console,
 };
 
+// The project record families a workspace may read or write. Each family
+// has exactly one writing workspace; the others may read it. This is an
+// ownership declaration over ProjectDocument, not a second store.
+enum class ProjectRecordKind {
+    scene_hierarchy,
+    mesh_topology,
+    surface_attributes,
+    sculpt_layers,
+    materials,
+    presentation,
+    curves_and_sweeps,
+    roads,
+    connection_graph,
+    world_model,
+    scientific_model,
+    garments,
+    rigs_and_motion,
+    aging_layers,
+    source_assets,
+};
+
 // A workspace definition is UI configuration, not project truth. The
 // registry gives native shells and headless consumers one authoritative list
 // of available/future workspaces and their bounded default layout.
@@ -135,9 +156,14 @@ struct WorkspaceDefinition {
     BottomPanel default_bottom_panel = BottomPanel::operations;
     bool available = false;
     std::string unavailable_reason;
+    // Families this workspace displays without changing, and the families it
+    // owns. A family appears in at most one of the two lists.
+    std::vector<ProjectRecordKind> reads;
+    std::vector<ProjectRecordKind> writes;
 
     [[nodiscard]] core::Result<void> validate() const;
     [[nodiscard]] std::string availability_summary() const;
+    [[nodiscard]] bool may_write(ProjectRecordKind kind) const noexcept;
 };
 
 enum class ProjectStatus {
@@ -1085,6 +1111,13 @@ struct EngineeringPathProjection {
 [[nodiscard]] bool workspace_supports_scene_object_translation(Workspace workspace) noexcept;
 [[nodiscard]] const std::vector<WorkspaceDefinition>& workspace_registry() noexcept;
 [[nodiscard]] core::Result<WorkspaceDefinition> workspace_definition(Workspace workspace);
+// Validates every definition, unique workspaces and IDs, and that no record
+// family has two writing workspaces. The refusal names both writers.
+[[nodiscard]] core::Result<void> validate_workspace_registry(
+    const std::vector<WorkspaceDefinition>& registry);
+// The single workspace that owns writes to `kind`, if any.
+[[nodiscard]] std::optional<Workspace> workspace_record_writer(ProjectRecordKind kind);
+[[nodiscard]] const char* project_record_kind_name(ProjectRecordKind kind) noexcept;
 [[nodiscard]] const char* panel_name(Panel panel) noexcept;
 [[nodiscard]] const char* bottom_panel_name(BottomPanel panel) noexcept;
 [[nodiscard]] const char* mesh_import_format_name(MeshImportFormat format) noexcept;
