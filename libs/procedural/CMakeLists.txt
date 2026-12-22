@@ -1,7 +1,9 @@
 add_library(carto_procedural STATIC
     src/asset.cpp
+    src/certificate.cpp
     src/generator.cpp
     src/inspection.cpp
+    src/journal.cpp
     src/minimize.cpp
     src/recipe.cpp
     src/surface.cpp

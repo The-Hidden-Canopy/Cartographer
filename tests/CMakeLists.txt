@@ -353,6 +353,17 @@ carto_target(cartographer_procedural_minimize_tests)
 add_test(NAME cartographer_procedural_minimize_tests
     COMMAND cartographer_procedural_minimize_tests)
 
+add_executable(cartographer_procedural_production_evidence_tests
+    procedural_production_evidence_tests.cpp
+)
+target_link_libraries(cartographer_procedural_production_evidence_tests
+    PRIVATE
+        carto_procedural
+)
+carto_target(cartographer_procedural_production_evidence_tests)
+add_test(NAME cartographer_procedural_production_evidence_tests
+    COMMAND cartographer_procedural_production_evidence_tests)
+
 add_executable(cartographer_engineering_tests
     engineering_tests.cpp
 )
