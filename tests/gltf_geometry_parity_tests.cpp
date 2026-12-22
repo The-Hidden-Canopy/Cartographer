@@ -526,9 +526,25 @@ geometry::EditableMesh uv_projection_fixture(const UvTriangle& coordinates, bool
     okay(payload.add_layer({{"uv.export", attributes::AttributeDomain::corner,
         attributes::AttributeType::vec2}, values}));
     if (authored_frames) {
+        // Author the frame this UV triangle implies over the +z triangle
+        // (0,0,0), (1,0,0), (0,1,0): T is dP/du and w is negative exactly when
+        // the UVs are mirrored. A degenerate or unrepresentable UV triangle
+        // keeps the +x frame; those cases are refused before frames matter.
+        const double du1 = coordinates[1].x - coordinates[0].x;
+        const double dv1 = coordinates[1].y - coordinates[0].y;
+        const double du2 = coordinates[2].x - coordinates[0].x;
+        const double dv2 = coordinates[2].y - coordinates[0].y;
+        const double determinant = du1 * dv2 - du2 * dv1;
+        core::Vec4d frame{1.0, 0.0, 0.0, 1.0};
+        if (std::isfinite(determinant) && determinant != 0.0) {
+            const double sign = determinant < 0.0 ? -1.0 : 1.0;
+            const double length = std::hypot(dv2, dv1);
+            if (std::isfinite(length) && length > 0.0)
+                frame = {sign * dv2 / length, -sign * dv1 / length, 0.0, sign};
+        }
         okay(payload.add_layer({{"cartographer.tangent.7", attributes::AttributeDomain::corner,
             attributes::AttributeType::vec4},
-            std::vector<attributes::AttributeValue>(3U, core::Vec4d{1.0, 0.0, 0.0, 1.0})}));
+            std::vector<attributes::AttributeValue>(3U, frame)}));
         okay(payload.add_layer({{"cartographer.tangent_uv.7", attributes::AttributeDomain::corner,
             attributes::AttributeType::vec2}, values}));
     }

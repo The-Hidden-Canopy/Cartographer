@@ -1550,10 +1550,17 @@ core::Result<RenderMeshArtifact> compile_render_mesh_artifact(
                         uv_by_corner.at(CornerKey{face, compiled.vertex_ids[compiled.indices[source_offset]]}),
                         uv_by_corner.at(CornerKey{face, compiled.vertex_ids[compiled.indices[source_offset + 1U]]}),
                         uv_by_corner.at(CornerKey{face, compiled.vertex_ids[compiled.indices[source_offset + 2U]]})};
-                    const auto determinant = render::tangent_uv_determinant(
-                        face_uvs[0U], face_uvs[1U], face_uvs[2U]);
-                    if (!determinant) {
-                        return core::Result<RenderMeshArtifact>::failure(determinant.error());
+                    // An authored frame is kept as written, so its handedness
+                    // needs only the sign of the UV determinant; the generator's
+                    // minimum area applies only when a frame is rebuilt below.
+                    // A zero-area UV triangle implies no handedness, so there is
+                    // nothing for the authored sign to disagree with.
+                    const double uv_determinant =
+                        (face_uvs[1U].x - face_uvs[0U].x) * (face_uvs[2U].y - face_uvs[0U].y) -
+                        (face_uvs[1U].y - face_uvs[0U].y) * (face_uvs[2U].x - face_uvs[0U].x);
+                    if (!std::isfinite(uv_determinant)) {
+                        return core::Result<RenderMeshArtifact>::failure(validation(
+                            "tangent handedness cannot be read from a non-finite UV triangle"));
                     }
                     const auto a = compiled.positions[compiled.indices[source_offset]];
                     const auto b = compiled.positions[compiled.indices[source_offset + 1U]];
@@ -1565,11 +1572,16 @@ core::Result<RenderMeshArtifact> compile_render_mesh_artifact(
                         return core::Result<RenderMeshArtifact>::failure(validation(
                             "tangent handedness is ambiguous for the normal and triangle"));
                     }
-                    const bool mirrored = (determinant.value() < 0.0) != (orientation < 0.0);
-                    if ((tangent->w < 0.0) != mirrored) {
+                    const bool mirrored = (uv_determinant < 0.0) != (orientation < 0.0);
+                    if (uv_determinant != 0.0 && (tangent->w < 0.0) != mirrored) {
                         if (generated_tangents.empty()) {
                             return core::Result<RenderMeshArtifact>::failure(validation(
                                 "authored tangent handedness disagrees with its UV triangle; regenerate the layer"));
+                        }
+                        const auto determinant = render::tangent_uv_determinant(
+                            face_uvs[0U], face_uvs[1U], face_uvs[2U]);
+                        if (!determinant) {
+                            return core::Result<RenderMeshArtifact>::failure(determinant.error());
                         }
                         const auto face_tangent =
                             (edge_one * (face_uvs[1U].y - face_uvs[0U].y) -
