@@ -138,6 +138,7 @@ bpy.ops.object.select_all(action='SELECT'); bpy.ops.object.delete(use_global=Fal
 m=bpy.data.materials.new('shared');m.use_nodes=True;m.node_tree.nodes.get('Principled BSDF').inputs['Base Color'].default_value=(.12,.23,.34,1)
 for i,name in enumerate(('first','second')):
  bpy.ops.mesh.primitive_cube_add(size=1,location=(i*2,0,0));o=bpy.context.object;o.name=name;o.data.materials.append(m)
+ if name=='first':o.rotation_euler=(.2,.1,.35)
 bpy.ops.object.select_all(action='SELECT');bpy.ops.export_scene.gltf(filepath=sys.argv[sys.argv.index('--')+1],export_format='GLB',use_selection=True)
 bpy.ops.export_scene.gltf(filepath=sys.argv[sys.argv.index('--')+1][:-3]+'gltf',export_format='GLTF_SEPARATE',use_selection=True)
 """)
@@ -152,6 +153,16 @@ bpy.ops.export_scene.gltf(filepath=sys.argv[sys.argv.index('--')+1][:-3]+'gltf',
                         return doc["materials"][material]["pbrMetallicRoughness"]["baseColorFactor"][:3]
                     for actual, expected in zip(object_color("first"), (.7, .1, .2)): self.assertAlmostEqual(actual, expected, places=5)
                     for actual, expected in zip(object_color("second"), (.12, .23, .34)): self.assertAlmostEqual(actual, expected, places=5)
+                    mode_check = root / "check_rotation_mode.py"
+                    mode_check.write_text("""import bpy,sys
+args=sys.argv[sys.argv.index('--')+1:]
+bpy.ops.object.select_all(action='SELECT');bpy.ops.object.delete(use_global=False);bpy.ops.import_scene.gltf(filepath=args[0]);bpy.context.view_layer.update()
+o=bpy.context.scene.objects['first'];mode=o.rotation_mode;matrix=[v for row in o.matrix_world for v in row]
+bpy.ops.wm.open_mainfile(filepath=args[1]);bpy.context.view_layer.update();o=bpy.context.scene.objects['first']
+assert o.rotation_mode==mode,(o.rotation_mode,mode)
+assert all(abs(a-b)<1e-6 for a,b in zip(matrix,[v for row in o.matrix_world for v in row]))
+""")
+                    subprocess.run([str(BLENDER), "--background", "--factory-startup", "--disable-autoexec", "--threads", "1", "--python-exit-code", "1", "--python", str(mode_check), "--", str(root / "cartographer-mcp-output/shared-edit/source.glb"), changed["blender_file"]], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, timeout=60)
 
 
 if __name__ == "__main__":

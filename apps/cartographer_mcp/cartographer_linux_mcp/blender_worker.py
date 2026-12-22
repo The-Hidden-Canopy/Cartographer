@@ -56,14 +56,15 @@ elif manifest["mode"] == "edit":
         targets.append((obj, edit))
     for obj, edit in targets:
         obj.location += Vector(edit["translate"])
-        if obj.rotation_mode == "QUATERNION":
-            current = obj.rotation_quaternion.to_euler("XYZ")
-        elif obj.rotation_mode == "AXIS_ANGLE":
-            current = Quaternion(Vector(obj.rotation_axis_angle[1:]), obj.rotation_axis_angle[0]).to_euler("XYZ")
-        else:
-            current = obj.rotation_euler.to_matrix().to_euler("XYZ")
-        obj.rotation_mode = "XYZ"
-        obj.rotation_euler = Euler(tuple(current[i] + math.radians(edit["rotate_degrees"][i]) for i in range(3)), "XYZ")
+        if any(edit["rotate_degrees"]):
+            if obj.rotation_mode == "QUATERNION":
+                current = obj.rotation_quaternion.to_euler("XYZ")
+            elif obj.rotation_mode == "AXIS_ANGLE":
+                current = Quaternion(Vector(obj.rotation_axis_angle[1:]), obj.rotation_axis_angle[0]).to_euler("XYZ")
+            else:
+                current = obj.rotation_euler.to_matrix().to_euler("XYZ")
+            obj.rotation_mode = "XYZ"
+            obj.rotation_euler = Euler(tuple(current[i] + math.radians(edit["rotate_degrees"][i]) for i in range(3)), "XYZ")
         obj.scale = tuple(obj.scale[i] * edit["scale"][i] for i in range(3))
         if any(edit.get(key) is not None for key in ("color", "metallic", "roughness")):
             if obj.type != "MESH":
