@@ -57,6 +57,7 @@ add_executable(cartographer_desktop WIN32
     studio_sweep_source.hpp
     uv_inspector.hpp
     engineering_studio.cpp
+    material_studio.cpp
     engineering_studio.hpp
     studio_file_dialog.hpp
     studio_host.hpp
