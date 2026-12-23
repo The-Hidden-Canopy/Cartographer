@@ -1474,6 +1474,13 @@ private:
 // One source-bound scene import through the ordinary command history. Inputs
 // are already mapped and validated by ApplicationSession; execution still
 // rechecks the current project and registry before publishing any product.
+struct ImportedGltfSkinRecord {
+    // Shared by the kinematic graph and the imported skin tables.
+    std::string identity;
+    std::string graph_bytes;
+    assets::Sha256Digest graph_digest;
+    project::ImportedSkin skin;
+};
 class ImportGltfSceneCommand final : public CheckpointableEditorCommand<ImportGltfSceneCommand> {
 public:
     ImportGltfSceneCommand(ProjectCommandAdmission admission,
@@ -1481,7 +1488,8 @@ public:
         std::vector<std::pair<std::uint64_t, geometry::EditableMesh>> meshes,
         std::vector<scene::SceneObject> nodes,
         project::MaterialCatalog catalog,
-        assets::SourceImportRecord source, std::filesystem::path blob_root);
+        assets::SourceImportRecord source, std::filesystem::path blob_root,
+        std::vector<ImportedGltfSkinRecord> skins = {});
     [[nodiscard]] core::Result<void> execute() override;
     [[nodiscard]] core::Result<void> undo() override;
     [[nodiscard]] std::string label() const override { return "Import glTF Scene"; }
@@ -1493,6 +1501,7 @@ private:
     std::vector<scene::SceneObject> nodes_;
     project::MaterialCatalog before_catalog_;
     project::MaterialCatalog after_catalog_;
+    std::vector<ImportedGltfSkinRecord> skins_;
     assets::SourceImportRecord source_;
     std::filesystem::path blob_root_;
     core::Revision initial_revision_;

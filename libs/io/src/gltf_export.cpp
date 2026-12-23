@@ -689,7 +689,29 @@ void write_u32_le(std::ofstream &output, std::uint32_t value) {
 
 } // namespace
 
+namespace {
+core::Result<GltfExportScope> resolve_scope_objects(
+    const project::ProjectDocument& document, std::optional<scene::ObjectId> root);
+} // namespace
+
+// Imported skins are not written by this exporter yet; a scope that contains
+// one is refused rather than exported without its rig.
 core::Result<GltfExportScope> resolve_gltf_export_scope(
+    const project::ProjectDocument& document, std::optional<scene::ObjectId> root) {
+    auto scope = resolve_scope_objects(document, root);
+    if (!scope) return scope;
+    for (const auto& [identity, entry] : document.imported_skins()) {
+        static_cast<void>(identity);
+        const auto skin = project::ImportedSkin::deserialize(entry.bytes);
+        if (!skin || scope.value().objects.contains(skin.value().skinned_object))
+            return core::Result<GltfExportScope>::failure(validation(
+                "The export scope contains an imported skin; exporting it would drop the rig."));
+    }
+    return scope;
+}
+
+namespace {
+core::Result<GltfExportScope> resolve_scope_objects(
     const project::ProjectDocument& document, std::optional<scene::ObjectId> root) {
     using Result = core::Result<GltfExportScope>;
     GltfExportScope scope;
@@ -723,6 +745,7 @@ core::Result<GltfExportScope> resolve_gltf_export_scope(
     }
     return Result::success(std::move(scope));
 }
+} // namespace
 
 namespace {
 

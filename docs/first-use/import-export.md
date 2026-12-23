@@ -18,20 +18,27 @@ app and is not covered here.
 | Route | Import | Export |
 | --- | --- | --- |
 | Native desktop (File menu) | OBJ, PLY, STL via **File > Import Mesh…** (`Ctrl+I`) | glTF, GLB, OBJ, PLY, STL via File menu |
-| CLI (`cartographer_cli`) | `import-obj`, `import-ply`, `import-stl` | `export-obj`, `export-ply`, `export-stl`, `export-gltf`, `export-glb` |
-| glTF / GLB import | **No user import route** in native or CLI at this baseline | Yes (whole project) |
+| CLI (`cartographer_cli`) | `import-obj`, `import-ply`, `import-stl`, `import-gltf` | `export-obj`, `export-ply`, `export-stl`, `export-gltf`, `export-glb` |
+| glTF / GLB import | Scene import through the application action | Yes (whole project) |
 
-glTF/GLB is **export-only** as a user-facing route at this commit: there is no
-native File-menu item and no `import-gltf` CLI subcommand. An application-layer
-glTF scene import implementation does exist in this tree
-(`libs/application/src/gltf_scene_import.cpp`, `ApplicationSession::import_gltf_scene`),
-but it is not wired to any general desktop menu route, and the CLI exposes no
-command for it; the only desktop caller is a governed internal promotion path
-(botanical-runtime output, `apps/desktop/main.cpp` around line 17436), not a
-user import path. So glTF import is **not a supported way to get content into
-Cartographer** in this baseline. If you need to import glTF content today, you
-must convert it to OBJ, PLY, or STL outside the app first and use
-**File > Import Mesh…** or `import-obj/ply/stl`.
+### glTF / GLB import
+
+`cartographer_cli import-gltf <scene.gltf|scene.glb> <new-project.carto> --confirm-reuse-rights`
+creates a new project from one glTF scene: meshes, the node hierarchy,
+materials and textures, and any skins.
+
+- A scene holds up to 4,000,000 vertices and 4,000,000 triangles.
+- **Skins** import as a kinematic graph plus an imported skin record. Joints
+  keep their scene objects, the rest pose comes from the inverse bind
+  matrices, and JOINTS_0/1 + WEIGHTS_0/1 become per-vertex weights (up to 8
+  per vertex, renormalized; a sum off by more than 0.01 is refused).
+- **Animations** that target skin joints import as clips on that skin, keyed
+  as authored (linear or step translation, rotation and scale).
+- Still refused, never silently dropped: cameras, morph targets and morph
+  weight animation, cubic-spline keys, animation of nodes that are not
+  joints, and a mesh skinned by more than one node.
+- Undo removes the whole import, skins included. Projects that contain an
+  imported skin are written at schema 43.
 
 ## Native desktop import
 

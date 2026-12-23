@@ -44,17 +44,17 @@ Object provenance_object(std::string_view s, std::vector<std::string_view> path)
     std::vector<Rule> rules;
     auto parent = path;
     if (!path.empty()) {
-        rules.push_back({path, 200000U, Element::number, {}, {}});
+        rules.push_back({path, kGltfSceneMaxTriangles, Element::number, {}, {}});
         parent.pop_back();
     }
     auto region = parent;
     region.insert(region.end(), {"condition_material_region", "faces"});
-    rules.push_back({std::move(region), 200000U, Element::unsigned_pair_object, "id", "region"});
+    rules.push_back({std::move(region), kGltfSceneMaxTriangles, Element::unsigned_pair_object, "id", "region"});
     const auto primitive = std::find(path.begin(), path.end(), "primitives");
     if (primitive != path.end()) {
         std::vector<std::string_view> mesh_region(path.begin(), primitive);
         mesh_region.insert(mesh_region.end(), {"extras", "condition_material_region", "faces"});
-        rules.push_back({std::move(mesh_region), 200000U, Element::unsigned_pair_object, "id", "region"});
+        rules.push_back({std::move(mesh_region), kGltfSceneMaxTriangles, Element::unsigned_pair_object, "id", "region"});
     }
     return need(core::json::parse_object_with_array_rules(s, std::move(rules)));
 }
@@ -757,6 +757,70 @@ core::Result<ImportedGltfMaterials> import_gltf_materials(std::span<const std::u
     }
 }
 namespace {
+using Mat4 = std::array<double, 16>;  // column-major, as glTF stores it
+Mat4 mat4_multiply(const Mat4 &a, const Mat4 &b) {
+    Mat4 r{};
+    for (int c = 0; c < 4; ++c)
+        for (int row = 0; row < 4; ++row) {
+            double v = 0;
+            for (int k = 0; k < 4; ++k) v += a[k * 4 + row] * b[c * 4 + k];
+            r[c * 4 + row] = v;
+        }
+    return r;
+}
+Mat4 affine_inverse(const Mat4 &m) {
+    if (std::abs(m[3]) + std::abs(m[7]) + std::abs(m[11]) + std::abs(m[15] - 1) > 1e-6)
+        throw std::runtime_error("inverse bind matrix is not affine");
+    const double a = m[0], b = m[4], c = m[8], d = m[1], e = m[5], f = m[9], g = m[2], h = m[6], i = m[10];
+    const double det = a * (e * i - f * h) - b * (d * i - f * g) + c * (d * h - e * g);
+    if (!std::isfinite(det) || std::abs(det) < 1e-18)
+        throw std::runtime_error("inverse bind matrix is singular");
+    const double inv[9] = {(e * i - f * h) / det, (c * h - b * i) / det, (b * f - c * e) / det,
+                           (f * g - d * i) / det, (a * i - c * g) / det, (c * d - a * f) / det,
+                           (d * h - e * g) / det, (b * g - a * h) / det, (a * e - b * d) / det};
+    Mat4 r{};
+    // inv is row-major 3x3; r is column-major.
+    for (int row = 0; row < 3; ++row)
+        for (int col = 0; col < 3; ++col) r[col * 4 + row] = inv[row * 3 + col];
+    for (int row = 0; row < 3; ++row)
+        r[12 + row] = -(r[row] * m[12] + r[4 + row] * m[13] + r[8 + row] * m[14]);
+    r[15] = 1;
+    return r;
+}
+core::Transform decompose_affine(const Mat4 &m) {
+    core::Transform t;
+    if (std::abs(m[3]) + std::abs(m[7]) + std::abs(m[11]) + std::abs(m[15] - 1) > 1e-8)
+        throw std::runtime_error("non-affine node matrix");
+    core::Vec3d x{m[0], m[1], m[2]}, y{m[4], m[5], m[6]}, z{m[8], m[9], m[10]};
+    t.translation = {m[12], m[13], m[14]};
+    t.scale = {std::sqrt(x.length_squared()), std::sqrt(y.length_squared()),
+               std::sqrt(z.length_squared())};
+    if (std::min({t.scale.x, t.scale.y, t.scale.z}) < 1e-12)
+        throw std::runtime_error("singular node matrix");
+    if (core::dot(core::cross(x, y), z) < 0)
+        t.scale.x = -t.scale.x;
+    x = x * (1 / t.scale.x);
+    y = y * (1 / t.scale.y);
+    z = z * (1 / t.scale.z);
+    if (std::abs(core::dot(x, y)) + std::abs(core::dot(x, z)) + std::abs(core::dot(y, z)) >
+        1e-7)
+        throw std::runtime_error("sheared node matrix cannot be represented by authoring TRS");
+    const double trace = x.x + y.y + z.z;
+    if (trace > 0) {
+        const double s = std::sqrt(trace + 1) * 2;
+        t.rotation = {(y.z - z.y) / s, (z.x - x.z) / s, (x.y - y.x) / s, s / 4};
+    } else if (x.x > y.y && x.x > z.z) {
+        const double s = std::sqrt(1 + x.x - y.y - z.z) * 2;
+        t.rotation = {s / 4, (y.x + x.y) / s, (z.x + x.z) / s, (y.z - z.y) / s};
+    } else if (y.y > z.z) {
+        const double s = std::sqrt(1 + y.y - x.x - z.z) * 2;
+        t.rotation = {(y.x + x.y) / s, s / 4, (z.y + y.z) / s, (z.x - x.z) / s};
+    } else {
+        const double s = std::sqrt(1 + z.z - x.x - y.y) * 2;
+        t.rotation = {(z.x + x.z) / s, (z.y + y.z) / s, s / 4, (x.y - y.x) / s};
+    }
+    return t;
+}
 core::Transform node_transform(const Object &n) {
     core::Transform t;
     if (auto matrix = get(n, "matrix"); !matrix.empty()) {
@@ -764,36 +828,9 @@ core::Transform node_transform(const Object &n) {
             !get(n, "scale").empty())
             throw std::runtime_error("node cannot combine matrix and TRS");
         const auto m = vector(matrix, 16);
-        if (std::abs(m[3]) + std::abs(m[7]) + std::abs(m[11]) + std::abs(m[15] - 1) > 1e-8)
-            throw std::runtime_error("non-affine node matrix");
-        core::Vec3d x{m[0], m[1], m[2]}, y{m[4], m[5], m[6]}, z{m[8], m[9], m[10]};
-        t.translation = {m[12], m[13], m[14]};
-        t.scale = {std::sqrt(x.length_squared()), std::sqrt(y.length_squared()),
-                   std::sqrt(z.length_squared())};
-        if (std::min({t.scale.x, t.scale.y, t.scale.z}) < 1e-12)
-            throw std::runtime_error("singular node matrix");
-        if (core::dot(core::cross(x, y), z) < 0)
-            t.scale.x = -t.scale.x;
-        x = x * (1 / t.scale.x);
-        y = y * (1 / t.scale.y);
-        z = z * (1 / t.scale.z);
-        if (std::abs(core::dot(x, y)) + std::abs(core::dot(x, z)) + std::abs(core::dot(y, z)) >
-            1e-7)
-            throw std::runtime_error("sheared node matrix cannot be represented by authoring TRS");
-        const double trace = x.x + y.y + z.z;
-        if (trace > 0) {
-            const double s = std::sqrt(trace + 1) * 2;
-            t.rotation = {(y.z - z.y) / s, (z.x - x.z) / s, (x.y - y.x) / s, s / 4};
-        } else if (x.x > y.y && x.x > z.z) {
-            const double s = std::sqrt(1 + x.x - y.y - z.z) * 2;
-            t.rotation = {s / 4, (y.x + x.y) / s, (z.x + x.z) / s, (y.z - z.y) / s};
-        } else if (y.y > z.z) {
-            const double s = std::sqrt(1 + y.y - x.x - z.z) * 2;
-            t.rotation = {(y.x + x.y) / s, s / 4, (z.y + y.z) / s, (z.x - x.z) / s};
-        } else {
-            const double s = std::sqrt(1 + z.z - x.x - y.y) * 2;
-            t.rotation = {(z.x + x.z) / s, (z.y + y.z) / s, s / 4, (x.y - y.x) / s};
-        }
+        Mat4 columns{};
+        std::copy(m.begin(), m.end(), columns.begin());
+        t = decompose_affine(columns);
     } else {
         const auto p = vector(get(n, "translation", "[0,0,0]"), 3),
                    q = vector(get(n, "rotation", "[0,0,0,1]"), 4),
@@ -826,7 +863,8 @@ core::Result<ImportedGltfScene> import_gltf_scene(std::span<const std::uint8_t> 
             text(get(asset, "minVersion", "\"2.0\"")) != "2.0")
             throw std::runtime_error("requires glTF 2.0 without a newer minimum version");
         for (auto key : {"animations", "skins", "cameras"})
-            if (!array(get(root, key, "[]"), 4096).empty())
+            if ((!options.import_skins || std::string_view(key) == "cameras") &&
+                !array(get(root, key, "[]"), 4096).empty())
                 throw std::runtime_error(std::string(key) +
                                          " require an explicit compatible adapter; "
                                          "static import will not drop them");
@@ -852,7 +890,8 @@ core::Result<ImportedGltfScene> import_gltf_scene(std::span<const std::uint8_t> 
             if (text(get(a, "type")) != shape)
                 throw std::runtime_error("accessor shape mismatch");
             Accessor out;
-            out.components = shape == "SCALAR" ? 1 : shape == "VEC2" ? 2 : shape == "VEC3" ? 3 : 4;
+            out.components = shape == "SCALAR" ? 1 : shape == "VEC2" ? 2 : shape == "VEC3" ? 3
+                             : shape == "MAT4" ? 16 : 4;
             out.type = integer(get(a, "componentType"));
             out.width = out.type == 5126 || out.type == 5125 ? 4
                         : out.type == 5123                   ? 2
@@ -864,8 +903,9 @@ core::Result<ImportedGltfScene> import_gltf_scene(std::span<const std::uint8_t> 
                 throw std::runtime_error("invalid normalized flag");
             out.normalized = get(a, "normalized", "false") == "true";
             out.count = static_cast<std::size_t>(integer(get(a, "count")));
-            if (!out.count || out.count > 600000)
-                throw std::runtime_error("accessor count exceeds 600000");
+            // An index accessor holds three entries per triangle.
+            if (!out.count || out.count > 3U * kGltfSceneMaxTriangles)
+                throw std::runtime_error("accessor count exceeds the scene triangle bound");
             const auto raw = views.at(static_cast<std::size_t>(integer(get(a, "bufferView"))));
             const auto v = object(raw);
             out.bytes = buffer_view(data, raw);
@@ -909,6 +949,10 @@ core::Result<ImportedGltfScene> import_gltf_scene(std::span<const std::uint8_t> 
         bool has_vanta_material_slots = false;
         const auto source_material_count = result.materials.catalog.materials().size();
         std::optional<std::uint64_t> default_material;
+        // Per source mesh: compiled vertex index -> (skin-local joint, weight).
+        using RawInfluences = std::vector<std::pair<std::uint32_t, double>>;
+        std::vector<std::map<std::uint32_t, RawInfluences>> mesh_weights;
+        std::vector<bool> mesh_skinned;
         for (auto raw_mesh : mesh_sources) {
             const auto source = provenance_object(raw_mesh, {"primitives", "extras", "cartographer_triangle_faces"});
             fields(source, {"name", "primitives", "extras"});
@@ -925,6 +969,8 @@ core::Result<ImportedGltfScene> import_gltf_scene(std::span<const std::uint8_t> 
             std::optional<attributes::UvSetId> tangent_uv_id;
             std::optional<attributes::UvSetId> primary_uv_id;
             bool any_uv = false, any_tangent = false, missing_tangent = false;
+            std::map<std::uint32_t, RawInfluences> weights_by_vertex;
+            std::optional<bool> skinned_primitives;
             for (auto raw : array(get(source, "primitives"), 128)) {
                 const auto primitive = provenance_object(raw, {"extras", "cartographer_triangle_faces"});
                 fields(primitive, {"attributes", "indices", "material", "mode", "extras"});
@@ -940,7 +986,11 @@ core::Result<ImportedGltfScene> import_gltf_scene(std::span<const std::uint8_t> 
                 if (integer(get(primitive, "mode", "4")) != 4)
                     throw std::runtime_error("only triangle-list primitives are supported");
                 const auto attrs = object(get(primitive, "attributes"));
-                fields(attrs, {"POSITION", "NORMAL", "TANGENT", "TEXCOORD_0", "TEXCOORD_1", "COLOR_0"});
+                if (options.import_skins)
+                    fields(attrs, {"POSITION", "NORMAL", "TANGENT", "TEXCOORD_0", "TEXCOORD_1", "COLOR_0",
+                                   "JOINTS_0", "WEIGHTS_0", "JOINTS_1", "WEIGHTS_1"});
+                else
+                    fields(attrs, {"POSITION", "NORMAL", "TANGENT", "TEXCOORD_0", "TEXCOORD_1", "COLOR_0"});
                 const auto position_id = integer(get(attrs, "POSITION"));
                 const auto positions = accessor(position_id, "VEC3");
                 if (positions.type != 5126 || positions.normalized)
@@ -951,8 +1001,8 @@ core::Result<ImportedGltfScene> import_gltf_scene(std::span<const std::uint8_t> 
                     const auto key = std::pair{position_id, index};
                     if (ids.contains(key))
                         continue;
-                    if (++total_vertices > 200000)
-                        throw std::runtime_error("scene exceeds 200000 vertices");
+                    if (++total_vertices > kGltfSceneMaxVertices)
+                        throw std::runtime_error("scene exceeds " + std::to_string(kGltfSceneMaxVertices) + " vertices");
                     const geometry::VertexId id{vertices.size() + 1};
                     ids.emplace(key, id);
                     vertices.push_back({id,
@@ -969,6 +1019,53 @@ core::Result<ImportedGltfScene> import_gltf_scene(std::span<const std::uint8_t> 
                     }
                     return {};
                 };
+                {
+                    std::array<std::optional<Accessor>, 2> joint_sets, weight_sets;
+                    for (std::size_t set = 0; set < 2; ++set) {
+                        const auto suffix = std::to_string(set);
+                        joint_sets[set] = optional_accessor("JOINTS_" + suffix, "VEC4");
+                        weight_sets[set] = optional_accessor("WEIGHTS_" + suffix, "VEC4");
+                        if (joint_sets[set].has_value() != weight_sets[set].has_value())
+                            throw std::runtime_error("JOINTS_n and WEIGHTS_n must be authored together");
+                        if (joint_sets[set] && ((joint_sets[set]->type != 5121 && joint_sets[set]->type != 5123) ||
+                                                joint_sets[set]->normalized))
+                            throw std::runtime_error("JOINTS_n requires unsigned byte or short indices");
+                        if (weight_sets[set] && !((weight_sets[set]->type == 5126 && !weight_sets[set]->normalized) ||
+                                                  ((weight_sets[set]->type == 5121 || weight_sets[set]->type == 5123) &&
+                                                   weight_sets[set]->normalized)))
+                            throw std::runtime_error("WEIGHTS_n requires float or normalized unsigned components");
+                    }
+                    if (joint_sets[1] && !joint_sets[0])
+                        throw std::runtime_error("JOINTS_1 without JOINTS_0 is unsupported");
+                    const bool skinned = joint_sets[0].has_value();
+                    if (skinned_primitives && *skinned_primitives != skinned)
+                        throw std::runtime_error("a mesh cannot mix skinned and unskinned primitives");
+                    skinned_primitives = skinned;
+                    if (skinned)
+                        for (std::size_t index = 0; index < positions.count; ++index) {
+                            std::map<std::uint32_t, double> merged;
+                            double sum = 0;
+                            for (std::size_t set = 0; set < 2; ++set) {
+                                if (!joint_sets[set]) continue;
+                                for (std::size_t c = 0; c < 4; ++c) {
+                                    const auto w = value(*weight_sets[set], index, c);
+                                    if (w < 0) throw std::runtime_error("negative skin weight");
+                                    if (w == 0) continue;
+                                    merged[static_cast<std::uint32_t>(value(*joint_sets[set], index, c))] += w;
+                                    sum += w;
+                                }
+                            }
+                            // Normalized byte weights quantize to 1/255 per component.
+                            if (merged.empty() || std::abs(sum - 1) > 1e-2)
+                                throw std::runtime_error("skin weights must sum to one per vertex");
+                            RawInfluences list;
+                            for (const auto &[joint, w] : merged) list.emplace_back(joint, w / sum);
+                            const auto vertex = static_cast<std::uint32_t>(ids.at(std::pair{position_id, index}).value - 1U);
+                            const auto [found, inserted] = weights_by_vertex.emplace(vertex, list);
+                            if (!inserted && found->second != list)
+                                throw std::runtime_error("primitives sharing a vertex disagree on its skin weights");
+                        }
+                }
                 const auto ns = optional_accessor("NORMAL", "VEC3"),
                            ts = optional_accessor("TANGENT", "VEC4"),
                            us = optional_accessor("TEXCOORD_0", "VEC2"),
@@ -1084,7 +1181,7 @@ core::Result<ImportedGltfScene> import_gltf_scene(std::span<const std::uint8_t> 
                         throw std::runtime_error("indices must be unsigned integers");
                 }
                 const auto count = indices ? indices->count : positions.count;
-                if (count % 3 || count < 3 || total_faces + count / 3 > 200000)
+                if (count % 3 || count < 3 || total_faces + count / 3 > kGltfSceneMaxTriangles)
                     throw std::runtime_error("triangle count exceeds scene bound or is incomplete");
                 for (std::size_t i = 0; i < count; i += 3) {
                     geometry::Face face;
@@ -1209,14 +1306,21 @@ core::Result<ImportedGltfScene> import_gltf_scene(std::span<const std::uint8_t> 
             if (auto ok = mesh.set_attribute_payload(std::move(attributes), std::move(sets)); !ok)
                 throw std::runtime_error(ok.error().message);
             result.meshes.push_back(std::move(mesh));
+            mesh_weights.push_back(std::move(weights_by_vertex));
+            mesh_skinned.push_back(skinned_primitives.value_or(false));
         }
         const auto nodes = array(get(root, "nodes", "[]"), 4096);
+        std::vector<std::optional<std::size_t>> node_skins(nodes.size());
         scene::Scene validation;
         bool has_vanta_object_ids = false;
         for (std::size_t i = 0; i < nodes.size(); ++i) {
             const auto n = object(nodes[i]);
-            fields(n, {"name", "mesh", "children", "translation", "rotation", "scale", "matrix",
-                       "extras"});
+            if (options.import_skins)
+                fields(n, {"name", "mesh", "skin", "children", "translation", "rotation", "scale", "matrix",
+                           "extras"});
+            else
+                fields(n, {"name", "mesh", "children", "translation", "rotation", "scale", "matrix",
+                           "extras"});
             scene::SceneObject node;
             node.id = {i + 1};
             node.name = text(get(n, "name", "\"Imported node\""));
@@ -1228,6 +1332,10 @@ core::Result<ImportedGltfScene> import_gltf_scene(std::span<const std::uint8_t> 
                 if (id >= result.meshes.size())
                     throw std::runtime_error("node mesh index is invalid");
                 node.mesh_asset = id + 1;
+            }
+            if (auto skin = get(n, "skin"); !skin.empty()) {
+                if (!node.mesh_asset) throw std::runtime_error("a skinned node requires a mesh");
+                node_skins[i] = static_cast<std::size_t>(integer(skin));
             }
             const auto extras = object(get(n, "extras", "{}"));
             const auto authoring_flag = [&](std::string_view key, std::string_view vanta_key,
@@ -1283,8 +1391,157 @@ core::Result<ImportedGltfScene> import_gltf_scene(std::span<const std::uint8_t> 
             }
         if (result.nodes.empty() || result.meshes.empty())
             throw std::runtime_error("source has no static mesh scene");
+        if (options.import_skins) {
+            const auto skin_sources = array(get(root, "skins", "[]"), 4096);
+            std::set<std::uint64_t> skinned_meshes;
+            for (std::size_t node_index = 0; node_index < nodes.size(); ++node_index) {
+                if (!node_skins[node_index]) continue;
+                const auto source_skin = *node_skins[node_index];
+                if (source_skin >= skin_sources.size()) throw std::runtime_error("node skin index is invalid");
+                const auto mesh_asset = *result.nodes[node_index].mesh_asset;
+                if (!mesh_skinned[mesh_asset - 1U])
+                    throw std::runtime_error("a skinned node's mesh has no JOINTS_0/WEIGHTS_0");
+                if (!skinned_meshes.insert(mesh_asset).second)
+                    throw std::runtime_error("a mesh skinned by more than one node needs an explicit adapter");
+                const auto skin = object(skin_sources[source_skin]);
+                fields(skin, {"name", "inverseBindMatrices", "joints", "skeleton", "extras"});
+                const auto joints = array(get(skin, "joints"), project::ImportedSkin::kMaxJoints);
+                if (joints.empty()) throw std::runtime_error("skin has no joints");
+                ImportedGltfSkin out;
+                out.node = node_index + 1U;
+                out.mesh_asset = mesh_asset;
+                std::map<std::uint64_t, std::uint64_t> joint_of_node;  // node index -> JointId
+                for (auto raw : joints) {
+                    const auto joint_node = integer(raw);
+                    if (joint_node >= nodes.size() || joint_node == node_index ||
+                        !joint_of_node.emplace(joint_node, out.joint_nodes.size() + 1U).second)
+                        throw std::runtime_error("skin joint node is invalid or repeated");
+                    out.joint_nodes.push_back(joint_node + 1U);
+                }
+                std::vector<Mat4> world(joints.size());
+                if (auto ibm = get(skin, "inverseBindMatrices"); !ibm.empty()) {
+                    const auto matrices = accessor(integer(ibm), "MAT4");
+                    if (matrices.type != 5126 || matrices.normalized || matrices.count != joints.size())
+                        throw std::runtime_error("inverse bind matrices require one float MAT4 per joint");
+                    for (std::size_t j = 0; j < joints.size(); ++j) {
+                        Mat4 m{};
+                        for (std::size_t c = 0; c < 16; ++c) m[c] = value(matrices, j, c);
+                        world[j] = affine_inverse(m);
+                    }
+                } else {
+                    for (auto &m : world) m = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1};
+                }
+                for (std::size_t j = 0; j < joints.size(); ++j) {
+                    // The joint's graph parent is its nearest ancestor that is
+                    // also a joint of this skin.
+                    std::optional<std::uint64_t> parent;
+                    for (auto up = result.nodes[out.joint_nodes[j] - 1U].parent; up;
+                         up = result.nodes[up->value - 1U].parent)
+                        if (const auto found = joint_of_node.find(up->value - 1U); found != joint_of_node.end()) {
+                            parent = found->second;
+                            break;
+                        }
+                    kinematic::KinematicNode joint;
+                    joint.id = kinematic::JointId{j + 1U};
+                    joint.kind = kinematic::JointKind::ball;
+                    joint.node_class = kinematic::NodeClass::skinned;
+                    if (parent) joint.parent = kinematic::JointId{*parent};
+                    joint.rest = decompose_affine(parent ? mat4_multiply(affine_inverse(world[*parent - 1U]), world[j])
+                                                         : world[j]);
+                    joint.rest.rotation = joint.rest.rotation.normalized();
+                    if (auto added = out.graph.insert_node(std::move(joint)); !added)
+                        throw std::runtime_error(added.error().message);
+                }
+                if (auto valid = out.graph.validate(); !valid)
+                    throw std::runtime_error("skin joints must form one rooted hierarchy: " + valid.error().message);
+                for (const auto &[vertex, list] : mesh_weights[mesh_asset - 1U]) {
+                    std::vector<kinematic::JointInfluence> influences;
+                    for (const auto &[joint, w] : list) {
+                        if (joint >= joints.size()) throw std::runtime_error("skin weight addresses a missing joint");
+                        influences.push_back({kinematic::JointId{joint + 1U}, w});
+                    }
+                    if (influences.size() > kinematic::SkinBinding::kMaxInfluencesPerVertex)
+                        throw std::runtime_error("vertex has more skin influences than supported");
+                    out.influences.emplace(vertex, std::move(influences));
+                }
+                result.skins.push_back(std::move(out));
+            }
+            for (std::size_t m = 0; m < mesh_skinned.size(); ++m)
+                if (mesh_skinned[m] && !skinned_meshes.contains(m + 1U))
+                    throw std::runtime_error("a mesh has joint weights but no skinned node");
+            const auto animations = array(get(root, "animations", "[]"), project::ImportedSkin::kMaxClips);
+            std::set<std::string> clip_names;
+            for (std::size_t a = 0; a < animations.size(); ++a) {
+                const auto animation = object(animations[a]);
+                fields(animation, {"name", "channels", "samplers", "extras"});
+                project::ImportedSkinClip clip;
+                clip.name = text(get(animation, "name", "\"animation " + std::to_string(a) + "\""));
+                if (clip.name.empty() || !clip_names.insert(clip.name).second)
+                    throw std::runtime_error("animation names must be unique and non-empty");
+                const auto samplers = array(get(animation, "samplers"), project::ImportedSkin::kMaxChannelsPerClip);
+                const auto channels = array(get(animation, "channels"), project::ImportedSkin::kMaxChannelsPerClip);
+                std::vector<project::ImportedSkinClip> per_skin(result.skins.size());
+                for (auto raw : channels) {
+                    const auto channel = object(raw);
+                    fields(channel, {"sampler", "target", "extras"});
+                    const auto target = object(get(channel, "target"));
+                    fields(target, {"node", "path", "extras"});
+                    if (get(target, "node").empty()) throw std::runtime_error("animation channel has no target node");
+                    const auto target_node = integer(get(target, "node"));
+                    const auto path = text(get(target, "path"));
+                    project::ImportedSkinChannel out;
+                    if (path == "translation") out.path = project::ImportedSkinChannelPath::translation;
+                    else if (path == "rotation") out.path = project::ImportedSkinChannelPath::rotation;
+                    else if (path == "scale") out.path = project::ImportedSkinChannelPath::scale;
+                    else throw std::runtime_error("animation of " + path + " requires an explicit adapter");
+                    const auto sampler_index = integer(get(channel, "sampler"));
+                    if (sampler_index >= samplers.size()) throw std::runtime_error("animation sampler index is invalid");
+                    const auto sampler = object(samplers[sampler_index]);
+                    fields(sampler, {"input", "output", "interpolation", "extras"});
+                    const auto interpolation = text(get(sampler, "interpolation", "\"LINEAR\""));
+                    if (interpolation == "LINEAR") out.interpolation = project::ImportedSkinInterpolation::linear;
+                    else if (interpolation == "STEP") out.interpolation = project::ImportedSkinInterpolation::step;
+                    else throw std::runtime_error("cubic-spline animation requires an explicit adapter");
+                    const auto input = accessor(integer(get(sampler, "input")), "SCALAR");
+                    const bool rotation = out.path == project::ImportedSkinChannelPath::rotation;
+                    const auto output = accessor(integer(get(sampler, "output")), rotation ? "VEC4" : "VEC3");
+                    if (input.type != 5126 || input.normalized || output.type != 5126 || output.normalized ||
+                        output.count != input.count || input.count > project::ImportedSkin::kMaxKeysPerChannel)
+                        throw std::runtime_error("animation keys require float times and values, one value per time");
+                    for (std::size_t k = 0; k < input.count; ++k) out.times.push_back(value(input, k, 0));
+                    for (std::size_t k = 0; k < output.count; ++k) {
+                        if (rotation) {
+                            core::Quaternion q{value(output, k, 0), value(output, k, 1), value(output, k, 2),
+                                               value(output, k, 3)};
+                            if (!q.normalizable()) throw std::runtime_error("animation rotation key is degenerate");
+                            q = q.normalized();
+                            out.values.insert(out.values.end(), {q.x, q.y, q.z, q.w});
+                        } else {
+                            for (std::size_t c = 0; c < 3; ++c) out.values.push_back(value(output, k, c));
+                        }
+                    }
+                    bool targeted = false;
+                    for (std::size_t s = 0; s < result.skins.size(); ++s) {
+                        const auto &joint_nodes = result.skins[s].joint_nodes;
+                        const auto found = std::find(joint_nodes.begin(), joint_nodes.end(), target_node + 1U);
+                        if (found == joint_nodes.end()) continue;
+                        auto copy = out;
+                        copy.joint = kinematic::JointId{static_cast<std::uint64_t>(found - joint_nodes.begin()) + 1U};
+                        per_skin[s].channels.push_back(std::move(copy));
+                        targeted = true;
+                    }
+                    if (!targeted)
+                        throw std::runtime_error("animation of a node that is not a skin joint requires an explicit adapter");
+                }
+                for (std::size_t s = 0; s < result.skins.size(); ++s)
+                    if (!per_skin[s].channels.empty()) {
+                        per_skin[s].name = clip.name;
+                        result.skins[s].clips.push_back(std::move(per_skin[s]));
+                    }
+            }
+        }
         std::uint64_t instanced_triangles=0;
-        for(const auto& node:result.nodes)if(node.mesh_asset){instanced_triangles+=result.meshes.at(*node.mesh_asset-1).face_count();if(instanced_triangles>1000000)throw std::runtime_error("scene exceeds one million instanced triangles");}
+        for(const auto& node:result.nodes)if(node.mesh_asset){instanced_triangles+=result.meshes.at(*node.mesh_asset-1).face_count();if(instanced_triangles>kGltfSceneMaxTriangles)throw std::runtime_error("scene exceeds " + std::to_string(kGltfSceneMaxTriangles) + " instanced triangles");}
         if (omitted_source_regions)
             result.warnings.push_back(
                 "Cartographer source face IDs and material-region identity are not reconstructed; imported regions are assigned by material and may merge distinct source regions.");

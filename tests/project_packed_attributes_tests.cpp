@@ -1,8 +1,10 @@
-// Large float attribute layers are written as one packed record (float32 when
-// every scalar is exactly a float32, float64 otherwise). Reloading must give
-// bit-identical values, a second save identical text, and the per-value text
-// form must still parse.
+// Large float attribute layers are written as one compact record (schema 43:
+// a DEFLATE block of float32 scalars when every scalar is exactly a float32,
+// float64 otherwise). Reloading must give bit-identical values and a second
+// save identical text; the schema 41 packed form and the per-value text form
+// must still parse.
 #include <carto/application/application.hpp>
+#include <carto/core/compact_codec.hpp>
 #include <carto/attributes/set.hpp>
 #include <carto/geometry/mesh.hpp>
 #include <carto/project/project.hpp>
@@ -49,6 +51,30 @@ std::vector<std::uint64_t> scalar_bits(const carto::attributes::AttributeLayer& 
         }
     }
     return bits;
+}
+
+// Rewrites a schema 43 project as the schema 41 text an older Cartographer
+// wrote: every ATTRIBUTE_COMPACT record becomes ATTRIBUTE_PACKED.
+std::string to_schema41(std::string text) {
+    namespace cc = carto::core::compact;
+    for (auto at = text.find("ATTRIBUTE_COMPACT "); at != std::string::npos; at = text.find("ATTRIBUTE_COMPACT ", at)) {
+        const auto end = text.find('\n', at);
+        std::istringstream record(text.substr(at, end - at));
+        std::string tag, encoding, payload;
+        std::size_t scalars = 0, raw = 0, crc = 0, stored = 0;
+        record >> tag >> encoding >> scalars >> raw >> crc >> stored >> payload;
+        const auto bytes = cc::base64_decode(payload);
+        require(bytes && bytes->size() == stored, "compact record payload decodes");
+        const auto inflated = cc::inflate(*bytes, raw);
+        require(inflated && cc::crc32(*inflated) == crc, "compact record inflates and matches its checksum");
+        const auto packed = "ATTRIBUTE_PACKED " + encoding + " " + std::to_string(scalars) + " " + cc::base64_encode(*inflated);
+        text.replace(at, end - at, packed);
+        at += packed.size();
+    }
+    const auto header_end = text.find('\n');
+    require(text.compare(0, header_end, "CARTOGRAPHER_PROJECT 43") == 0, "compact project is schema 43");
+    text.replace(0, header_end, "CARTOGRAPHER_PROJECT 41");
+    return text;
 }
 }  // namespace
 
@@ -108,14 +134,44 @@ int main() {
         const auto path = root / "packed.carto";
         require(bool(application::HumanApplicationAccess::dispatch(
             session, application::SaveProjectAction{path})), "saved");
-        const auto text = read_text(path);
-        require(text.find("ATTRIBUTE_PACKED f32") != std::string::npos, "float32-exact layer packs as f32");
-        require(text.find("ATTRIBUTE_PACKED f64") != std::string::npos, "other layer packs as f64");
-        require(text.find("ATTRIBUTE_VALUE ") != std::string::npos, "small layer keeps per-value text");
+        const auto saved = read_text(path);
+        require(saved.starts_with("CARTOGRAPHER_PROJECT 43\n"), "large layers save at the compact schema");
+        require(saved.find("ATTRIBUTE_COMPACT f32") != std::string::npos, "float32-exact layer packs as f32");
+        require(saved.find("ATTRIBUTE_COMPACT f64") != std::string::npos, "other layer packs as f64");
+        require(saved.find("ATTRIBUTE_PACKED") == std::string::npos, "schema 43 writes no schema 41 packed record");
+        require(saved.find("ATTRIBUTE_VALUE ") != std::string::npos, "small layer keeps per-value text");
+        require(saved.find("VERTICES_PACKED") == std::string::npos && saved.find("FACES_PACKED") == std::string::npos,
+                "small vertex and face tables keep their readable records");
+        {
+            auto reopened43 = project::ProjectDocument::deserialize(saved);
+            require(bool(reopened43) && reopened43.value().serialize() == saved, "compact save is a fixed point");
+            // Corrupt, misplaced and non-canonical compact records fail closed.
+            const auto at = saved.find("ATTRIBUTE_COMPACT f32");
+            const auto end = saved.find('\n', at);
+            auto corrupt = saved;
+            corrupt[end - 5U] = corrupt[end - 5U] == 'A' ? 'B' : 'A';
+            require(!project::ProjectDocument::deserialize(corrupt), "corrupt compact block rejected");
+            auto truncated = saved;
+            truncated.erase(end - 4U, 4U);
+            require(!project::ProjectDocument::deserialize(truncated), "truncated compact block rejected");
+            auto schema42 = saved;
+            schema42.replace(0, saved.find('\n'), "CARTOGRAPHER_PROJECT 42");
+            require(!project::ProjectDocument::deserialize(schema42), "compact record forbidden before schema 43");
+            auto packed_in_43 = to_schema41(saved);
+            packed_in_43.replace(0, packed_in_43.find('\n'), "CARTOGRAPHER_PROJECT 43");
+            require(!project::ProjectDocument::deserialize(packed_in_43), "schema 41 packed record forbidden in schema 43");
+        }
+        // The schema 41 packed form an older Cartographer wrote still loads and
+        // re-saves as the compact form.
+        const auto text = to_schema41(saved);
+        {
+            auto legacy41 = project::ProjectDocument::deserialize(text);
+            require(bool(legacy41) && legacy41.value().serialize() == saved, "schema 41 packed project upgrades on save");
+        }
 
         auto reopened = project::ProjectDocument::load(path);
         require(bool(reopened), "reopened");
-        require(reopened.value().serialize() == text, "save is a fixed point after reload");
+        require(reopened.value().serialize() == saved, "save is a fixed point after reload");
         const auto& reopened_mesh = reopened.value().meshes().begin()->second;
         const auto actual_faces = reopened_mesh.faces_sorted();
         require(actual_faces.size() == expected_faces.size(), "face count retained");

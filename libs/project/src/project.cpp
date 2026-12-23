@@ -24,6 +24,7 @@
 #include <fstream>
 #include <functional>
 #include <cstring>
+#include <carto/core/compact_codec.hpp>
 #include <iomanip>
 #include <limits>
 #include <locale>
@@ -871,58 +872,14 @@ void append_attribute_scalars(std::vector<double>& out, attributes::AttributeTyp
     }
 }
 
-constexpr char kBase64Alphabet[] =
-    "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+using core::compact::base64_decode;
+using core::compact::base64_encode;
 
-std::string base64_encode(std::span<const std::uint8_t> bytes) {
-    std::string out;
-    out.reserve((bytes.size() + 2U) / 3U * 4U);
-    std::size_t i = 0U;
-    for (; i + 2U < bytes.size(); i += 3U) {
-        const std::uint32_t v = (std::uint32_t{bytes[i]} << 16U) | (std::uint32_t{bytes[i + 1U]} << 8U) | bytes[i + 2U];
-        out.push_back(kBase64Alphabet[(v >> 18U) & 63U]); out.push_back(kBase64Alphabet[(v >> 12U) & 63U]);
-        out.push_back(kBase64Alphabet[(v >> 6U) & 63U]); out.push_back(kBase64Alphabet[v & 63U]);
-    }
-    if (i < bytes.size()) {
-        std::uint32_t v = std::uint32_t{bytes[i]} << 16U;
-        if (i + 1U < bytes.size()) v |= std::uint32_t{bytes[i + 1U]} << 8U;
-        out.push_back(kBase64Alphabet[(v >> 18U) & 63U]); out.push_back(kBase64Alphabet[(v >> 12U) & 63U]);
-        out.push_back(i + 1U < bytes.size() ? kBase64Alphabet[(v >> 6U) & 63U] : '=');
-        out.push_back('=');
-    }
-    return out;
-}
-
-std::optional<std::vector<std::uint8_t>> base64_decode(std::string_view text) {
-    if (text.size() % 4U != 0U) return std::nullopt;
-    const auto decode = [](char c) -> int {
-        if (c >= 'A' && c <= 'Z') return c - 'A';
-        if (c >= 'a' && c <= 'z') return c - 'a' + 26;
-        if (c >= '0' && c <= '9') return c - '0' + 52;
-        if (c == '+') return 62;
-        if (c == '/') return 63;
-        return -1;
-    };
-    std::vector<std::uint8_t> out;
-    out.reserve(text.size() / 4U * 3U);
-    for (std::size_t i = 0U; i < text.size(); i += 4U) {
-        const bool pad2 = text[i + 2U] == '=', pad3 = text[i + 3U] == '=';
-        if ((pad2 && !pad3) || ((pad2 || pad3) && i + 4U != text.size())) return std::nullopt;
-        const int a = decode(text[i]), b = decode(text[i + 1U]);
-        const int c = pad2 ? 0 : decode(text[i + 2U]), d = pad3 ? 0 : decode(text[i + 3U]);
-        if (a < 0 || b < 0 || c < 0 || d < 0 ||
-            (pad2 && (b & 15) != 0) || (pad3 && !pad2 && (c & 3) != 0)) return std::nullopt;
-        const std::uint32_t v = (std::uint32_t(a) << 18U) | (std::uint32_t(b) << 12U) | (std::uint32_t(c) << 6U) | std::uint32_t(d);
-        out.push_back(static_cast<std::uint8_t>(v >> 16U));
-        if (!pad2) out.push_back(static_cast<std::uint8_t>(v >> 8U));
-        if (!pad3) out.push_back(static_cast<std::uint8_t>(v));
-    }
-    return out;
-}
-
-void write_packed_attribute_layer(std::ostream& output, attributes::AttributeType type,
-                                  const std::vector<attributes::AttributeValue>& values,
-                                  const std::vector<std::size_t>& order) {
+// Little-endian scalars of a layer in serialized order, as float32 when every
+// scalar is exactly a float32 (always true for glTF sources), else float64.
+std::pair<bool, std::vector<std::uint8_t>> encode_attribute_scalars(
+    attributes::AttributeType type, const std::vector<attributes::AttributeValue>& values,
+    const std::vector<std::size_t>& order) {
     std::vector<double> scalars;
     scalars.reserve(values.size() * attribute_scalar_width(type));
     if (order.size() == values.size()) {
@@ -950,43 +907,113 @@ void write_packed_attribute_layer(std::ostream& output, attributes::AttributeTyp
             for (unsigned shift = 0U; shift < 64U; shift += 8U) bytes.push_back(static_cast<std::uint8_t>(bits >> shift));
         }
     }
-    output << "ATTRIBUTE_PACKED " << (fits_f32 ? "f32" : "f64") << ' ' << scalars.size() << ' '
-           << base64_encode(bytes) << '\n';
+    return {fits_f32, std::move(bytes)};
 }
+
+// Reads exactly `encoded_bytes` base64 characters as one whitespace-delimited
+// token. The size is derived from bounded headers before anything is
+// allocated, so an attacker-controlled token cannot grow past it.
+std::optional<std::string> read_exact_token(std::istream& input, std::uint64_t encoded_bytes) {
+    if (encoded_bytes > kMaxSerializedProjectBytes) return std::nullopt;
+    std::string payload;
+    input >> std::ws;
+    payload.reserve(static_cast<std::size_t>(encoded_bytes));
+    for (std::uint64_t i = 0; i < encoded_bytes; ++i) {
+        const int c = input.get();
+        if (c == std::char_traits<char>::eof() || c == ' ' || c == '\n' || c == '\r' || c == '\t') return std::nullopt;
+        payload.push_back(static_cast<char>(c));
+    }
+    const int terminator = input.peek();
+    if (terminator != '\n' && terminator != '\r' && terminator != ' ' && terminator != '\t') return std::nullopt;
+    return payload;
+}
+
+// Compact blocks (project schema 43): "<raw bytes> <crc32> <stored bytes>
+// <base64>" of one raw DEFLATE stream; the CRC-32 covers the raw bytes. They hold the large vertex, face and attribute
+// arrays and skin influences; small meshes keep the readable record form.
+constexpr std::uint64_t kMaxCompactRawBytes = 1024ULL * 1024ULL * 1024ULL;
+
+bool compact_count(std::size_t count) noexcept { return count >= kPackedAttributeThreshold; }
+
+void write_compact_block(std::ostream& output, std::span<const std::uint8_t> raw) {
+    const auto stored = core::compact::deflate(raw);
+    output << raw.size() << ' ' << core::compact::crc32(raw) << ' ' << stored.size() << ' ' << base64_encode(stored);
+}
+
+core::Result<std::vector<std::uint8_t>> read_compact_block(std::istream& input, std::uint64_t max_raw) {
+    using R = core::Result<std::vector<std::uint8_t>>;
+    std::uint64_t raw = 0U, crc = 0U, stored = 0U;
+    if (!(input >> raw >> crc >> stored) || crc > 0xffffffffULL || raw > max_raw || raw > kMaxCompactRawBytes ||
+        stored == 0U || stored > kMaxSerializedProjectBytes)
+        return R::failure(parse_error("compact block header is invalid or exceeds its bound"));
+    const auto token = read_exact_token(input, ((stored + 2U) / 3U) * 4U);
+    if (!token) return R::failure(parse_error("compact block payload length is invalid"));
+    const auto bytes = base64_decode(*token);
+    if (!bytes || bytes->size() != stored) return R::failure(parse_error("compact block payload is malformed"));
+    auto inflated = core::compact::inflate(*bytes, static_cast<std::size_t>(raw));
+    if (!inflated) return R::failure(parse_error("compact block does not decompress to its declared size"));
+    if (core::compact::crc32(*inflated) != crc) return R::failure(parse_error("compact block checksum does not match"));
+    return R::success(std::move(*inflated));
+}
+
+void write_compact_attribute_layer(std::ostream& output, attributes::AttributeType type,
+                                   const std::vector<attributes::AttributeValue>& values,
+                                   const std::vector<std::size_t>& order) {
+    const auto [fits_f32, bytes] = encode_attribute_scalars(type, values, order);
+    output << "ATTRIBUTE_COMPACT " << (fits_f32 ? "f32" : "f64") << ' '
+           << bytes.size() / (fits_f32 ? 4U : 8U) << ' ';
+    write_compact_block(output, bytes);
+    output << '\n';
+}
+
+core::Result<std::vector<attributes::AttributeValue>> attribute_values_from_scalars(
+    attributes::AttributeType type, std::span<const std::uint8_t> bytes, std::size_t scalar_bytes,
+    std::uint64_t value_count);
 
 core::Result<std::vector<attributes::AttributeValue>> read_packed_attribute_layer(
     std::istream& input, attributes::AttributeType type, std::uint64_t value_count) {
     using R = core::Result<std::vector<attributes::AttributeValue>>;
     const std::size_t width = attribute_scalar_width(type);
-    std::string encoding, payload;
+    std::string encoding;
     std::uint64_t scalar_count = 0U;
     if (width == 0U || !(input >> encoding >> scalar_count) ||
         (encoding != "f32" && encoding != "f64") || scalar_count != value_count * width)
         return R::failure(parse_error("packed attribute layer header is invalid"));
     const std::size_t scalar_bytes = encoding == "f32" ? 4U : 8U;
-    // Derive the exact encoded size from the bounded layer before allocating
-    // or consuming an attacker-controlled token. Reject overlong tokens early.
     const std::uint64_t expected_bytes = scalar_count * scalar_bytes;
-    const std::uint64_t encoded_bytes = ((expected_bytes + 2U) / 3U) * 4U;
-    if (encoded_bytes > kMaxSerializedProjectBytes)
-        return R::failure(parse_error("packed attribute payload exceeds byte limit"));
-    input >> std::ws;
-    payload.reserve(static_cast<std::size_t>(encoded_bytes));
-    for (std::uint64_t i = 0; i < encoded_bytes; ++i) {
-        const int c = input.get();
-        if (c == std::char_traits<char>::eof() || c == ' ' || c == '\n' || c == '\r' || c == '\t')
-            return R::failure(parse_error("packed attribute payload length is invalid"));
-        payload.push_back(static_cast<char>(c));
-    }
-    const int terminator = input.peek();
-    if (terminator != '\n' && terminator != '\r' && terminator != ' ' && terminator != '\t')
-        return R::failure(parse_error("packed attribute payload length is invalid"));
-    const auto bytes = base64_decode(payload);
-    if (!bytes || bytes->size() != scalar_count * scalar_bytes)
+    const auto payload = read_exact_token(input, ((expected_bytes + 2U) / 3U) * 4U);
+    if (!payload) return R::failure(parse_error("packed attribute payload length is invalid"));
+    const auto bytes = base64_decode(*payload);
+    if (!bytes || bytes->size() != expected_bytes)
         return R::failure(parse_error("packed attribute layer payload is malformed"));
-    std::vector<double> scalars(static_cast<std::size_t>(scalar_count));
+    return attribute_values_from_scalars(type, *bytes, scalar_bytes, value_count);
+}
+
+core::Result<std::vector<attributes::AttributeValue>> read_compact_attribute_layer(
+    std::istream& input, attributes::AttributeType type, std::uint64_t value_count) {
+    using R = core::Result<std::vector<attributes::AttributeValue>>;
+    const std::size_t width = attribute_scalar_width(type);
+    std::string encoding;
+    std::uint64_t scalar_count = 0U;
+    if (width == 0U || !(input >> encoding >> scalar_count) ||
+        (encoding != "f32" && encoding != "f64") || scalar_count != value_count * width)
+        return R::failure(parse_error("compact attribute layer header is invalid"));
+    const std::size_t scalar_bytes = encoding == "f32" ? 4U : 8U;
+    auto bytes = read_compact_block(input, scalar_count * scalar_bytes);
+    if (!bytes) return R::failure(bytes.error());
+    if (bytes.value().size() != scalar_count * scalar_bytes)
+        return R::failure(parse_error("compact attribute layer holds the wrong number of scalars"));
+    return attribute_values_from_scalars(type, bytes.value(), scalar_bytes, value_count);
+}
+
+core::Result<std::vector<attributes::AttributeValue>> attribute_values_from_scalars(
+    attributes::AttributeType type, std::span<const std::uint8_t> bytes, std::size_t scalar_bytes,
+    std::uint64_t value_count) {
+    using R = core::Result<std::vector<attributes::AttributeValue>>;
+    const std::size_t width = attribute_scalar_width(type);
+    std::vector<double> scalars(bytes.size() / scalar_bytes);
     for (std::size_t i = 0U; i < scalars.size(); ++i) {
-        const std::uint8_t* b = bytes->data() + i * scalar_bytes;
+        const std::uint8_t* b = bytes.data() + i * scalar_bytes;
         if (scalar_bytes == 4U) {
             const std::uint32_t bits = std::uint32_t{b[0]} | (std::uint32_t{b[1]} << 8U) |
                                        (std::uint32_t{b[2]} << 16U) | (std::uint32_t{b[3]} << 24U);
@@ -1019,6 +1046,52 @@ core::Result<std::vector<attributes::AttributeValue>> read_packed_attribute_laye
         }
     }
     return R::success(std::move(values));
+}
+
+// Packed vertex table: id deltas as varints, then the positions as float32
+// when every coordinate is exactly a float32 (else float64), byte-plane
+// shuffled. Face table: per face the id delta, the corner count and each
+// corner as the zigzag delta from the previous corner's vertex id.
+void write_packed_vertices(std::ostream& output, const std::vector<geometry::Vertex>& vertices) {
+    bool fits_f32 = true;
+    for (const auto& v : vertices)
+        for (const double c : {v.position.x, v.position.y, v.position.z})
+            if (static_cast<double>(static_cast<float>(c)) != c) fits_f32 = false;
+    std::vector<std::uint8_t> ids, scalars;
+    std::uint64_t previous = 0U;
+    for (const auto& v : vertices) {
+        core::compact::put_varint(ids, v.id.value - previous);
+        previous = v.id.value;
+        for (const double c : {v.position.x, v.position.y, v.position.z}) {
+            std::uint64_t bits = 0U;
+            if (fits_f32) { const float f = static_cast<float>(c); std::uint32_t b32 = 0U; std::memcpy(&b32, &f, 4U); bits = b32; }
+            else std::memcpy(&bits, &c, 8U);
+            for (unsigned k = 0U; k < (fits_f32 ? 4U : 8U); ++k) scalars.push_back(static_cast<std::uint8_t>(bits >> (8U * k)));
+        }
+    }
+    const auto shuffled = core::compact::shuffle(scalars, fits_f32 ? 4U : 8U);
+    ids.insert(ids.end(), shuffled.begin(), shuffled.end());
+    output << "VERTICES_PACKED " << vertices.size() << ' ' << (fits_f32 ? "f32" : "f64") << ' ';
+    write_compact_block(output, ids);
+    output << '\n';
+}
+
+void write_packed_faces(std::ostream& output, const std::vector<geometry::Face>& faces) {
+    std::vector<std::uint8_t> bytes;
+    std::uint64_t previous_face = 0U, previous_vertex = 0U;
+    for (const auto& face : faces) {
+        core::compact::put_varint(bytes, face.id.value - previous_face);
+        previous_face = face.id.value;
+        core::compact::put_varint(bytes, face.vertices.size());
+        for (const auto vertex : face.vertices) {
+            core::compact::put_varint(bytes, core::compact::zigzag(
+                static_cast<std::int64_t>(vertex.value - previous_vertex)));
+            previous_vertex = vertex.value;
+        }
+    }
+    output << "FACES_PACKED " << faces.size() << ' ';
+    write_compact_block(output, bytes);
+    output << '\n';
 }
 
 std::filesystem::path temporary_path(const std::filesystem::path& target) {
@@ -4933,6 +5006,78 @@ core::Result<core::Revision> ProjectDocument::set_control_workspace(
     return Result::success(next);
 }
 
+core::Result<void> ProjectDocument::erase_kinematic_graph(std::string_view identity, core::Revision expected_revision) {
+    using Result = core::Result<void>;
+    if (revision_.exhausted()) return Result::failure(exhausted_revision());
+    const auto found = kinematic_graphs_.find(std::string(identity));
+    if (found == kinematic_graphs_.end() || found->second.revision != expected_revision)
+        return Result::failure(Diagnostic(ErrorCode::stale_data, "kinematic graph is absent or changed before removal"));
+    for (const auto& [skin_identity, entry] : imported_skins_) {
+        static_cast<void>(skin_identity);
+        const auto skin = ImportedSkin::deserialize(entry.bytes);
+        if (!skin || skin.value().graph_identity == identity)
+            return Result::failure(invalid("an imported skin still binds this kinematic graph"));
+    }
+    kinematic_graphs_.erase(found);
+    bump_revision();
+    return Result::success();
+}
+
+core::Result<void> ProjectDocument::validate_imported_skin(const ImportedSkin& skin) const {
+    using Result = core::Result<void>;
+    const auto graph = kinematic_graphs_.find(skin.graph_identity);
+    if (graph == kinematic_graphs_.end() || graph->second.digest != skin.binding.graph_digest)
+        return Result::failure(Diagnostic(ErrorCode::stale_data, "imported skin kinematic graph is absent or changed"));
+    const auto decoded = kinematic::KinematicGraph::deserialize(graph->second.bytes);
+    if (!decoded) return Result::failure(decoded.error());
+    if (decoded.value().nodes().size() != skin.joint_objects.size())
+        return Result::failure(invalid("imported skin joint count differs from its kinematic graph"));
+    std::uint64_t expected = 1U;
+    for (const auto& [joint, node] : decoded.value().nodes()) {
+        static_cast<void>(node);
+        if (joint.value != expected++) return Result::failure(invalid("imported skin graph joints must be numbered from one"));
+    }
+    const auto* object = scene_.find(skin.skinned_object);
+    if (!object || object->mesh_asset != skin.binding.mesh_asset)
+        return Result::failure(Diagnostic(ErrorCode::stale_data, "imported skin object or its mesh changed"));
+    const auto mesh = meshes_.find(skin.binding.mesh_asset);
+    if (mesh == meshes_.end() ||
+        (!skin.binding.influences.empty() && skin.binding.influences.rbegin()->first >= mesh->second.vertex_count()))
+        return Result::failure(Diagnostic(ErrorCode::stale_data, "imported skin weights address an absent mesh vertex"));
+    for (const auto joint : skin.joint_objects)
+        if (!scene_.find(joint)) return Result::failure(Diagnostic(ErrorCode::stale_data, "imported skin joint object is absent"));
+    return Result::success();
+}
+
+core::Result<core::Revision> ProjectDocument::insert_imported_skin(std::string identity, const ImportedSkin& skin) {
+    using Result = core::Result<core::Revision>;
+    if (revision_.exhausted()) return Result::failure(exhausted_revision());
+    if (!valid_kinematic_graph_identity(identity) || imported_skins_.contains(identity) ||
+        imported_skins_.size() >= kMaxImportedSkins)
+        return Result::failure(invalid("imported skin name is invalid, already exists, or the project has reached its skin limit"));
+    if (auto checked = skin.validate(); !checked) return Result::failure(checked.error());
+    if (auto checked = validate_imported_skin(skin); !checked) return Result::failure(checked.error());
+    auto bytes = skin.serialize();
+    if (bytes.size() > ImportedSkin::kMaxSerializedBytes)
+        return Result::failure(invalid("imported skin exceeds its byte bound"));
+    const auto hash = assets::sha256({reinterpret_cast<const std::uint8_t*>(bytes.data()), bytes.size()});
+    const core::Revision initial{1U};
+    imported_skins_.emplace(std::move(identity), SerializedImportedSkin{initial, std::move(bytes), hash});
+    bump_revision();
+    return Result::success(initial);
+}
+
+core::Result<void> ProjectDocument::erase_imported_skin(std::string_view identity, core::Revision expected_revision) {
+    using Result = core::Result<void>;
+    if (revision_.exhausted()) return Result::failure(exhausted_revision());
+    const auto found = imported_skins_.find(std::string(identity));
+    if (found == imported_skins_.end() || found->second.revision != expected_revision)
+        return Result::failure(Diagnostic(ErrorCode::stale_data, "imported skin is absent or changed before removal"));
+    imported_skins_.erase(found);
+    bump_revision();
+    return Result::success();
+}
+
 core::Result<core::Revision> ProjectDocument::insert_retarget_clip(std::string identity, const RetargetClip& clip) {
     using Result = core::Result<core::Revision>;
     if (revision_.exhausted()) return Result::failure(exhausted_revision());
@@ -5967,6 +6112,19 @@ core::Result<void> ProjectDocument::validate() const {
         if (clip.value().source_namespace != source_namespace_)
             return core::Result<void>::failure(parse_error("retarget clip belongs to another project"));
     }
+    if (imported_skins_.size() > kMaxImportedSkins)
+        return core::Result<void>::failure(parse_error("project contains too many imported skins"));
+    for (const auto& [identity, entry] : imported_skins_) {
+        if (!valid_kinematic_graph_identity(identity) || entry.revision.value() == 0U || entry.revision.exhausted() ||
+            entry.bytes.size() > ImportedSkin::kMaxSerializedBytes)
+            return core::Result<void>::failure(parse_error("project imported skin bounds are invalid"));
+        if (const auto bound = bind_opaque_record(entry.bytes, entry.digest, "imported skin"); !bound)
+            return core::Result<void>::failure(bound.error());
+        const auto skin = ImportedSkin::deserialize(entry.bytes);
+        if (!skin) return core::Result<void>::failure(skin.error());
+        if (auto current = validate_imported_skin(skin.value()); !current)
+            return core::Result<void>::failure(current.error().with_context("imported skin " + identity));
+    }
     if (weight_edit_receipts_.size() > kMaxSerializedWeightEditReceipts) {
         return core::Result<void>::failure(parse_error(
             "project contains too many weight edit receipts"));
@@ -6669,6 +6827,7 @@ void ProjectDocument::swap(ProjectDocument& other) noexcept {
     unadmitted_mode_key_drafts_.swap(other.unadmitted_mode_key_drafts_);
     control_workspace_.swap(other.control_workspace_);
     retarget_clips_.swap(other.retarget_clips_);
+    imported_skins_.swap(other.imported_skins_);
     weight_edit_receipts_.swap(other.weight_edit_receipts_);
     curve_edit_receipts_.swap(other.curve_edit_receipts_);
     std::swap(source_asset_registry_, other.source_asset_registry_);
@@ -6714,19 +6873,27 @@ std::string ProjectDocument::serialize() const {
     for (const auto& [mesh_id, mesh] : meshes_) {
         output << "MESH " << mesh_id << ' ' << mesh.revision().value() << '\n';
         const auto vertices = mesh.vertices_sorted();
-        output << "VERTICES " << vertices.size() << '\n';
-        for (const auto& vertex : vertices) {
-            output << "VERTEX " << vertex.id.value << ' ' << vertex.position.x << ' '
-                   << vertex.position.y << ' ' << vertex.position.z << '\n';
+        if (compact_count(vertices.size())) {
+            write_packed_vertices(output, vertices);
+        } else {
+            output << "VERTICES " << vertices.size() << '\n';
+            for (const auto& vertex : vertices) {
+                output << "VERTEX " << vertex.id.value << ' ' << vertex.position.x << ' '
+                       << vertex.position.y << ' ' << vertex.position.z << '\n';
+            }
         }
         const auto faces = mesh.faces_sorted();
-        output << "FACES " << faces.size() << '\n';
-        for (const auto& face : faces) {
-            output << "FACE " << face.id.value << ' ' << face.vertices.size();
-            for (const auto vertex : face.vertices) {
-                output << ' ' << vertex.value;
+        if (compact_count(faces.size())) {
+            write_packed_faces(output, faces);
+        } else {
+            output << "FACES " << faces.size() << '\n';
+            for (const auto& face : faces) {
+                output << "FACE " << face.id.value << ' ' << face.vertices.size();
+                for (const auto vertex : face.vertices) {
+                    output << ' ' << vertex.value;
+                }
+                output << '\n';
             }
-            output << '\n';
         }
         output << "ATTRIBUTES\n";
         output << "DOMAIN_COUNTS " << mesh.attributes().domain_counts().size() << '\n';
@@ -6742,9 +6909,9 @@ std::string ProjectDocument::serialize() const {
                    << layer.values.size() << '\n';
             const auto value_order = serialized_attribute_value_order(
                 mesh, layer.descriptor.domain);
-            if (layer.values.size() >= kPackedAttributeThreshold &&
+            if (compact_count(layer.values.size()) &&
                 attribute_scalar_width(layer.descriptor.type) != 0U) {
-                write_packed_attribute_layer(output, layer.descriptor.type, layer.values, value_order);
+                write_compact_attribute_layer(output, layer.descriptor.type, layer.values, value_order);
             } else if (value_order.size() == layer.values.size()) {
                 for (const std::size_t index : value_order) {
                     output << "ATTRIBUTE_VALUE ";
@@ -7013,6 +7180,12 @@ std::string ProjectDocument::serialize() const {
             output << "RETARGET_CLIP " << std::quoted(identity) << ' ' << entry.revision.value() << ' '
                    << entry.digest.hex() << ' ' << std::quoted(entry.bytes) << '\n';
     }
+    if (!imported_skins_.empty()) {
+        output << "IMPORTED_SKINS " << imported_skins_.size() << '\n';
+        for (const auto& [identity, entry] : imported_skins_)
+            output << "IMPORTED_SKIN " << std::quoted(identity) << ' ' << entry.revision.value() << ' '
+                   << entry.digest.hex() << ' ' << std::quoted(entry.bytes) << '\n';
+    }
     output << "END\n";
     return output.str();
 }
@@ -7086,7 +7259,7 @@ core::Result<ProjectDocument> ProjectDocument::deserialize_current_model(std::st
     if (!version) {
         return core::Result<ProjectDocument>::failure(version.error());
     }
-    if (version.value() < kMinimumReadableSchemaVersion || version.value() > kRetargetClipSchemaVersion) {
+    if (version.value() < kMinimumReadableSchemaVersion || version.value() > kImportedSkinSchemaVersion) {
         return core::Result<ProjectDocument>::failure(
             Diagnostic(ErrorCode::version_mismatch, "unsupported Cartographer project schema version"));
     }
@@ -7233,8 +7406,10 @@ core::Result<ProjectDocument> ProjectDocument::deserialize_current_model(std::st
                 parse_error("mesh revision space is exhausted"));
         }
         geometry::EditableMesh mesh;
-        if (auto result = require_line(input, "VERTICES"); !result) {
-            return core::Result<ProjectDocument>::failure(result.error());
+        const bool compact_schema = version.value() >= kCompactSchemaVersion;
+        std::string vertex_table;
+        if (!(input >> vertex_table) || (vertex_table != "VERTICES" && vertex_table != "VERTICES_PACKED")) {
+            return core::Result<ProjectDocument>::failure(parse_error("expected the mesh vertex table"));
         }
         auto vertex_count = read_uint(input, "vertex count");
         if (!vertex_count) {
@@ -7248,7 +7423,55 @@ core::Result<ProjectDocument> ProjectDocument::deserialize_current_model(std::st
         std::vector<geometry::Vertex> mesh_vertices;
         mesh_vertices.reserve(static_cast<std::size_t>(vertex_count.value()));
         std::map<std::uint64_t, geometry::VertexId> vertex_ids;
-        for (std::uint64_t vertex_index = 0; vertex_index < vertex_count.value(); ++vertex_index) {
+        // Schema 43 writes large tables packed and small ones as records;
+        // any other form is not canonical.
+        if ((vertex_table == "VERTICES_PACKED") !=
+            (compact_schema && compact_count(static_cast<std::size_t>(vertex_count.value())))) {
+            return core::Result<ProjectDocument>::failure(parse_error("mesh vertex table form is not canonical"));
+        }
+        if (vertex_table == "VERTICES_PACKED") {
+            std::string encoding;
+            if (!(input >> encoding) || (encoding != "f32" && encoding != "f64"))
+                return core::Result<ProjectDocument>::failure(parse_error("packed vertex encoding is invalid"));
+            const std::size_t scalar_bytes = encoding == "f32" ? 4U : 8U;
+            auto block = read_compact_block(input, vertex_count.value() * (10U + 3U * scalar_bytes));
+            if (!block) return core::Result<ProjectDocument>::failure(block.error());
+            const auto& bytes = block.value();
+            std::size_t pos = 0U;
+            std::uint64_t id = 0U;
+            for (std::uint64_t i = 0; i < vertex_count.value(); ++i) {
+                std::uint64_t delta = 0U;
+                if (!core::compact::get_varint(bytes, pos, delta) || delta == 0U ||
+                    delta > std::numeric_limits<std::uint64_t>::max() - id)
+                    return core::Result<ProjectDocument>::failure(parse_error("packed vertex ids are invalid"));
+                id += delta;
+                const geometry::VertexId vertex_id{id};
+                mesh_vertices.push_back(geometry::Vertex{vertex_id, {}});
+                vertex_ids.emplace(id, vertex_id);
+            }
+            const std::size_t scalar_total = static_cast<std::size_t>(vertex_count.value()) * 3U * scalar_bytes;
+            if (bytes.size() - pos != scalar_total)
+                return core::Result<ProjectDocument>::failure(parse_error("packed vertex positions have the wrong size"));
+            const auto scalars = core::compact::unshuffle(
+                std::span<const std::uint8_t>(bytes).subspan(pos), scalar_bytes);
+            for (std::size_t i = 0; i < mesh_vertices.size(); ++i) {
+                double c[3]{};
+                for (std::size_t k = 0; k < 3U; ++k) {
+                    const std::uint8_t* b = scalars.data() + (3U * i + k) * scalar_bytes;
+                    std::uint64_t bits = 0U;
+                    for (std::size_t j = 0; j < scalar_bytes; ++j) bits |= std::uint64_t{b[j]} << (8U * j);
+                    if (scalar_bytes == 4U) {
+                        float f = 0.0F; const auto b32 = static_cast<std::uint32_t>(bits); std::memcpy(&f, &b32, 4U); c[k] = f;
+                    } else {
+                        std::memcpy(&c[k], &bits, 8U);
+                    }
+                }
+                mesh_vertices[i].position = core::Vec3d{c[0], c[1], c[2]};
+                if (!mesh_vertices[i].position.finite())
+                    return core::Result<ProjectDocument>::failure(parse_error("invalid mesh vertex record"));
+            }
+        }
+        for (std::uint64_t vertex_index = 0; vertex_table == "VERTICES" && vertex_index < vertex_count.value(); ++vertex_index) {
             if (auto result = require_line(input, "VERTEX"); !result) {
                 return core::Result<ProjectDocument>::failure(result.error());
             }
@@ -7262,8 +7485,9 @@ core::Result<ProjectDocument> ProjectDocument::deserialize_current_model(std::st
             mesh_vertices.push_back(geometry::Vertex{vertex_id, position});
             vertex_ids.emplace(serialized_id.value(), vertex_id);
         }
-        if (auto result = require_line(input, "FACES"); !result) {
-            return core::Result<ProjectDocument>::failure(result.error());
+        std::string face_table;
+        if (!(input >> face_table) || (face_table != "FACES" && face_table != "FACES_PACKED")) {
+            return core::Result<ProjectDocument>::failure(parse_error("expected the mesh face table"));
         }
         auto face_count = read_uint(input, "face count");
         if (!face_count) {
@@ -7276,7 +7500,42 @@ core::Result<ProjectDocument> ProjectDocument::deserialize_current_model(std::st
         }
         std::vector<geometry::Face> mesh_faces;
         mesh_faces.reserve(static_cast<std::size_t>(face_count.value()));
-        for (std::uint64_t face_index = 0; face_index < face_count.value(); ++face_index) {
+        if ((face_table == "FACES_PACKED") !=
+            (compact_schema && compact_count(static_cast<std::size_t>(face_count.value())))) {
+            return core::Result<ProjectDocument>::failure(parse_error("mesh face table form is not canonical"));
+        }
+        if (face_table == "FACES_PACKED") {
+            auto block = read_compact_block(input, kMaxCompactRawBytes);
+            if (!block) return core::Result<ProjectDocument>::failure(block.error());
+            const auto& bytes = block.value();
+            std::size_t pos = 0U;
+            std::uint64_t face_id = 0U, vertex_id = 0U;
+            for (std::uint64_t f = 0; f < face_count.value(); ++f) {
+                std::uint64_t delta = 0U, corners = 0U;
+                if (!core::compact::get_varint(bytes, pos, delta) || delta == 0U ||
+                    delta > std::numeric_limits<std::uint64_t>::max() - face_id ||
+                    !core::compact::get_varint(bytes, pos, corners) || corners > kMaxSerializedFaceVertices)
+                    return core::Result<ProjectDocument>::failure(parse_error("invalid mesh face record"));
+                face_id += delta;
+                std::vector<geometry::VertexId> face_vertices;
+                face_vertices.reserve(static_cast<std::size_t>(corners));
+                for (std::uint64_t k = 0; k < corners; ++k) {
+                    std::uint64_t encoded = 0U;
+                    if (!core::compact::get_varint(bytes, pos, encoded))
+                        return core::Result<ProjectDocument>::failure(parse_error("invalid mesh face record"));
+                    vertex_id += static_cast<std::uint64_t>(core::compact::unzigzag(encoded));
+                    const auto found = vertex_ids.find(vertex_id);
+                    if (found == vertex_ids.end())
+                        return core::Result<ProjectDocument>::failure(
+                            parse_error("mesh face references an unknown serialized vertex"));
+                    face_vertices.push_back(found->second);
+                }
+                mesh_faces.push_back(geometry::Face{geometry::FaceId{face_id}, std::move(face_vertices)});
+            }
+            if (pos != bytes.size())
+                return core::Result<ProjectDocument>::failure(parse_error("packed face table has trailing bytes"));
+        }
+        for (std::uint64_t face_index = 0; face_table == "FACES" && face_index < face_count.value(); ++face_index) {
             if (auto result = require_line(input, "FACE"); !result) {
                 return core::Result<ProjectDocument>::failure(result.error());
             }
@@ -7392,10 +7651,20 @@ core::Result<ProjectDocument> ProjectDocument::deserialize_current_model(std::st
                 if (value_count.value() != 0U) {
                     const auto mark = input.tellg();
                     std::string tag;
-                    if (input >> tag && tag == "ATTRIBUTE_PACKED") {
-                        if (version.value() < 41U)
+                    const bool compact_layer = compact_schema && attribute_scalar_width(type) != 0U &&
+                        compact_count(static_cast<std::size_t>(value_count.value()));
+                    if (input >> tag && (tag == "ATTRIBUTE_COMPACT") != compact_layer)
+                        return core::Result<ProjectDocument>::failure(parse_error(
+                            "mesh attribute layer form is not canonical"));
+                    if (tag == "ATTRIBUTE_COMPACT") {
+                        auto packed = read_compact_attribute_layer(input, type, value_count.value());
+                        if (!packed) return core::Result<ProjectDocument>::failure(packed.error());
+                        values = std::move(packed.value());
+                        packed_layer = true;
+                    } else if (tag == "ATTRIBUTE_PACKED") {
+                        if (version.value() < 41U || compact_schema)
                             return core::Result<ProjectDocument>::failure(parse_error(
-                                "packed attributes require project schema 41"));
+                                "packed attributes require project schema 41 or 42"));
                         auto packed = read_packed_attribute_layer(input, type, value_count.value());
                         if (!packed) return core::Result<ProjectDocument>::failure(packed.error());
                         values = std::move(packed.value());
@@ -9723,7 +9992,8 @@ core::Result<ProjectDocument> ProjectDocument::deserialize_current_model(std::st
     } else if((legacy_realism_layout && version.value()>=35U) || version.value()>=40U)return core::Result<ProjectDocument>::failure(parse_error("project schema requires aging table"));
     if (terminal_record == "RETARGET_CLIPS") {
         const auto count = read_uint(input, "retarget clip count");
-        if (version.value() != kRetargetClipSchemaVersion || !count || count.value() == 0U || count.value() > kMaxRetargetClips)
+        if ((version.value() != kRetargetClipSchemaVersion && version.value() != kImportedSkinSchemaVersion) ||
+            !count || count.value() == 0U || count.value() > kMaxRetargetClips)
             return core::Result<ProjectDocument>::failure(parse_error("invalid retarget clip table"));
         std::size_t bytes_read = 0U;
         for (std::uint64_t i = 0U; i < count.value(); ++i) {
@@ -9744,6 +10014,31 @@ core::Result<ProjectDocument> ProjectDocument::deserialize_current_model(std::st
     } else if (version.value() == kRetargetClipSchemaVersion) {
         return core::Result<ProjectDocument>::failure(parse_error("project schema requires the retarget clip table"));
     }
+    if (terminal_record == "IMPORTED_SKINS") {
+        const auto count = read_uint(input, "imported skin count");
+        if (version.value() != kImportedSkinSchemaVersion || !count || count.value() == 0U ||
+            count.value() > kMaxImportedSkins)
+            return core::Result<ProjectDocument>::failure(parse_error("invalid imported skin table"));
+        for (std::uint64_t i = 0U; i < count.value(); ++i) {
+            if (const auto tag = require_line(input, "IMPORTED_SKIN"); !tag)
+                return core::Result<ProjectDocument>::failure(tag.error());
+            std::string identity, hash, bytes;
+            std::uint64_t skin_revision = 0U;
+            if (!(input >> std::quoted(identity) >> skin_revision >> hash >> std::quoted(bytes)) ||
+                bytes.size() > ImportedSkin::kMaxSerializedBytes)
+                return core::Result<ProjectDocument>::failure(parse_error("invalid or oversized imported skin record"));
+            const auto parsed = assets::Sha256Digest::from_hex(hash);
+            if (!parsed || !document.imported_skins_.emplace(std::move(identity),
+                    SerializedImportedSkin{core::Revision{skin_revision}, std::move(bytes), parsed.value()}).second)
+                return core::Result<ProjectDocument>::failure(parse_error("invalid digest or duplicate imported skin"));
+        }
+        if (!(input >> terminal_record)) return core::Result<ProjectDocument>::failure(parse_error("imported skin table missing END"));
+    }
+    // A schema 43 project must need it: an imported skin or a compact table.
+    if (version.value() == kCompactSchemaVersion && document.schema_version() != kCompactSchemaVersion) {
+        return core::Result<ProjectDocument>::failure(parse_error(
+            "schema 43 project has neither an imported skin nor a compact mesh table"));
+    }
     if (terminal_record != "END") {
         return core::Result<ProjectDocument>::failure(
             parse_error("project is missing its END record"));
@@ -9757,6 +10052,18 @@ core::Result<ProjectDocument> ProjectDocument::deserialize_current_model(std::st
         return core::Result<ProjectDocument>::failure(result.error());
     }
     return core::Result<ProjectDocument>::success(std::move(document));
+}
+
+bool ProjectDocument::uses_compact_records() const noexcept {
+    for (const auto& [id, mesh] : meshes_) {
+        static_cast<void>(id);
+        if (compact_count(mesh.vertex_count()) || compact_count(mesh.face_count())) return true;
+        for (const auto& [layer_id, layer] : mesh.attributes().layers()) {
+            static_cast<void>(layer_id);
+            if (compact_count(layer.values.size()) && attribute_scalar_width(layer.descriptor.type) != 0U) return true;
+        }
+    }
+    return false;
 }
 
 core::Result<ProjectDocument> ProjectDocument::load(const std::filesystem::path& path) {

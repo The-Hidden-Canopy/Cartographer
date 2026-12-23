@@ -71,7 +71,8 @@ core::Result<DispatchReceipt> ApplicationSession::import_gltf_scene(
     if (!bytes) return failure(bytes.error().with_context("glTF source blob"));
     auto imported = io::import_gltf_scene(bytes.value(),
         {.allow_default_material_projection = action.allow_default_material_projection,
-         .material_limits = {.max_total_decoded_work_bytes = action.max_image_decode_work_bytes}});
+         .material_limits = {.max_total_decoded_work_bytes = action.max_image_decode_work_bytes},
+         .import_skins = true});
     if (!imported) return failure(imported.error().with_context("glTF scene import"));
     if (imported.value().materials.artifact_digest != action.source_digest) {
         return refuse(core::ErrorCode::stale_data, "decoded glTF digest differs from staged source");
@@ -196,6 +197,33 @@ core::Result<DispatchReceipt> ApplicationSession::import_gltf_scene(
     }
     if (auto set = candidate.set_material_catalog(catalog); !set)
         return failure(set.error().with_context("glTF catalog staging"));
+    std::vector<editor::ImportedGltfSkinRecord> skins;
+    for (std::size_t k = 0; k < imported.value().skins.size(); ++k) {
+        const auto& source_skin = imported.value().skins[k];
+        editor::ImportedGltfSkinRecord record;
+        record.identity = "gltf." + action.source_digest.hex().substr(0U, 16U) + ".g" +
+            std::to_string(retained.next().value()) + ".skin" + std::to_string(k);
+        record.graph_bytes = source_skin.graph.serialize();
+        auto graph_digest = source_skin.graph.canonical_digest();
+        if (!graph_digest) return failure(graph_digest.error().with_context("glTF skin graph"));
+        record.graph_digest = graph_digest.value();
+        auto& skin = record.skin;
+        skin.skinned_object = scene::ObjectId{node_ids.at(source_skin.node)};
+        skin.graph_identity = record.identity;
+        for (const auto joint : source_skin.joint_nodes) skin.joint_objects.push_back(scene::ObjectId{node_ids.at(joint)});
+        const auto mesh_id = mesh_ids.at(source_skin.mesh_asset);
+        skin.binding.mesh_asset = mesh_id;
+        skin.binding.mesh_digest = canonical_mesh_geometry_digest(imported.value().meshes[source_skin.mesh_asset - 1U]);
+        skin.binding.graph_digest = record.graph_digest;
+        skin.binding.influences = source_skin.influences;
+        skin.clips = source_skin.clips;
+        if (auto staged = candidate.set_kinematic_graph(record.identity, core::Revision{}, record.graph_bytes,
+                                                        record.graph_digest); !staged)
+            return failure(staged.error().with_context("glTF skin graph staging"));
+        if (auto staged = candidate.insert_imported_skin(record.identity, skin); !staged)
+            return failure(staged.error().with_context("glTF skin staging"));
+        skins.push_back(std::move(record));
+    }
     std::sort(products.begin(), products.end(), [](const auto& a, const auto& b) {
         return std::tie(a.kind, a.source_index) < std::tie(b.kind, b.source_index);
     });
@@ -232,7 +260,7 @@ core::Result<DispatchReceipt> ApplicationSession::import_gltf_scene(
     editor::ProjectCommandAdmission admission;
     auto admitted = execute_command(std::make_unique<editor::ImportGltfSceneCommand>(
         admission, document_, std::move(meshes), std::move(nodes), std::move(catalog), std::move(source),
-        store.root()),
+        store.root(), std::move(skins)),
         std::string(imported.value().projected_default_material
             ? "Import glTF Scene (two-sided default projection): " : "Import glTF Scene: ") +
             action.justification);

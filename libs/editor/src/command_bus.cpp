@@ -5551,10 +5551,11 @@ ImportGltfSceneCommand::ImportGltfSceneCommand(
     ProjectCommandAdmission, project::ProjectDocument& document,
     std::vector<std::pair<std::uint64_t, geometry::EditableMesh>> meshes,
     std::vector<scene::SceneObject> nodes, project::MaterialCatalog catalog,
-    assets::SourceImportRecord source, std::filesystem::path blob_root)
+    assets::SourceImportRecord source, std::filesystem::path blob_root,
+    std::vector<ImportedGltfSkinRecord> skins)
     : document_(&document), meshes_(std::move(meshes)), nodes_(std::move(nodes)),
       before_catalog_(document.material_catalog()), after_catalog_(std::move(catalog)),
-      source_(std::move(source)), blob_root_(std::move(blob_root)), initial_revision_(document.revision()) {}
+      skins_(std::move(skins)), source_(std::move(source)), blob_root_(std::move(blob_root)), initial_revision_(document.revision()) {}
 
 assets::Sha256Digest ImportGltfSceneCommand::history_state_digest() const {
     project::ProjectDocument normalized(*document_);
@@ -5632,6 +5633,13 @@ core::Result<void> ImportGltfSceneCommand::execute() {
         document_->bump_revision();
     }
     if (auto result = document_->set_material_catalog(after_catalog_); !result) return rollback(result.error());
+    for (const auto& record : skins_) {
+        if (auto result = document_->set_kinematic_graph(record.identity, core::Revision{}, record.graph_bytes,
+                                                         record.graph_digest); !result)
+            return rollback(result.error());
+        if (auto result = document_->insert_imported_skin(record.identity, record.skin); !result)
+            return rollback(result.error());
+    }
     if (auto result = apply_source(true); !result) return rollback(result.error());
     if (auto result = document_->validate(); !result) return rollback(result.error());
     history_digest_ = history_state_digest();
@@ -5651,6 +5659,12 @@ core::Result<void> ImportGltfSceneCommand::undo() {
         return core::Result<void>::failure(std::move(diagnostic));
     };
     if (auto result = apply_source(false); !result) return rollback(result.error());
+    for (const auto& record : skins_) {
+        if (auto result = document_->erase_imported_skin(record.identity, core::Revision{1U}); !result)
+            return rollback(result.error());
+        if (auto result = document_->erase_kinematic_graph(record.identity, core::Revision{1U}); !result)
+            return rollback(result.error());
+    }
     if (auto result = document_->set_material_catalog(before_catalog_); !result) return rollback(result.error());
     for (const auto& node : nodes_) {
         if (!node.parent) continue;

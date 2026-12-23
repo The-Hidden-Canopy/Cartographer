@@ -9932,7 +9932,8 @@ core::Result<application::DispatchReceipt> UiController::import_static_gltf_scen
     }
     const auto parsed = io::import_gltf_scene(source,
         {.allow_default_material_projection = allow_default_material_projection,
-         .material_limits = {.max_total_decoded_work_bytes = max_image_decode_work_bytes}});
+         .material_limits = {.max_total_decoded_work_bytes = max_image_decode_work_bytes},
+         .import_skins = true});
     if (!parsed) return fail(parsed.error());
     const auto digest = parsed.value().materials.artifact_digest;
     const auto identity = "gltf.scene." + digest.hex();

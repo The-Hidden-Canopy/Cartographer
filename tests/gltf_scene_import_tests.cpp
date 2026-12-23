@@ -61,6 +61,90 @@ std::vector<std::uint8_t> fixture(bool glb = false, std::array<float, 3> normal 
     bytes.insert(bytes.end(), binary.begin(), binary.end());
     return bytes;
 }
+// A creature-scale grid scene: side*side vertices and 2*(side-1)^2
+// triangles in one GLB primitive with float positions and uint32 indices.
+std::vector<std::uint8_t> grid_glb(std::uint32_t side) {
+    std::vector<std::uint8_t> binary;
+    for (std::uint32_t y = 0; y < side; ++y)
+        for (std::uint32_t x = 0; x < side; ++x)
+            for (float v : {float(x) * .01f, float(y) * .01f, 0.f})
+                append(binary, std::bit_cast<std::uint32_t>(v));
+    const auto position_bytes = binary.size();
+    std::uint32_t index_count = 0;
+    for (std::uint32_t y = 0; y + 1 < side; ++y)
+        for (std::uint32_t x = 0; x + 1 < side; ++x) {
+            const auto a = y * side + x, b = a + 1, c = a + side, d = c + 1;
+            for (auto i : {a, b, d, a, d, c}) append(binary, i);
+            index_count += 6;
+        }
+    std::ostringstream j;
+    j << R"({"asset":{"version":"2.0","generator":"Independent synthetic fixture"},"scene":0,"scenes":[{"nodes":[0]}],"nodes":[{"name":"grid","mesh":0}],"meshes":[{"primitives":[{"attributes":{"POSITION":0},"indices":1}]}],"buffers":[{"byteLength":)"
+      << binary.size() << R"(}],"bufferViews":[{"buffer":0,"byteLength":)" << position_bytes
+      << R"(},{"buffer":0,"byteOffset":)" << position_bytes << R"(,"byteLength":)" << binary.size() - position_bytes
+      << R"(}],"accessors":[{"bufferView":0,"componentType":5126,"count":)" << side * side
+      << R"(,"type":"VEC3","min":[0,0,0],"max":[)" << float(side - 1) * .01f << ',' << float(side - 1) * .01f
+      << R"(,0]},{"bufferView":1,"componentType":5125,"count":)" << index_count << R"(,"type":"SCALAR"}]})";
+    auto json = j.str();
+    while (json.size() % 4) json += ' ';
+    std::vector<std::uint8_t> bytes;
+    append(bytes, 0x46546c67);
+    append(bytes, 2);
+    append(bytes, static_cast<std::uint32_t>(28 + json.size() + binary.size()));
+    append(bytes, static_cast<std::uint32_t>(json.size()));
+    append(bytes, 0x4e4f534a);
+    bytes.insert(bytes.end(), json.begin(), json.end());
+    append(bytes, static_cast<std::uint32_t>(binary.size()));
+    append(bytes, 0x004e4942);
+    bytes.insert(bytes.end(), binary.begin(), binary.end());
+    return bytes;
+}
+// A two-joint skinned quad with one clip: rotation keys on the tip joint and
+// step translation keys on the root joint. Independent synthetic fixture.
+std::vector<std::uint8_t> skinned_glb(std::string_view interpolation = "LINEAR", unsigned animated_node = 2U) {
+    std::vector<std::uint8_t> binary;
+    const auto f = [&binary](float v) { append(binary, std::bit_cast<std::uint32_t>(v)); };
+    for (const auto& p : std::array<std::array<float, 3>, 4>{{{0, 0, 0}, {1, 0, 0}, {0, 1, 0}, {1, 1, 0}}})
+        for (float v : p) f(v);                                                // 0: positions, 48
+    for (unsigned v = 0; v < 4; ++v) binary.insert(binary.end(), {0, 1, 0, 0});  // 48: joints, 16
+    for (unsigned v = 0; v < 4; ++v)                                           // 64: weights, 64
+        for (float w : v < 2 ? std::array<float, 4>{1, 0, 0, 0} : std::array<float, 4>{.25f, .75f, 0, 0}) f(w);
+    binary.insert(binary.end(), {0, 1, 3, 0, 3, 2, 0, 0});                     // 128: indices, 6 (+2)
+    for (float v : {1.f, 0.f, 0.f, 0.f, 0.f, 1.f, 0.f, 0.f, 0.f, 0.f, 1.f, 0.f, 0.f, 0.f, 0.f, 1.f}) f(v);
+    for (float v : {1.f, 0.f, 0.f, 0.f, 0.f, 1.f, 0.f, 0.f, 0.f, 0.f, 1.f, 0.f, 0.f, -1.f, 0.f, 1.f}) f(v);  // 136: IBMs, 128
+    for (float v : {0.f, 1.f}) f(v);                                           // 264: times, 8
+    for (float v : {0.f, 0.f, 0.f, 1.f, 0.f, 0.f, .70710678f, .70710678f}) f(v); // 272: rotations, 32
+    for (float v : {0.f, 0.f, 0.f, 0.f, .5f, 0.f}) f(v);                       // 304: translations, 24
+    std::ostringstream j;
+    j << R"({"asset":{"version":"2.0"},"scene":0,"scenes":[{"nodes":[0]}],)"
+      << R"("nodes":[{"name":"rig","children":[1,3]},{"name":"root","children":[2]},{"name":"tip","translation":[0,1,0]},{"name":"skin","mesh":0,"skin":0}],)"
+      << R"("skins":[{"joints":[1,2],"inverseBindMatrices":4}],)"
+      << R"("animations":[{"name":"bend","samplers":[{"input":5,"output":6,"interpolation":")" << interpolation
+      << R"("},{"input":5,"output":7,"interpolation":"STEP"}],"channels":[{"sampler":0,"target":{"node":)" << animated_node
+      << R"(,"path":"rotation"}},{"sampler":1,"target":{"node":1,"path":"translation"}}]}],)"
+      << R"("meshes":[{"primitives":[{"attributes":{"POSITION":0,"JOINTS_0":1,"WEIGHTS_0":2},"indices":3,"material":0}]}],)"
+      << R"("materials":[{"doubleSided":true}],"buffers":[{"byteLength":)" << binary.size() << R"(}],)"
+      << R"("bufferViews":[{"buffer":0,"byteLength":48},{"buffer":0,"byteOffset":48,"byteLength":16},{"buffer":0,"byteOffset":64,"byteLength":64},)"
+      << R"({"buffer":0,"byteOffset":128,"byteLength":6},{"buffer":0,"byteOffset":136,"byteLength":128},{"buffer":0,"byteOffset":264,"byteLength":8},)"
+      << R"({"buffer":0,"byteOffset":272,"byteLength":32},{"buffer":0,"byteOffset":304,"byteLength":24}],)"
+      << R"("accessors":[{"bufferView":0,"componentType":5126,"count":4,"type":"VEC3","min":[0,0,0],"max":[1,1,0]},)"
+      << R"({"bufferView":1,"componentType":5121,"count":4,"type":"VEC4"},{"bufferView":2,"componentType":5126,"count":4,"type":"VEC4"},)"
+      << R"({"bufferView":3,"componentType":5121,"count":6,"type":"SCALAR"},{"bufferView":4,"componentType":5126,"count":2,"type":"MAT4"},)"
+      << R"({"bufferView":5,"componentType":5126,"count":2,"type":"SCALAR","min":[0],"max":[1]},)"
+      << R"({"bufferView":6,"componentType":5126,"count":2,"type":"VEC4"},{"bufferView":7,"componentType":5126,"count":2,"type":"VEC3"}]})";
+    auto json = j.str();
+    while (json.size() % 4) json += ' ';
+    std::vector<std::uint8_t> bytes;
+    append(bytes, 0x46546c67);
+    append(bytes, 2);
+    append(bytes, static_cast<std::uint32_t>(28 + json.size() + binary.size()));
+    append(bytes, static_cast<std::uint32_t>(json.size()));
+    append(bytes, 0x4e4f534a);
+    bytes.insert(bytes.end(), json.begin(), json.end());
+    append(bytes, static_cast<std::uint32_t>(binary.size()));
+    append(bytes, 0x004e4942);
+    bytes.insert(bytes.end(), binary.begin(), binary.end());
+    return bytes;
+}
 std::vector<std::uint8_t> replace(std::vector<std::uint8_t> bytes, std::string_view old,
                                   std::string_view text) {
     std::string s(bytes.begin(), bytes.end());
@@ -115,6 +199,81 @@ void reject(const std::vector<std::uint8_t> &bytes, const char *reason) {
 } // namespace
 int main(int argc, char **argv) {
     try {
+        // Creature and character scans exceed the former 200000 vertex and
+        // triangle admission bound; one scene of that size must import whole.
+        {
+            const auto imported = take(io::import_gltf_scene(grid_glb(520U), {.allow_default_material_projection = true}));
+            check(imported.meshes.size() == 1 && imported.meshes[0].vertex_count() == 520U * 520U &&
+                      imported.meshes[0].face_count() == 2U * 519U * 519U,
+                  "creature-scale scene imports every vertex and triangle");
+            static_assert(io::kGltfSceneMaxVertices >= 2'000'000U && io::kGltfSceneMaxTriangles >= 2'000'000U);
+        }
+        // Skinned glTF: joints, weights, bind pose and clips import into the
+        // kinematic graph, skin binding and clip records instead of being refused.
+        {
+            const auto source = skinned_glb();
+            const auto refused = io::import_gltf_scene(source);
+            check(!refused && refused.error().message.find("explicit compatible adapter") != std::string::npos,
+                  "static callers still refuse skins rather than dropping them");
+            io::GltfSceneImportOptions options;
+            options.import_skins = true;
+            const auto imported = take(io::import_gltf_scene(source, options));
+            check(imported.skins.size() == 1U && imported.nodes.size() == 4U, "one skin imported");
+            const auto& skin = imported.skins[0];
+            check(skin.node == 4U && skin.mesh_asset == 1U && skin.joint_nodes == std::vector<std::uint64_t>{2U, 3U},
+                  "skin binds its node, mesh and joint nodes");
+            const auto* tip = skin.graph.find(kinematic::JointId{2U});
+            check(skin.graph.nodes().size() == 2U && tip && tip->parent == kinematic::JointId{1U} &&
+                      std::abs(tip->rest.translation.y - 1.0) < 1e-6 && std::abs(tip->rest.translation.x) < 1e-9 &&
+                      !skin.graph.find(kinematic::JointId{1U})->parent,
+                  "joint hierarchy and rest pose come from the inverse bind matrices");
+            check(skin.influences.size() == 4U && skin.influences.at(0U).size() == 1U &&
+                      skin.influences.at(3U).size() == 2U &&
+                      skin.influences.at(3U)[1].joint == kinematic::JointId{2U} &&
+                      std::abs(skin.influences.at(3U)[1].weight - .75) < 1e-7,
+                  "per-vertex weights keep their joints and values");
+            check(skin.clips.size() == 1U && skin.clips[0].name == "bend" && skin.clips[0].channels.size() == 2U &&
+                      skin.clips[0].channels[0].joint == kinematic::JointId{2U} &&
+                      skin.clips[0].channels[0].interpolation == project::ImportedSkinInterpolation::linear &&
+                      skin.clips[0].channels[0].values.size() == 8U &&
+                      skin.clips[0].channels[1].joint == kinematic::JointId{1U} &&
+                      skin.clips[0].channels[1].interpolation == project::ImportedSkinInterpolation::step,
+                  "clip channels keep joint, path, interpolation and keys");
+            project::ImportedSkin record;
+            record.skinned_object = scene::ObjectId{4U};
+            record.graph_identity = "gltf.test.skin0";
+            record.joint_objects = {scene::ObjectId{2U}, scene::ObjectId{3U}};
+            record.binding.mesh_asset = 1U;
+            record.binding.mesh_digest = assets::sha256(std::span<const std::uint8_t>(source));
+            record.binding.graph_digest = take(skin.graph.canonical_digest());
+            record.binding.influences = skin.influences;
+            record.clips = skin.clips;
+            okay(record.validate());
+            const auto decoded = take(project::ImportedSkin::deserialize(record.serialize()));
+            check(decoded == record, "imported skin record round-trips canonically");
+            auto broken = record;
+            broken.binding.influences.at(3U)[1].joint = kinematic::JointId{3U};
+            check(!broken.validate(), "a weight on an absent joint is refused");
+            reject(replace(source, "\"interpolation\":\"LINEAR\"", "\"interpolation\":\"CUBICSPLINE\""),
+                   "static path still refuses");
+            check(!io::import_gltf_scene(skinned_glb("CUBICSPLINE"), options), "cubic-spline keys are refused, not resampled");
+            check(!io::import_gltf_scene(skinned_glb("LINEAR", 0U), options),
+                  "animation of a non-joint node is refused, not dropped");
+        }
+        // A skin over more vertices than the former 262144-vertex binding bound.
+        {
+            kinematic::SkinBinding binding;
+            binding.mesh_asset = 1U;
+            binding.mesh_digest = assets::sha256(std::span<const std::uint8_t>(grid_glb(2U)));
+            binding.graph_digest = binding.mesh_digest;
+            for (std::uint32_t v = 0; v < 300'000U; ++v)
+                binding.influences.emplace(v, std::vector<kinematic::JointInfluence>{{kinematic::JointId{1U}, .5},
+                                                                                     {kinematic::JointId{2U}, .5}});
+            okay(binding.validate());
+            const auto text = binding.serialize();
+            check(take(kinematic::SkinBinding::deserialize(text)).influences.size() == 300'000U,
+                  "creature-scale skin binding validates and round-trips");
+        }
         // A clearcoat normal uses the same TEXCOORD_0/1 mapping as the other
         // texture slots. Unsupported coordinates must remain explicit loss.
         {
@@ -537,6 +696,39 @@ int main(int argc, char **argv) {
             const auto decoded = take(io::import_gltf_scene({
                 reinterpret_cast<const std::uint8_t*>(encoded.data()), encoded.size()}));
             check_corner_colors(decoded.meshes[0], rgba);
+        }
+        {
+            // Skinned import through the application action: undo removes it,
+            // redo restores it, and the saved project reopens with it.
+            application::ApplicationSession session;
+            send(session, application::NewProjectAction{"Skinned import"});
+            const auto project_path = root / "skinned.carto";
+            send(session, application::SaveProjectAction{project_path});
+            const auto input = root / "skinned-input.glb";
+            const auto source = skinned_glb();
+            { std::ofstream file(input, std::ios::binary);
+              file.write(reinterpret_cast<const char*>(source.data()), static_cast<std::streamsize>(source.size()));
+              check(bool(file), "skinned input written"); }
+            take(carto::testing::import_gltf_scene_file(session, input, true));
+            const auto imported = document(session);
+            check(imported.imported_skins().size() == 1U && imported.kinematic_graphs().size() == 1U &&
+                      imported.schema_version() == project::ProjectDocument::kImportedSkinSchemaVersion,
+                  "skin and its kinematic graph are admitted with the scene");
+            const auto skin = take(project::ImportedSkin::deserialize(imported.imported_skins().begin()->second.bytes));
+            check(imported.scene().find(skin.skinned_object)->mesh_asset == skin.binding.mesh_asset &&
+                      skin.joint_objects.size() == 2U && imported.scene().find(skin.joint_objects[1])->name == "tip" &&
+                      skin.clips.size() == 1U,
+                  "skin binds the imported object, its joint objects and its clip");
+            send(session, application::UndoAction{});
+            check(document(session).imported_skins().empty() && document(session).kinematic_graphs().empty(),
+                  "undo removes the skin with the scene");
+            send(session, application::RedoAction{});
+            check(document(session).imported_skins().size() == 1U, "redo restores the skin");
+            send(session, application::SaveProjectAction{std::nullopt});
+            const auto reopened = take(project::ProjectDocument::load(project_path));
+            check(reopened.imported_skins() == imported.imported_skins() &&
+                      reopened.kinematic_graphs() == imported.kinematic_graphs(),
+                  "saved project reopens with the skin");
         }
         auto invalid_colors = rgba;
         invalid_colors[1][2] = 1.01f;

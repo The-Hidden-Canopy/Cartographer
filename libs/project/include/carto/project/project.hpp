@@ -17,6 +17,7 @@
 #include <carto/project/file_lock.hpp>
 #include <carto/project/material_catalog.hpp>
 #include <carto/project/presentation_catalog.hpp>
+#include <carto/project/imported_skin.hpp>
 #include <carto/project/retarget_clip.hpp>
 #include <carto/project/aging_layer.hpp>
 #include <carto/project/road_source.hpp>
@@ -382,6 +383,13 @@ public:
     static constexpr std::uint32_t kRetargetClipSchemaVersion = 42;
     static constexpr std::size_t kMaxRetargetClips = 32U;
     static constexpr std::size_t kMaxRetargetClipBytes = 64U * 1024U * 1024U;
+    // Projects with imported skins are written at this version. The retarget
+    // clip table is optional at it; the imported skin table is required.
+    static constexpr std::uint32_t kImportedSkinSchemaVersion = 43;
+    // Schema 43 is also the compact schema: large vertex, face and attribute
+    // tables are stored as DEFLATE blocks (see uses_compact_records()).
+    static constexpr std::uint32_t kCompactSchemaVersion = kImportedSkinSchemaVersion;
+    static constexpr std::size_t kMaxImportedSkins = 256U;
     static constexpr std::uint32_t kMinimumReadableSchemaVersion = 1;
     static constexpr std::string_view kMagic = "CARTOGRAPHER_PROJECT";
     static constexpr std::string_view kAuthoringFormat = "cartographer.authoring";
@@ -403,7 +411,7 @@ public:
     [[nodiscard]] static core::Result<std::uint32_t> read_schema_version(std::string_view text);
     // The newest schema this build can read.
     [[nodiscard]] static constexpr std::uint32_t newest_readable_schema_version() noexcept {
-        return kRetargetClipSchemaVersion;
+        return kCompactSchemaVersion;
     }
 
     [[nodiscard]] core::Result<SaveReceipt> save_atomic(const std::filesystem::path& path) const;
@@ -525,6 +533,7 @@ public:
     [[nodiscard]] const std::optional<SerializedControlWorkspace>&
     control_workspace() const noexcept { return control_workspace_; }
     [[nodiscard]] const std::map<std::string, SerializedRetargetClip>& retarget_clips() const noexcept { return retarget_clips_; }
+    [[nodiscard]] const std::map<std::string, SerializedImportedSkin>& imported_skins() const noexcept { return imported_skins_; }
     // Historical, unadmitted drafts; cold read conveys no currentness or authority.
     [[nodiscard]] const std::map<std::string, SerializedUnadmittedModeKeyDraft>&
     unadmitted_mode_key_drafts() const noexcept { return unadmitted_mode_key_drafts_; }
@@ -540,7 +549,11 @@ public:
         return source_asset_registry_;
     }
     [[nodiscard]] core::Revision revision() const noexcept { return revision_; }
+    // True when a mesh has a vertex, face or attribute table large enough to
+    // be written as a compact block.
+    [[nodiscard]] bool uses_compact_records() const noexcept;
     [[nodiscard]] std::uint32_t schema_version() const noexcept {
+        if (!imported_skins_.empty() || uses_compact_records()) return kCompactSchemaVersion;
         return retarget_clips_.empty() ? kSchemaVersion : kRetargetClipSchemaVersion;
     }
     // The schema of the text this document was read from; zero for a
@@ -772,6 +785,16 @@ private:
     [[nodiscard]] core::Result<core::Revision> set_accepted_autorig(
         std::string identity, core::Revision expected_revision,
         std::string bytes, assets::Sha256Digest digest);
+    // Removes a kinematic graph at its expected revision. Refused while an
+    // imported skin still binds it.
+    [[nodiscard]] core::Result<void> erase_kinematic_graph(
+        std::string_view identity, core::Revision expected_revision);
+    // Insert only, at revision one. The skin's graph, skinned object and joint
+    // objects must already be in the document.
+    [[nodiscard]] core::Result<core::Revision> insert_imported_skin(
+        std::string identity, const ImportedSkin& skin);
+    [[nodiscard]] core::Result<void> erase_imported_skin(
+        std::string_view identity, core::Revision expected_revision);
     // Insert only. The human application boundary must perform live checks
     // and explicit admission; this primitive grants no motion authority.
     [[nodiscard]] core::Result<core::Revision> insert_unadmitted_mode_key_draft(
@@ -902,6 +925,8 @@ private:
     std::map<std::string, SerializedUnadmittedModeKeyDraft> unadmitted_mode_key_drafts_;
     std::optional<SerializedControlWorkspace> control_workspace_;
     std::map<std::string, SerializedRetargetClip> retarget_clips_;
+    std::map<std::string, SerializedImportedSkin> imported_skins_;
+    [[nodiscard]] core::Result<void> validate_imported_skin(const ImportedSkin& skin) const;
     std::vector<SerializedWeightEditReceipt> weight_edit_receipts_;
     std::vector<SerializedCurveEditReceipt> curve_edit_receipts_;
     assets::ProjectAssetRegistry source_asset_registry_;

@@ -28,8 +28,10 @@ struct JointInfluence {
 // Current vertex positions and posed matrices are runtime-owned and absent.
 struct SkinBinding {
     static constexpr std::uint32_t kSchemaVersion = 1U;
-    static constexpr std::size_t kMaxSerializedBytes = 32U * 1024U * 1024U;
-    static constexpr std::size_t kMaxInfluencedVertices = 262'144U;
+    // Sized for whole production character and creature meshes (millions of
+    // vertices, about 120 serialized bytes per fully weighted vertex).
+    static constexpr std::size_t kMaxSerializedBytes = 512U * 1024U * 1024U;
+    static constexpr std::size_t kMaxInfluencedVertices = 4'194'304U;
     static constexpr std::size_t kMaxInfluencesPerVertex = 8U;
     static constexpr std::uint32_t kMaxVertexIndex = 16'777'215U;
     // Influences are considered normalized when their sum is within this

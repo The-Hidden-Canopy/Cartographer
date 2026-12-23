@@ -2934,7 +2934,7 @@ int import_gltf_scene(const std::filesystem::path& path,const std::filesystem::p
     if(size<=0||size>std::streamoff(128U*1024U*1024U)){std::cerr<<"GLTF/GLB must be readable and within 128 MiB\n";return EXIT_FAILURE;}
     std::vector<std::uint8_t> bytes(static_cast<std::size_t>(size));input.seekg(0);input.read(reinterpret_cast<char*>(bytes.data()),static_cast<std::streamsize>(bytes.size()));if(!input)return EXIT_FAILURE;
     auto captured=carto::io::capture_gltf_scene_source(path,bytes);if(!captured){print_error(captured.error());return EXIT_FAILURE;}
-    auto parsed=carto::io::import_gltf_scene(captured.value());if(!parsed){print_error(parsed.error());return EXIT_FAILURE;}
+    auto parsed=carto::io::import_gltf_scene(captured.value(),{.import_skins=true});if(!parsed){print_error(parsed.error());return EXIT_FAILURE;}
     carto::application::ApplicationSession session;
     const auto send=[&](const carto::application::ApplicationAction& action){auto r=carto::application::HumanApplicationAccess::dispatch(session,action);if(!r)print_error(r.error());return bool(r);};
     if(!send(carto::application::NewProjectAction{path.stem().string()})||!send(carto::application::SaveProjectAction{output, {}, {}, {}, true}))return EXIT_FAILURE;
@@ -2950,9 +2950,12 @@ int import_gltf_scene(const std::filesystem::path& path,const std::filesystem::p
     const auto count_products=[&](carto::assets::SourceDocumentProductKind kind){
         return std::count_if(products.begin(),products.end(),[&](const auto& product){return product.kind==kind;});
     };
-    std::cout<<"imported static glTF scene: nodes="<<count_products(carto::assets::SourceDocumentProductKind::node)
+    std::size_t clips=0U;
+    for(const auto& skin:parsed.value().skins)clips+=skin.clips.size();
+    std::cout<<"imported glTF scene: nodes="<<count_products(carto::assets::SourceDocumentProductKind::node)
              <<" meshes="<<count_products(carto::assets::SourceDocumentProductKind::mesh)
-             <<" materials="<<count_products(carto::assets::SourceDocumentProductKind::material)<<" journaled=true\n";
+             <<" materials="<<count_products(carto::assets::SourceDocumentProductKind::material)
+             <<" skins="<<parsed.value().skins.size()<<" clips="<<clips<<" journaled=true\n";
     for(const auto& warning:imported.value().warnings)std::cout<<"warning: "<<warning.message<<'\n';return EXIT_SUCCESS;
 }
 int import_obj(const std::filesystem::path& obj_path, const std::filesystem::path& project_path) {

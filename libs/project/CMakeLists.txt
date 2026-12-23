@@ -18,6 +18,7 @@ add_library(carto_project STATIC
     src/evaluation_module_mate.cpp
     src/evaluation_sweep.cpp
     src/file_lock.cpp
+    src/imported_skin.cpp
     src/material_graph.cpp
     src/material_graph_evaluation.cpp
     src/material_catalog.cpp

@@ -1651,7 +1651,7 @@ void project_round_trips_authoritative_state_and_rejects_future_versions() {
     REQUIRE(position != std::string::npos);
     future.replace(
         position, version.size(), "CARTOGRAPHER_PROJECT " +
-            std::to_string(carto::project::ProjectDocument::kRetargetClipSchemaVersion + 1U));
+            std::to_string(carto::project::ProjectDocument::kImportedSkinSchemaVersion + 1U));
     const auto rejected = carto::project::ProjectDocument::deserialize(future);
     REQUIRE(!rejected);
     REQUIRE(rejected.error().code == carto::core::ErrorCode::version_mismatch);
