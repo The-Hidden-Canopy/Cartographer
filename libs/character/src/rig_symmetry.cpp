@@ -63,10 +63,17 @@ bool parents_mirror(
 }
 
 double rotation_difference(const core::Quaternion& first, const core::Quaternion& second) {
+    // The angle between unit quaternions, as 4 atan2(|a - b|, |a + b|) with b
+    // on a's hemisphere. Unlike 2 acos(|a.b|), which turns a one-ulp rounding
+    // of the dot product into an angle near 3e-8, this stays accurate near
+    // zero, so equal rotations measure zero on every libm.
     const core::Quaternion a = first.normalized();
-    const core::Quaternion b = second.normalized();
-    const double dot = std::abs(a.x * b.x + a.y * b.y + a.z * b.z + a.w * b.w);
-    return 2.0 * std::acos(std::clamp(dot, 0.0, 1.0));
+    core::Quaternion b = second.normalized();
+    if (a.x * b.x + a.y * b.y + a.z * b.z + a.w * b.w < 0.0) b = {-b.x, -b.y, -b.z, -b.w};
+    const double dx = a.x - b.x, dy = a.y - b.y, dz = a.z - b.z, dw = a.w - b.w;
+    const double sx = a.x + b.x, sy = a.y + b.y, sz = a.z + b.z, sw = a.w + b.w;
+    return 4.0 * std::atan2(std::sqrt(dx * dx + dy * dy + dz * dz + dw * dw),
+                            std::sqrt(sx * sx + sy * sy + sz * sz + sw * sw));
 }
 
 // Symmetric control pairing: left->right and right->left. Refuses a control
