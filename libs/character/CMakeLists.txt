@@ -1,4 +1,5 @@
 add_library(carto_character STATIC
+    src/anatomy.cpp
     src/autorig_analysis.cpp
     src/autorig_candidates.cpp
     src/autorig_graph.cpp
@@ -11,6 +12,7 @@ add_library(carto_character STATIC
     src/coordinate.cpp
     src/definition.cpp
     src/drivers.cpp
+    src/gait.cpp
     src/ids.cpp
     src/invalidation.cpp
     src/manifest.cpp

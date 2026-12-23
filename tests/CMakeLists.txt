@@ -2216,6 +2216,13 @@ add_test(NAME cartographer_sqlite_authoring_database_tests
         "$<TARGET_FILE:cartographer_sqlite_authoring_database_tests>")
 
 # Character-production capability family (docuseries Chapters 04-17).
+add_executable(cartographer_character_anatomy_tests
+    character_anatomy_tests.cpp
+)
+target_link_libraries(cartographer_character_anatomy_tests PRIVATE carto_character)
+carto_target(cartographer_character_anatomy_tests)
+add_test(NAME cartographer_character_anatomy_tests COMMAND cartographer_character_anatomy_tests)
+
 add_executable(cartographer_character_foundation_tests
     character_foundation_tests.cpp
 )
