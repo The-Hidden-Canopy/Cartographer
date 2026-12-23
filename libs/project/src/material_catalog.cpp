@@ -48,11 +48,24 @@ bool safe_relative_locator(std::string_view value) {
     if (!safe_text(value, kMaxLocatorBytes) || value.find("://") != std::string_view::npos) {
         return false;
     }
+    // A locator travels with the project, so it is judged by the same rules on
+    // every host: no drive or UNC root, no leading separator and no ".."
+    // segment under either separator, whatever the local path syntax is.
+    if (value.front() == '/' || value.front() == '\\') return false;
+    if (value.size() >= 2U && value[1] == ':' &&
+        ((value[0] >= 'A' && value[0] <= 'Z') || (value[0] >= 'a' && value[0] <= 'z'))) {
+        return false;
+    }
+    std::size_t start = 0U;
+    while (start <= value.size()) {
+        const auto end = value.find_first_of("/\\", start);
+        const auto part = value.substr(start, end == std::string_view::npos ? std::string_view::npos : end - start);
+        if (part == "..") return false;
+        if (end == std::string_view::npos) break;
+        start = end + 1U;
+    }
     const std::filesystem::path path(value);
     if (path.is_absolute() || path.has_root_name() || path.has_root_directory()) return false;
-    for (const auto& part : path) {
-        if (part == "..") return false;
-    }
     return true;
 }
 
