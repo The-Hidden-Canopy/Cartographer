@@ -81,7 +81,6 @@ void expect(const Bytes &source, const Bytes &expected) {
 }
 } // namespace
 int main() {
-#ifdef _WIN32
     using namespace carto::assets;
     Bytes pixels, filtered;
     for (unsigned y = 0; y < 5; ++y)
@@ -145,9 +144,4 @@ int main() {
           "decoded PNG reuses semantic mip generation without silently changing source transfer");
     std::cout << "PNG decode: filters 0-4, RGB/gray/alpha/palette, 1/8/16-bit, Adam7, "
                  "budgets/corruption and semantic mips passed\n";
-#else
-    check(!carto::assets::decode_png_rgba8(png(1, 1, 8, 6, {0, 0, 0, 0, 255})),
-          "build without PNG adapter must fail visibly");
-    std::cout << "PNG native adapter unavailable; unsupported path checked\n";
-#endif
 }

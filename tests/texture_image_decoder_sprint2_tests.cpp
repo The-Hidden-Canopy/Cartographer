@@ -234,13 +234,9 @@ void fixtures() {
             "dimension limit refuses before decode");
     const auto png_bytes = png();
     const auto png_result = decode_texture_image_rgba8(png_bytes, sha256(png_bytes), 1U, 1U);
-#ifdef _WIN32
     require(png_result && png_result.value().pixels == Bytes({255U, 0U, 0U, 255U}) &&
             png_result.value().admission.source.digest == sha256(png_bytes),
             "PNG pixels and source identity are unchanged");
-#else
-    require(!png_result, "non-Windows PNG pixel decode is unsupported");
-#endif
     Bytes tga(18U, 0U);
     tga[2U] = 2U; tga[12U] = 1U; tga[14U] = 1U; tga[16U] = 24U;
     tga.insert(tga.end(), {0U, 0U, 255U});

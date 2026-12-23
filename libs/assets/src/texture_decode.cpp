@@ -114,26 +114,11 @@ static core::Result<DecodedRgba8Texture> decode_system_rgba8(std::span<const std
         return failure("image decoded allocation exceeds available memory");
     }
 #else
-    if (expected == TextureSourceFormat::png && inspected.value().bit_depth == 16U) {
-        try {
-            auto decoded = decode_png_rgba16(bytes, limits);
-            if (!decoded) return Result::failure(decoded.error());
-            DecodedRgba8Texture preview{decoded.value().admission, {}};
-            preview.admission.bit_depth = 8U;
-            preview.pixels.reserve(decoded.value().pixels.size());
-            for (const auto sample : decoded.value().pixels) {
-                preview.pixels.push_back(static_cast<std::uint8_t>((std::uint32_t{sample} + 128U) / 257U));
-            }
-            if (auto valid = preview.validate(limits); !valid) {
-                return Result::failure(valid.error());
-            }
-            return Result::success(std::move(preview));
-        } catch (const std::bad_alloc&) {
-            return failure("image preview allocation exceeds available memory");
-        }
-    }
+    // Without the Windows codec adapter PNG decodes through the bounded
+    // portable decoder, which keeps sample values exactly as stored.
+    if (expected == TextureSourceFormat::png) return decode_png_rgba8_portable(bytes, limits);
     return Result::failure({core::ErrorCode::unsupported,
-                            "image pixel decoding requires the Windows codec adapter on this build"});
+                            "JPEG pixel decoding requires the Windows codec adapter on this build"});
 #endif
 }
 

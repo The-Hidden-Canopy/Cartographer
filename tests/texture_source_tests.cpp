@@ -599,13 +599,9 @@ void jpeg_marker_walk_fails_closed_and_preserves_binding() {
 
     const auto png = decodable_png_fixture();
     const auto png_decoded = decode_texture_image_rgba8(png, sha256(png), 1U, 1U);
-#ifdef _WIN32
     require(png_decoded && png_decoded.value().admission.source.digest == sha256(png) &&
                 png_decoded.value().pixels == std::vector<std::uint8_t>({255U, 0U, 0U, 255U}),
             "valid PNG still decodes exact source-bound pixels");
-#else
-    require(!png_decoded, "non-Windows PNG decode remains explicitly unsupported");
-#endif
 }
 
 void tga_decode_advances_evidence_and_canonicalizes_orientation() {

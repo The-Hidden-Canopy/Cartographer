@@ -327,23 +327,37 @@ int paeth(int left, int up, int upper_left) {
     return b <= c ? up : upper_left;
 }
 
-class PngRgba16Rows final {
+// Unfilters PNG scanlines and writes straight RGBA, 8 or 16 bits per sample,
+// for every layout source inspection admits: gray and palette at 1, 2, 4 or 8
+// bits, gray 16, RGB, gray-alpha and RGBA at 8 or 16, interlaced or not, with a
+// tRNS key or palette alpha. One concrete class, so the per-byte path stays a
+// direct call.
+struct PngPixelFormat {
+    std::uint8_t color_type = 6U;
+    std::uint8_t bit_depth = 8U;
+    std::size_t channels = 4U;
+    std::vector<std::array<std::uint8_t, 4U>> palette;           // RGBA, color type 3
+    std::optional<std::array<std::uint16_t, 3U>> transparency;  // raw sample key
+};
+
+class PngRows final {
 public:
-    PngRgba16Rows(DecodedRgba16Texture& output, std::size_t source_channels,
-                  std::optional<std::array<std::uint16_t, 3U>> transparency)
-        : output_(output), source_channels_(source_channels), transparency_(transparency),
-          row_(std::size_t(output.admission.width) * source_channels * 2U), previous_(row_.size()) {}
+    PngRows(std::uint32_t width, PngPixelFormat format, std::uint8_t* rgba8, std::uint16_t* rgba16)
+        : width_(width), format_(std::move(format)), rgba8_(rgba8), rgba16_(rgba16),
+          filter_bytes_(std::max<std::size_t>(1U, format_.channels * format_.bit_depth / 8U)),
+          row_((std::size_t(width) * format_.channels * format_.bit_depth + 7U) / 8U),
+          previous_(row_.size()) {}
 
     void begin(std::uint8_t filter) noexcept { filter_ = filter; }
     void put(std::size_t byte, std::uint8_t value) noexcept { row_[byte] = value; }
 
     void finish(const PngPassLayout& pass, std::uint64_t pass_row) {
         const auto row_bytes = static_cast<std::size_t>(pass.row_bytes);
-        const auto pixel_bytes = source_channels_ * 2U;
+        const auto step = filter_bytes_;
         for (std::size_t i = 0U; i < row_bytes; ++i) {
-            const int left = i >= pixel_bytes ? row_[i - pixel_bytes] : 0;
+            const int left = i >= step ? row_[i - step] : 0;
             const int up = pass_row != 0U ? previous_[i] : 0;
-            const int upper_left = pass_row != 0U && i >= pixel_bytes ? previous_[i - pixel_bytes] : 0;
+            const int upper_left = pass_row != 0U && i >= step ? previous_[i - step] : 0;
             int prediction = 0;
             switch (filter_) {
             case 1U: prediction = left; break;
@@ -355,32 +369,71 @@ public:
             row_[i] = static_cast<std::uint8_t>(int{row_[i]} + prediction);
         }
         const auto y = static_cast<std::size_t>(pass.start_y + pass_row * pass.step_y);
-        for (std::size_t offset = 0U; offset < row_bytes; offset += pixel_bytes) {
-            const auto first = read_be16(row_, offset);
-            std::array<std::uint16_t, 3U> rgb{first, first, first};
-            if (source_channels_ >= 3U)
-                rgb = {first, read_be16(row_, offset + 2U), read_be16(row_, offset + 4U)};
-            const auto alpha = source_channels_ % 2U == 0U ? read_be16(row_, offset + pixel_bytes - 2U)
-                : (transparency_ && rgb == *transparency_ ? std::uint16_t{0U} : std::uint16_t{65535U});
-            const auto x = pass.start_x + (offset / pixel_bytes) * pass.step_x;
-            auto* pixel = output_.pixels.data() + (y * output_.admission.width + x) * 4U;
-            std::copy(rgb.begin(), rgb.end(), pixel);
-            pixel[3U] = alpha;
+        const auto bits_per_pixel = format_.channels * format_.bit_depth;
+        const auto pass_width = static_cast<std::size_t>((std::uint64_t{row_bytes} * 8U) / bits_per_pixel);
+        const std::uint32_t maximum = format_.bit_depth == 16U ? 65535U : (1U << format_.bit_depth) - 1U;
+        const bool gray = format_.channels <= 2U;
+        const std::size_t color_channels = gray ? 1U : 3U;
+        for (std::size_t k = 0U; k < pass_width; ++k) {
+            const auto x = pass.start_x + k * pass.step_x;
+            if (x >= width_) break;  // padding bits at the end of a sub-byte row
+            std::array<std::uint32_t, 4U> raw{};
+            for (std::size_t c = 0U; c < format_.channels; ++c) raw[c] = sample(k * format_.channels + c);
+            std::array<std::uint32_t, 4U> wide{};  // straight RGBA on the 16-bit scale
+            if (format_.color_type == 3U) {
+                const auto index = static_cast<std::size_t>(raw[0]);
+                const auto entry = index < format_.palette.size()
+                    ? format_.palette[index] : std::array<std::uint8_t, 4U>{0U, 0U, 0U, 255U};
+                for (std::size_t c = 0U; c < 4U; ++c) wide[c] = std::uint32_t{entry[c]} * 257U;
+            } else {
+                const auto widen = [maximum](std::uint32_t v) { return v * 65535U / maximum; };
+                if (gray) wide[0] = wide[1] = wide[2] = widen(raw[0]);
+                else for (std::size_t c = 0U; c < 3U; ++c) wide[c] = widen(raw[c]);
+                if (format_.channels == color_channels + 1U) {
+                    wide[3] = widen(raw[color_channels]);
+                } else {
+                    bool keyed = format_.transparency.has_value();
+                    for (std::size_t c = 0U; keyed && c < color_channels; ++c)
+                        keyed = raw[c] == (*format_.transparency)[c];
+                    wide[3] = keyed ? 0U : 65535U;
+                }
+            }
+            const auto offset = (y * width_ + x) * 4U;
+            if (rgba16_) {
+                for (std::size_t c = 0U; c < 4U; ++c) rgba16_[offset + c] = static_cast<std::uint16_t>(wide[c]);
+            } else {
+                for (std::size_t c = 0U; c < 4U; ++c)
+                    rgba8_[offset + c] = static_cast<std::uint8_t>((wide[c] + 128U) / 257U);
+            }
         }
         row_.swap(previous_);
     }
 
 private:
-    DecodedRgba16Texture& output_;
-    std::size_t source_channels_;
-    std::optional<std::array<std::uint16_t, 3U>> transparency_;
+    [[nodiscard]] std::uint32_t sample(std::size_t index) const noexcept {
+        switch (format_.bit_depth) {
+        case 16U: return (std::uint32_t{row_[index * 2U]} << 8U) | row_[index * 2U + 1U];
+        case 8U: return row_[index];
+        default: {
+            const auto bit = index * format_.bit_depth;
+            const auto shift = 8U - format_.bit_depth - (bit % 8U);
+            return (std::uint32_t{row_[bit / 8U]} >> shift) & ((1U << format_.bit_depth) - 1U);
+        }
+        }
+    }
+
+    std::uint32_t width_;
+    PngPixelFormat format_;
+    std::uint8_t* rgba8_;
+    std::uint16_t* rgba16_;
+    std::size_t filter_bytes_;
     std::vector<std::uint8_t> row_, previous_;
     std::uint8_t filter_ = 0U;
 };
 
 class PngScanlineTracker final {
 public:
-    PngScanlineTracker(const PngScanlineLayout& layout, PngRgba16Rows* rows) : layout_(layout), rows_(rows) {
+    PngScanlineTracker(const PngScanlineLayout& layout, PngRows* rows) : layout_(layout), rows_(rows) {
         advance_to_nonempty_pass();
     }
 
@@ -428,7 +481,7 @@ private:
     }
 
     const PngScanlineLayout& layout_;
-    PngRgba16Rows* rows_;
+    PngRows* rows_;
     std::size_t pass_index_ = 0U;
     std::uint64_t row_index_ = 0U;
     std::uint64_t bytes_in_row_ = 0U;
@@ -438,7 +491,7 @@ private:
 
 class PngInflatedImage final {
 public:
-    PngInflatedImage(const PngScanlineLayout& layout, std::uint32_t window_size, PngRgba16Rows* rows)
+    PngInflatedImage(const PngScanlineLayout& layout, std::uint32_t window_size, PngRows* rows)
         : expected_bytes_(layout.expected_bytes),
           window_size_(window_size), tracker_(layout, rows) {}
 
@@ -610,7 +663,7 @@ bool inflate_png_huffman_block(
 }
 
 core::Result<void> validate_png_deflate_stream(
-    std::span<const std::uint8_t> encoded, PngRgba16Rows* rows = nullptr) {
+    std::span<const std::uint8_t> encoded, PngRows* rows = nullptr) {
     using Result = core::Result<void>;
     PngScanlineLayout layout;
     if (!make_png_scanline_layout(encoded, layout)) {
@@ -715,6 +768,41 @@ core::Result<void> validate_png_deflate_stream(
 
 } // namespace
 
+namespace {
+
+// The pixel layout of an inspected PNG: color type, depth, palette (with tRNS
+// alpha) and tRNS key. Inspection has already bound the chunk order and sizes.
+PngPixelFormat png_pixel_format(std::span<const std::uint8_t> bytes, std::size_t channels) {
+    PngPixelFormat format;
+    format.bit_depth = bytes[24U];
+    format.color_type = bytes[25U];
+    format.channels = channels;
+    for (std::size_t cursor = 8U; cursor + 12U <= bytes.size();) {
+        const auto size = read_be32(bytes, cursor);
+        const std::string_view type(reinterpret_cast<const char*>(bytes.data() + cursor + 4U), 4U);
+        if (type == "IDAT") break;
+        const auto payload = bytes.subspan(cursor + 8U, size);
+        if (type == "PLTE") {
+            for (std::size_t i = 0U; i + 2U < payload.size(); i += 3U)
+                format.palette.push_back({payload[i], payload[i + 1U], payload[i + 2U], 255U});
+        } else if (type == "tRNS") {
+            if (format.color_type == 3U) {
+                for (std::size_t i = 0U; i < payload.size() && i < format.palette.size(); ++i)
+                    format.palette[i][3U] = payload[i];
+            } else {
+                const std::uint16_t first = read_be16(payload, 0U);
+                format.transparency = std::array<std::uint16_t, 3U>{first, first, first};
+                if (format.color_type == 2U)
+                    *format.transparency = {first, read_be16(payload, 2U), read_be16(payload, 4U)};
+            }
+        }
+        cursor += std::size_t{size} + 12U;
+    }
+    return format;
+}
+
+} // namespace
+
 core::Result<DecodedRgba16Texture> decode_png_rgba16(
     std::span<const std::uint8_t> bytes, const TextureSourceLimits& limits) try {
     using Result = core::Result<DecodedRgba16Texture>;
@@ -732,29 +820,11 @@ core::Result<DecodedRgba16Texture> decode_png_rgba16(
     if (pixel_count > max_decoded_bytes / 8U) {
         return Result::failure(decode_error("16-bit image decoded payload exceeds its 128 MiB budget"));
     }
-
-    std::optional<std::array<std::uint16_t, 3U>> transparency;
-    // Source inspection already bound the single key's layout and order.
-    for (std::size_t cursor = 8U; cursor < bytes.size();) {
-        const auto size = read_be32(bytes, cursor);
-        const std::string_view type(reinterpret_cast<const char*>(bytes.data() + cursor + 4U), 4U);
-        if (type == "IDAT") break;
-        if (type == "tRNS") {
-            const auto payload = bytes.subspan(cursor + 8U, size);
-            const auto first = read_be16(payload, 0U);
-            transparency = std::array{first, first, first};
-            if (admission.channels == 3U) {
-                *transparency = {first, read_be16(payload, 2U), read_be16(payload, 4U)};
-            }
-            break;
-        }
-        cursor += std::size_t{size} + 12U;
-    }
     DecodedRgba16Texture candidate{admission, {}};
     candidate.admission.stage = TextureSourceStage::decoded;
     candidate.admission.channels = 4U;
     candidate.pixels.resize(static_cast<std::size_t>(pixel_count) * 4U);
-    PngRgba16Rows rows(candidate, admission.channels, transparency);
+    PngRows rows(admission.width, png_pixel_format(bytes, admission.channels), nullptr, candidate.pixels.data());
     if (auto decoded = validate_png_deflate_stream(bytes, &rows); !decoded) {
         return Result::failure(decoded.error());
     }
@@ -765,6 +835,38 @@ core::Result<DecodedRgba16Texture> decode_png_rgba16(
 } catch (const std::bad_alloc&) {
     return core::Result<DecodedRgba16Texture>::failure(
         decode_error("16-bit image decoded allocation exceeds available memory"));
+}
+
+core::Result<DecodedRgba8Texture> decode_png_rgba8_portable(
+    std::span<const std::uint8_t> bytes, const TextureSourceLimits& limits) try {
+    using Result = core::Result<DecodedRgba8Texture>;
+    auto inspected = inspect_texture_source(bytes, "image/png", limits);
+    if (!inspected) return Result::failure(inspected.error());
+    const auto& admission = inspected.value();
+    if (admission.format != TextureSourceFormat::png) {
+        return Result::failure(decode_error("portable PNG decoding requires a PNG source"));
+    }
+    constexpr std::uint64_t max_decoded_bytes = 128ULL * 1024U * 1024U;
+    const auto pixel_count = std::uint64_t{admission.width} * admission.height;
+    if (pixel_count > max_decoded_bytes / 4U) {
+        return Result::failure(decode_error("image decoded payload exceeds its 128 MiB budget"));
+    }
+    DecodedRgba8Texture candidate{admission, {}};
+    candidate.admission.stage = TextureSourceStage::decoded;
+    candidate.admission.channels = 4U;
+    candidate.admission.bit_depth = 8U;
+    candidate.pixels.resize(static_cast<std::size_t>(pixel_count) * 4U);
+    PngRows rows(admission.width, png_pixel_format(bytes, admission.channels), candidate.pixels.data(), nullptr);
+    if (auto decoded = validate_png_deflate_stream(bytes, &rows); !decoded) {
+        return Result::failure(decoded.error());
+    }
+    if (auto valid = candidate.validate(limits); !valid) {
+        return Result::failure(valid.error());
+    }
+    return Result::success(std::move(candidate));
+} catch (const std::bad_alloc&) {
+    return core::Result<DecodedRgba8Texture>::failure(
+        decode_error("image decoded allocation exceeds available memory"));
 }
 
 } // namespace carto::assets
@@ -1365,11 +1467,11 @@ core::Result<DecodedRgba8Texture> decode_texture_image_rgba8(
     if (inspected.value().format == TextureSourceFormat::tga) {
         return decode_tga_rgba8(encoded_source, limits);
     }
-    if (inspected.value().format == TextureSourceFormat::png && inspected.value().bit_depth == 16U) {
+    if (inspected.value().format == TextureSourceFormat::png) {
         return decode_png_rgba8(encoded_source, limits);
     }
     return core::Result<DecodedRgba8Texture>::failure({core::ErrorCode::unsupported,
-        "this PNG/JPEG source format requires Windows Imaging Component"});
+        "JPEG pixel decoding requires Windows Imaging Component on this build"});
 }
 
 } // namespace carto::assets

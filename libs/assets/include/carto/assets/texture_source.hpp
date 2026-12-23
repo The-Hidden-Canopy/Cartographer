@@ -97,9 +97,9 @@ struct DecodedRgba16Texture {
     std::span<const std::uint8_t> bytes,
     const TextureSourceLimits& limits = {});
 
-// Windows builds use the Windows system codec for RGBA8 PNG decoding.
-// Other builds support RGBA8 previews of untagged 16-bit PNGs. Still images
-// yield straight RGBA8 samples bound to the original source digest.
+// Windows builds use the Windows system codec for RGBA8 PNG decoding; other
+// builds use decode_png_rgba8_portable. Still images yield straight RGBA8
+// samples bound to the original source digest.
 [[nodiscard]] core::Result<DecodedRgba8Texture> decode_png_rgba8(
     std::span<const std::uint8_t> bytes,
     const TextureSourceLimits& limits = {});
@@ -109,6 +109,12 @@ struct DecodedRgba16Texture {
 
 // Decode a still 16-bit PNG without narrowing its samples. Embedded color
 // metadata is refused because this path cannot preserve its interpretation.
+// Decodes any admitted PNG to straight RGBA8 without a system codec: every
+// color type and bit depth, interlacing and tRNS. 16-bit samples round to 8.
+[[nodiscard]] core::Result<DecodedRgba8Texture> decode_png_rgba8_portable(
+    std::span<const std::uint8_t> bytes,
+    const TextureSourceLimits& limits = {});
+
 [[nodiscard]] core::Result<DecodedRgba16Texture> decode_png_rgba16(
     std::span<const std::uint8_t> bytes,
     const TextureSourceLimits& limits = {});
