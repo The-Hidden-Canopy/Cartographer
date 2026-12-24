@@ -7,7 +7,8 @@ least 4096 vertices, faces or values in a float attribute layer. Every other
 project keeps the v41 or v42 form it already used, so small projects stay
 readable and diffable. A v41 or v42 project reads unchanged and saves at v43
 once it qualifies. A v43 project that needs neither compact tables nor skins is
-refused as non-canonical.
+refused as non-canonical. Larger projects are also compressed as a whole; see
+[Compressed project files](compressed-project-file.md).
 
 ## Compact blocks
 

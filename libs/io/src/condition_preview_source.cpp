@@ -145,7 +145,11 @@ core::Result<ConditionPreviewSourceReceipt> export_condition_preview_source(
         return Receipt::failure(rejected("Choose a saved .carto and a new .cartopreview output path."));
     auto source = read_file(project_path, project_limit);
     if (!source) return Receipt::failure(source.error());
-    const auto& project_bytes = source.value();
+    // The browser preview reads project text, and the folder is bound to it.
+    const auto text = project::ProjectDocument::read_file_text(
+        std::string(source.value().begin(), source.value().end()));
+    if (!text) return Receipt::failure(text.error());
+    const Bytes project_bytes(text.value().begin(), text.value().end());
     const auto digest = assets::sha256(project_bytes);
     const auto doc = project::ProjectDocument::deserialize(
         {reinterpret_cast<const char*>(project_bytes.data()), project_bytes.size()});

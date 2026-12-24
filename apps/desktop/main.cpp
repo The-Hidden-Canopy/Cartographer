@@ -8714,6 +8714,16 @@ struct DesktopState final : carto::studio::MaterialStudioHost {
         agent_merge_justification.fill('\0');
     }
 
+    void save_uncompressed_copy() {
+        const auto path = choose_file(true, FileDialogKind::project);
+        if (!path) return;
+        carto::application::SaveProjectAction action{*path};
+        action.uncompressed_copy = true;
+        if (!dispatch(action)) return;
+        action_feedback = "Uncompressed copy saved to " + path->string();
+        action_feedback_error = false;
+    }
+
     bool save_project(const UiSnapshot& snapshot, bool save_as = false) {
         if (snapshot.opened_condition_link_companions) {
             // Each Save selects a new immutable generation; cancel leaves the
@@ -16325,6 +16335,11 @@ struct DesktopState final : carto::studio::MaterialStudioHost {
             if (ImGui::MenuItem("Save As...")) {
                 static_cast<void>(save_project(snapshot, true));
             }
+            if (ImGui::MenuItem("Save Uncompressed Copy...", nullptr, false,
+                                !snapshot.opened_condition_link_companions)) {
+                save_uncompressed_copy();
+            }
+            ImGui::SetItemTooltip("For older tools and VANTA versions that cannot open compressed projects.");
             if (ImGui::MenuItem("Recover latest journal snapshot")) {
                 recover_latest_snapshot(snapshot);
             }

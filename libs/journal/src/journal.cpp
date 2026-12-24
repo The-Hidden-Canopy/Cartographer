@@ -1,6 +1,8 @@
 #include <carto/journal/journal.hpp>
 #include <carto/core/filesystem.hpp>
 
+#include "payload_form.hpp"
+
 #include <algorithm>
 #include <charconv>
 #include <chrono>
@@ -248,29 +250,30 @@ core::Result<Uuid> Uuid::from_hex(std::string_view value) {
 Journal::Journal(std::filesystem::path path, JournalLimits limits)
     : path_(std::move(path)), limits_(limits) {}
 
-assets::Sha256Digest Journal::entry_digest(const JournalEntry& entry) {
+assets::Sha256Digest Journal::entry_digest(const JournalEntry& entry, std::string_view stored_payload) {
     const std::string canonical = entry.event_id.hex() + "\t" +
         std::to_string(entry.revision_before.value()) + "\t" +
         std::to_string(entry.revision_after.value()) + "\t" +
         encode_hex(std::span<const std::uint8_t>(
             reinterpret_cast<const std::uint8_t*>(entry.event_type.data()), entry.event_type.size())) + "\t" +
-        encode_hex(entry.payload) + "\t" +
+        std::string(stored_payload) + "\t" +
         std::to_string(entry.committed_at_ms) + "\t" +
         entry.previous_entry_hash.hex();
     const auto* bytes = reinterpret_cast<const std::uint8_t*>(canonical.data());
     return assets::sha256(std::span<const std::uint8_t>(bytes, canonical.size()));
 }
 
-std::string Journal::serialize_record(const JournalEntry& entry) const {
+std::string Journal::serialize_record(const JournalEntry& entry, std::string_view stored_payload) {
     return entry.event_id.hex() + "\t" + std::to_string(entry.revision_before.value()) + "\t" +
         std::to_string(entry.revision_after.value()) + "\t" +
         encode_hex(std::span<const std::uint8_t>(
             reinterpret_cast<const std::uint8_t*>(entry.event_type.data()), entry.event_type.size())) + "\t" +
-        encode_hex(entry.payload) + "\t" + std::to_string(entry.committed_at_ms) + "\t" +
+        std::string(stored_payload) + "\t" + std::to_string(entry.committed_at_ms) + "\t" +
         entry.previous_entry_hash.hex() + "\t" + entry.entry_hash.hex();
 }
 
-core::Result<JournalEntry> Journal::parse_record(std::string_view line) const {
+core::Result<JournalEntry> Journal::parse_record(
+    std::string_view line, std::span<const std::uint8_t> previous_payload) const {
     if (line.size() > limits_.max_record_bytes) {
         return core::Result<JournalEntry>::failure(validation("journal record exceeds the configured limit"));
     }
@@ -284,13 +287,19 @@ core::Result<JournalEntry> Journal::parse_record(std::string_view line) const {
     const auto timestamp = parse_uint64(fields[5]);
     const auto previous = assets::Sha256Digest::from_hex(fields[6]);
     const auto hash = assets::Sha256Digest::from_hex(fields[7]);
-    if (fields[3].size() % 2U != 0U || fields[4].size() % 2U != 0U ||
-        fields[3].size() / 2U > limits_.max_event_type_bytes ||
-        fields[4].size() / 2U > limits_.max_payload_bytes) {
+    const bool packed = !fields[4].empty() && fields[4].front() == detail::kPackedPayload;
+    if (fields[3].size() % 2U != 0U || fields[3].size() / 2U > limits_.max_event_type_bytes ||
+        (!packed && (fields[4].size() % 2U != 0U || fields[4].size() / 2U > limits_.max_payload_bytes))) {
         return core::Result<JournalEntry>::failure(validation("journal record exceeds field limits"));
     }
     const auto event_type = decode_hex(fields[3]);
-    const auto payload = decode_hex(fields[4]);
+    auto payload = packed ? core::Result<std::vector<std::uint8_t>>::success({}) : decode_hex(fields[4]);
+    if (packed) {
+        auto rebuilt = detail::unpack_payload(fields[4], previous_payload, limits_.max_payload_bytes);
+        if (!rebuilt) return core::Result<JournalEntry>::failure(
+            validation("journal payload is damaged or exceeds the configured limit"));
+        payload = core::Result<std::vector<std::uint8_t>>::success(std::move(*rebuilt));
+    }
     if (!event_id || !before || !after || !event_type || !payload || !timestamp || !previous || !hash) {
         const auto& diagnostic = !event_id ? event_id.error() :
             !before ? before.error() : !after ? after.error() :
@@ -312,113 +321,174 @@ core::Result<JournalEntry> Journal::parse_record(std::string_view line) const {
     entry.revision_before = core::Revision(before.value());
     entry.revision_after = core::Revision(after.value());
     entry.event_type.assign(reinterpret_cast<const char*>(event_type.value().data()), event_type.value().size());
-    entry.payload = payload.value();
-    entry.payload_digest = assets::sha256(entry.payload);
+    entry.payload = std::move(payload.value());
     entry.committed_at_ms = timestamp.value();
     entry.previous_entry_hash = previous.value();
     entry.entry_hash = hash.value();
-    if (entry.revision_after <= entry.revision_before || entry_digest(entry) != entry.entry_hash) {
+    if (entry.revision_after <= entry.revision_before ||
+        entry_digest(entry, packed ? fields[4] : std::string_view(encode_hex(entry.payload))) != entry.entry_hash) {
         return core::Result<JournalEntry>::failure(validation("journal record integrity check failed"));
     }
     return core::Result<JournalEntry>::success(std::move(entry));
 }
 
 core::Result<std::vector<JournalEntry>> Journal::read_all() const {
+    std::vector<JournalEntry> entries;
+    if (auto result = for_each([&entries](const JournalEntry& entry) {
+            entries.push_back(entry);
+            return core::Result<void>::success();
+        }); !result) {
+        return core::Result<std::vector<JournalEntry>>::failure(result.error());
+    }
+    return core::Result<std::vector<JournalEntry>>::success(std::move(entries));
+}
+
+core::Result<void> Journal::for_each(
+    const std::function<core::Result<void>(const JournalEntry&)>& visit) const {
+    const auto tail = scan(visit);
+    return tail ? core::Result<void>::success() : core::Result<void>::failure(tail.error());
+}
+
+core::Result<JournalEnd> Journal::read_end() const {
+    JournalEntry last;
+    auto tail = scan([&last](const JournalEntry& entry) {
+        last.event_id = entry.event_id;
+        last.revision_before = entry.revision_before;
+        last.revision_after = entry.revision_after;
+        last.event_type = entry.event_type;
+        last.committed_at_ms = entry.committed_at_ms;
+        last.previous_entry_hash = entry.previous_entry_hash;
+        last.entry_hash = entry.entry_hash;
+        return core::Result<void>::success();
+    });
+    if (!tail) return core::Result<JournalEnd>::failure(tail.error());
+    JournalEnd end{tail.value().entries, std::nullopt};
+    if (end.entries != 0U) {
+        last.payload = std::move(tail.value().payload);
+        end.last = std::move(last);
+    }
+    return core::Result<JournalEnd>::success(std::move(end));
+}
+
+core::Result<Journal::Tail> Journal::scan(
+    const std::function<core::Result<void>(const JournalEntry&)>& visit) const {
     std::lock_guard lock(g_journal_mutex);
     std::error_code error;
     const auto native_path = core::native_io_path(path_, error);
-    if (error) return core::Result<std::vector<JournalEntry>>::failure(
+    if (error) return core::Result<Tail>::failure(
         io_error("unable to resolve journal path"));
     const bool journal_exists = std::filesystem::exists(native_path, error);
     if (error) {
-        return core::Result<std::vector<JournalEntry>>::failure(
+        return core::Result<Tail>::failure(
             io_error("unable to inspect journal path"));
     }
     auto lock_path = native_path;
     lock_path += ".lock";
     const bool lock_exists = std::filesystem::exists(lock_path, error);
     if (error) {
-        return core::Result<std::vector<JournalEntry>>::failure(
+        return core::Result<Tail>::failure(
             io_error("unable to inspect journal lock path"));
     }
     if (!journal_exists && !lock_exists) {
-        return read_all_unlocked();
+        return scan_unlocked(visit);
     }
     JournalFileLock file_lock;
     if (auto result = file_lock.acquire(path_, false); !result) {
-        return core::Result<std::vector<JournalEntry>>::failure(result.error());
+        return core::Result<Tail>::failure(result.error());
     }
-    return read_all_unlocked();
+    return scan_unlocked(visit);
 }
 
-core::Result<std::vector<JournalEntry>> Journal::read_all_unlocked() const {
+core::Result<Journal::Tail> Journal::scan_unlocked(
+    const std::function<core::Result<void>(const JournalEntry&)>& visit) const {
     std::error_code error;
     const auto native_path = core::native_io_path(path_, error);
-    if (error) return core::Result<std::vector<JournalEntry>>::failure(
+    if (error) return core::Result<Tail>::failure(
         io_error("unable to resolve journal path"));
     if (std::filesystem::exists(uncertainty_marker(native_path), error)) {
-        return core::Result<std::vector<JournalEntry>>::failure(
+        return core::Result<Tail>::failure(
             io_error("journal has an unresolved append uncertainty marker"));
     }
     if (error) {
-        return core::Result<std::vector<JournalEntry>>::failure(
+        return core::Result<Tail>::failure(
             io_error("unable to inspect journal uncertainty marker"));
     }
     if (!std::filesystem::exists(native_path, error)) {
         if (error) {
-            return core::Result<std::vector<JournalEntry>>::failure(io_error("unable to inspect journal path"));
+            return core::Result<Tail>::failure(io_error("unable to inspect journal path"));
         }
-        return core::Result<std::vector<JournalEntry>>::success({});
+        return core::Result<Tail>::success({});
     }
     const auto file_size = std::filesystem::file_size(native_path, error);
     if (error) {
-        return core::Result<std::vector<JournalEntry>>::failure(
+        return core::Result<Tail>::failure(
             io_error("unable to inspect journal size"));
     }
     if (file_size > limits_.max_file_bytes) {
-        return core::Result<std::vector<JournalEntry>>::failure(
+        return core::Result<Tail>::failure(
             validation("journal file exceeds the configured limit"));
     }
     std::ifstream stream(native_path, std::ios::binary);
     if (!stream) {
-        return core::Result<std::vector<JournalEntry>>::failure(io_error("unable to open journal"));
+        return core::Result<Tail>::failure(io_error("unable to open journal"));
     }
     std::string header;
     if (!std::getline(stream, header) || header != kHeader) {
-        return core::Result<std::vector<JournalEntry>>::failure(validation("journal header is invalid"));
+        return core::Result<Tail>::failure(validation("journal header is invalid"));
     }
-    std::vector<JournalEntry> entries;
+    Tail tail;
+    tail.file_bytes = file_size;
+    tail.written = std::filesystem::last_write_time(native_path, error);
+    if (error) return core::Result<Tail>::failure(io_error("unable to inspect journal write time"));
     std::set<Uuid> event_ids;
-    assets::Sha256Digest previous_hash;
-    core::Revision previous_revision;
     std::string line;
     while (std::getline(stream, line)) {
         if (line.empty()) {
-            return core::Result<std::vector<JournalEntry>>::failure(validation("journal contains an empty record"));
+            return core::Result<Tail>::failure(validation("journal contains an empty record"));
         }
-        const auto parsed = parse_record(line);
+        auto parsed = parse_record(line, tail.payload);
         if (!parsed) {
-            return core::Result<std::vector<JournalEntry>>::failure(parsed.error());
+            return core::Result<Tail>::failure(parsed.error());
         }
-        const JournalEntry& entry = parsed.value();
+        JournalEntry& entry = parsed.value();
         if (!event_ids.insert(entry.event_id).second) {
-            return core::Result<std::vector<JournalEntry>>::failure(validation("journal contains a duplicate event id"));
+            return core::Result<Tail>::failure(validation("journal contains a duplicate event id"));
         }
-        if (entry.previous_entry_hash != previous_hash || entry.revision_before != previous_revision) {
-            return core::Result<std::vector<JournalEntry>>::failure(validation("journal hash or revision chain is broken"));
+        if (entry.previous_entry_hash != tail.entry_hash || entry.revision_before != tail.revision) {
+            return core::Result<Tail>::failure(validation("journal hash or revision chain is broken"));
         }
-        previous_hash = entry.entry_hash;
-        previous_revision = entry.revision_after;
-        entries.push_back(entry);
-        if (entries.size() > limits_.max_entries) {
-            return core::Result<std::vector<JournalEntry>>::failure(
+        tail.entry_hash = entry.entry_hash;
+        tail.revision = entry.revision_after;
+        if (++tail.entries > limits_.max_entries) {
+            return core::Result<Tail>::failure(
                 validation("journal contains too many entries"));
         }
+        if (visit) {
+            if (auto result = visit(entry); !result) return core::Result<Tail>::failure(result.error());
+        }
+        tail.payload = std::move(entry.payload);
     }
     if (!stream.eof()) {
-        return core::Result<std::vector<JournalEntry>>::failure(io_error("unable to read journal"));
+        return core::Result<Tail>::failure(io_error("unable to read journal"));
     }
-    return core::Result<std::vector<JournalEntry>>::success(std::move(entries));
+    return core::Result<Tail>::success(std::move(tail));
+}
+
+bool Journal::tail_is_current() const {
+    if (!tail_) return false;
+    std::error_code error;
+    const auto native_path = core::native_io_path(path_, error);
+    if (error || std::filesystem::exists(uncertainty_marker(native_path), error) || error) return false;
+    if (std::filesystem::file_size(native_path, error) != tail_->file_bytes || error) return false;
+    if (std::filesystem::last_write_time(native_path, error) != tail_->written || error) return false;
+    // The last record ends with its own hash.
+    const std::string expected = tail_->entry_hash.hex() + "\n";
+    if (tail_->entries == 0U || tail_->file_bytes < expected.size()) return false;
+    std::ifstream stream(native_path, std::ios::binary);
+    std::string last(expected.size(), '\0');
+    stream.seekg(-static_cast<std::streamoff>(expected.size()), std::ios::end);
+    stream.read(last.data(), static_cast<std::streamsize>(last.size()));
+    return stream && last == expected;
 }
 
 core::Result<JournalEntry> Journal::append(const JournalAppend& request) {
@@ -436,13 +506,13 @@ core::Result<JournalEntry> Journal::append(const JournalAppend& request) {
     if (auto result = file_lock.acquire(path_, true); !result) {
         return core::Result<JournalEntry>::failure(result.error());
     }
-    const auto existing = read_all_unlocked();
-    if (!existing) {
-        return core::Result<JournalEntry>::failure(existing.error());
+    if (!tail_is_current()) {
+        tail_.reset();
+        auto scanned = scan_unlocked({});
+        if (!scanned) return core::Result<JournalEntry>::failure(scanned.error());
+        tail_ = std::move(scanned.value());
     }
-    const core::Revision current = existing.value().empty()
-        ? core::Revision{}
-        : existing.value().back().revision_after;
+    const core::Revision current = tail_->revision;
     if (request.revision_before != current) {
         return core::Result<JournalEntry>::failure(stale("journal append revision does not match the current tail"));
     }
@@ -452,7 +522,7 @@ core::Result<JournalEntry> Journal::append(const JournalAppend& request) {
     if (request.revision_after.exhausted() && request.revision_before.exhausted()) {
         return core::Result<JournalEntry>::failure(invalid("journal revision is exhausted"));
     }
-    if (existing.value().size() >= limits_.max_entries) {
+    if (tail_->entries >= limits_.max_entries) {
         return core::Result<JournalEntry>::failure(invalid("journal entry count would exceed the configured limit"));
     }
 
@@ -462,13 +532,15 @@ core::Result<JournalEntry> Journal::append(const JournalAppend& request) {
     entry.revision_after = request.revision_after;
     entry.event_type = request.event_type;
     entry.payload.assign(request.payload.begin(), request.payload.end());
-    entry.payload_digest = assets::sha256(entry.payload);
     entry.committed_at_ms = request.committed_at_ms.value_or(now_ms());
-    if (!existing.value().empty()) {
-        entry.previous_entry_hash = existing.value().back().entry_hash;
-    }
-    entry.entry_hash = entry_digest(entry);
-    const std::string record = serialize_record(entry);
+    entry.previous_entry_hash = tail_->entry_hash;
+    // Hashes cover the stored form, so prove that it rebuilds the payload.
+    auto packed = detail::pack_payload(entry.payload, tail_->payload);
+    if (packed && detail::unpack_payload(*packed, tail_->payload, limits_.max_payload_bytes) != entry.payload)
+        packed.reset();
+    const std::string stored = packed ? std::move(*packed) : encode_hex(entry.payload);
+    entry.entry_hash = entry_digest(entry, stored);
+    const std::string record = serialize_record(entry, stored);
     if (record.size() > limits_.max_record_bytes) {
         return core::Result<JournalEntry>::failure(invalid("journal record exceeds the configured limit"));
     }
@@ -536,6 +608,8 @@ core::Result<JournalEntry> Journal::append(const JournalAppend& request) {
         }
         return core::Result<void>::success();
     };
+    Tail next{entry.revision_after, entry.entry_hash, tail_->entries + 1U, {}, 0U, {}};
+    tail_.reset(); // until the record is known to be on disk
     std::ofstream stream(native_path, std::ios::binary | std::ios::app);
     if (!stream) {
         if (auto cleared = clear_marker(); !cleared) {
@@ -568,24 +642,23 @@ core::Result<JournalEntry> Journal::append(const JournalAppend& request) {
     if (auto cleared = clear_marker(); !cleared) {
         return core::Result<JournalEntry>::failure(cleared.error());
     }
+    next.file_bytes = std::filesystem::file_size(native_path, error);
+    if (!error) next.written = std::filesystem::last_write_time(native_path, error);
+    if (!error) {
+        next.payload = entry.payload;
+        tail_ = std::move(next);
+    }
     return core::Result<JournalEntry>::success(std::move(entry));
 }
 
 core::Result<void> Journal::verify() const {
-    const auto entries = read_all();
-    if (!entries) {
-        return core::Result<void>::failure(entries.error());
-    }
-    return core::Result<void>::success();
+    return for_each({});
 }
 
 core::Result<core::Revision> Journal::current_revision() const {
-    const auto entries = read_all();
-    if (!entries) {
-        return core::Result<core::Revision>::failure(entries.error());
-    }
-    return core::Result<core::Revision>::success(
-        entries.value().empty() ? core::Revision{} : entries.value().back().revision_after);
+    const auto tail = scan({});
+    if (!tail) return core::Result<core::Revision>::failure(tail.error());
+    return core::Result<core::Revision>::success(tail.value().revision);
 }
 
 core::Result<void> Journal::replay_from(

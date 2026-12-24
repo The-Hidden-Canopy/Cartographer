@@ -1042,16 +1042,20 @@ int inspect_inspection_requirements(const std::filesystem::path& path) {
 // Reports the schema a .carto was written with and what opening it would do,
 // without changing the file.
 int inspect_project_schema(const std::filesystem::path& path) {
-    const auto text = read_bounded_text(path, 4096U * 1024U * 1024ULL, "project");
-    if (!text) { print_error(text.error()); return EXIT_FAILURE; }
     using carto::project::ProjectDocument;
+    auto bytes = read_bounded_text(path, 4096U * 1024U * 1024ULL, "project");
+    if (!bytes) { print_error(bytes.error()); return EXIT_FAILURE; }
+    const auto file_bytes = bytes.value().size();
+    const auto text = ProjectDocument::read_file_text(std::move(bytes.value()));
+    if (!text) { print_error(text.error()); return EXIT_FAILURE; }
     const auto version = ProjectDocument::read_schema_version(text.value());
     if (!version) { print_error(version.error()); return EXIT_FAILURE; }
     std::cout << "project_schema " << path << '\n'
               << "file_schema=" << version.value()
               << " readable=" << ProjectDocument::kMinimumReadableSchemaVersion << '-'
               << ProjectDocument::newest_readable_schema_version()
-              << " writes=" << ProjectDocument::kSchemaVersion << '\n';
+              << " writes=" << ProjectDocument::kSchemaVersion << '\n'
+              << "file_bytes=" << file_bytes << " text_bytes=" << text.value().size() << '\n';
     const auto document = ProjectDocument::deserialize(text.value());
     if (!document) {
         std::cout << "open=refused\n";
@@ -1060,6 +1064,32 @@ int inspect_project_schema(const std::filesystem::path& path) {
     }
     std::cout << "open=" << (document.value().loaded_from_older_schema() ? "upgrades" : "current")
               << " saved_schema=" << document.value().schema_version() << '\n';
+    return EXIT_SUCCESS;
+}
+
+// Writes a plain-text copy for tools that cannot open compressed projects.
+int save_uncompressed(const std::filesystem::path& path, const std::filesystem::path& output) {
+    std::error_code error;
+    if (std::filesystem::exists(output, error) || error) {
+        std::cerr << "error: choose a new output path\n";
+        return EXIT_FAILURE;
+    }
+    carto::application::ApplicationSession session;
+    using Access = carto::application::HumanApplicationAccess;
+    carto::application::OpenProjectAction unchanged{path};
+    unchanged.options.upgrade_older_schema = false;
+    if (const auto opened = Access::dispatch(session, unchanged); !opened) {
+        print_error(opened.error());
+        return EXIT_FAILURE;
+    }
+    carto::application::SaveProjectAction copy{output};
+    copy.uncompressed_copy = true;
+    if (const auto saved = Access::dispatch(session, copy); !saved) {
+        print_error(saved.error());
+        return EXIT_FAILURE;
+    }
+    std::cout << "saved_uncompressed=" << output.string() << " bytes="
+              << std::filesystem::file_size(output, error) << '\n';
     return EXIT_SUCCESS;
 }
 
@@ -9792,6 +9822,7 @@ void usage(std::ostream& output) {
            << "  cartographer_cli inspect-scientific <project.carto>\n"
            << "  cartographer_cli inspect-project-schema <project.carto>\n"
            << "  cartographer_cli upgrade-project <project.carto>\n"
+           << "  cartographer_cli save-uncompressed <project.carto> <new.carto>\n"
            << "  cartographer_cli inspect-asset-recipe <recipe.txt>\n"
            << "  cartographer_cli inspect-recipe-journal <journal.txt>\n"
            << "  cartographer_cli inspect-inspection-requirements <requirements.txt>\n"
@@ -9936,6 +9967,9 @@ int main(int argc, char** argv) {
     }
     if (command == "inspect-project-schema" && argc == 3) {
         return inspect_project_schema(argv[2]);
+    }
+    if (command == "save-uncompressed" && argc == 4) {
+        return save_uncompressed(argv[2], argv[3]);
     }
     if (command == "upgrade-project" && argc == 3) {
         return upgrade_project(argv[2]);

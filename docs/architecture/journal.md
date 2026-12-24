@@ -11,7 +11,6 @@ The journal stores bounded, line-oriented records with:
 - revision before and after;
 - event type;
 - serialized payload;
-- payload SHA-256 digest;
 - commit timestamp;
 - previous-entry hash;
 - current-entry hash.
@@ -19,9 +18,41 @@ The journal stores bounded, line-oriented records with:
 Append requires the caller's `revision_before` to equal the current journal
 tail and requires a strictly advancing revision. Opening and replaying a
 journal verifies the header, field bounds, event uniqueness, revision chain,
-payload digest, and hash chain before returning records. Replay starts after a
+and hash chain before returning records. Replay starts after a
 checkpoint revision and fails closed if the checkpoint is newer than the
 journal.
+
+### How payloads are stored
+
+Most application entries carry a whole project snapshot, and one snapshot
+differs little from the one before it. A payload of 4 KiB or more is therefore
+stored as what changed since the previous entry's payload, compressed:
+
+    ~<base64 of a packed document>
+
+The packed document (see `docs/format/compressed-project-file.md`) holds steps
+that rebuild the payload in order: `C <offset> <bytes>` copies that range of
+the previous payload, and `I <bytes>` takes the bytes that follow it. Smaller
+payloads, and those packing would not shrink, are stored as hex. Journals
+written before this form hold only hex and are read and extended unchanged. A
+Cartographer that predates the form refuses a journal that uses it.
+
+An entry's hash covers its payload as stored, together with the hash of the
+entry before it, so the chain fixes every step back to the first payload.
+Before an entry is written, its stored form is unpacked and compared with the
+payload.
+
+`for_each` verifies a journal and hands over one entry at a time, and
+`read_end` returns only the last entry. `read_all` holds every payload in
+memory at once. A `Journal` keeps the verified end of its file, so an append
+verifies the whole file again only when the size, the write time or the last
+hash is no longer what that journal left.
+
+Measured on a real 33-entry history of a 5 MB project: the file went from
+324.9 MB to 1.06 MB, reading and verifying it from 8.3 s to 0.5 s, and an
+append takes about 0.08 s.
+
+### Locks and uncertain writes
 
 Journal reads and appends acquire a per-journal sidecar lock
 (`<journal>.lock`), so the read/validate/write append transaction is serialized

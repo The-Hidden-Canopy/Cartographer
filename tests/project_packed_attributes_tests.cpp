@@ -134,7 +134,37 @@ int main() {
         const auto path = root / "packed.carto";
         require(bool(application::HumanApplicationAccess::dispatch(
             session, application::SaveProjectAction{path})), "saved");
-        const auto saved = read_text(path);
+        const auto file = read_text(path);
+        require(file.starts_with("CARTOGRAPHER_PACKED 1 "), "a large project saves compressed");
+        const auto unpacked = project::ProjectDocument::read_file_text(file);
+        require(bool(unpacked), "a compressed project unpacks");
+        const auto saved = unpacked.value();
+        require(file.size() < saved.size() / 2U, "compression is worth having");
+        {
+            // Damage and truncation are refused, never half read.
+            const auto broken = root / "broken.carto";
+            for (const auto& bytes : {file.substr(0U, file.size() - 1U), file + "x",
+                                      file.substr(0U, file.size() / 2U) + "!" + file.substr(file.size() / 2U + 1U)}) {
+                std::ofstream(broken, std::ios::binary | std::ios::trunc) << bytes;
+                require(!project::ProjectDocument::load(broken), "a damaged compressed project is refused");
+            }
+            // The copy for older tools is plain text and leaves the session alone.
+            const auto plain = root / "plain.carto";
+            application::SaveProjectAction copy{plain};
+            copy.uncompressed_copy = true;
+            require(bool(application::HumanApplicationAccess::dispatch(session, copy)), "uncompressed copy saved");
+            require(read_text(plain) == saved, "the copy is the same project text");
+            require(!std::filesystem::exists(plain.string() + ".journal"), "a copy starts no history");
+            require(session.snapshot().project_path == path, "the session keeps its own file");
+            const auto from_plain = project::ProjectDocument::load(plain);
+            const auto from_packed = project::ProjectDocument::load(path);
+            require(bool(from_plain) && bool(from_packed) &&
+                        from_plain.value().serialize() == from_packed.value().serialize(),
+                    "both forms open as one project");
+            copy.path = path;
+            require(!application::HumanApplicationAccess::dispatch(session, copy) && read_text(path) == file,
+                    "a copy cannot replace a project that has history");
+        }
         require(saved.starts_with("CARTOGRAPHER_PROJECT 43\n"), "large layers save at the compact schema");
         require(saved.find("ATTRIBUTE_COMPACT f32") != std::string::npos, "float32-exact layer packs as f32");
         require(saved.find("ATTRIBUTE_COMPACT f64") != std::string::npos, "other layer packs as f64");

@@ -17,6 +17,7 @@
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <algorithm>
 #include <iterator>
 #include <span>
 #include <stdexcept>
@@ -1178,6 +1179,123 @@ void journal_truncated_tail_stays_verified_through_prefix_and_rejects_torn_recor
     REQUIRE(!journal.verify());
 }
 
+void journal_stores_what_changed_and_still_reads_hex() {
+    TempDirectory temp;
+    const auto path = temp.path() / "packed" / "journal.log";
+    const auto bytes_of = [](const std::string& text) {
+        return std::span<const std::uint8_t>(reinterpret_cast<const std::uint8_t*>(text.data()), text.size());
+    };
+    const auto append = [&](carto::journal::Journal& journal, std::uint64_t revision, const std::string& payload) {
+        return journal.append(carto::journal::JournalAppend{carto::core::Revision{revision - 1U},
+            carto::core::Revision{revision}, "project.edit", bytes_of(payload), 100U + revision});
+    };
+    // A project text: many unlike lines, edited in different places.
+    std::vector<std::string> lines;
+    std::uint32_t noise = 7U;
+    for (int i = 0; i < 6000; ++i) {
+        noise = noise * 1664525U + 1013904223U;
+        lines.push_back("VERTEX " + std::to_string(i) + ' ' + std::to_string(noise) + '\n');
+    }
+    const auto text = [&lines] {
+        std::string all;
+        for (const auto& line : lines) all += line;
+        return all;
+    };
+    std::vector<std::string> payloads{text()};
+    lines[0] = "REVISION 2\n";
+    lines[3000] = "VERTEX 3000 moved\n";
+    payloads.push_back(text());
+    lines.insert(lines.begin() + 10, "OBJECT 4 \"added\"\n");
+    lines.erase(lines.begin() + 5000, lines.begin() + 5200);
+    lines.back() = "END without a newline";
+    payloads.push_back(text());
+    payloads.push_back(payloads.front()); // undo
+    payloads.push_back(std::string("tiny"));
+    payloads.push_back(payloads.front());
+    std::string binary(20000U, '\0');
+    for (auto& c : binary) { noise = noise * 1664525U + 1013904223U; c = static_cast<char>(noise >> 24U); }
+    payloads.push_back(binary);
+
+    carto::journal::Journal journal(path);
+    std::vector<std::uintmax_t> grown;
+    for (std::size_t i = 0U; i < payloads.size(); ++i) {
+        const auto before = i == 0U ? 0U : std::filesystem::file_size(path);
+        REQUIRE(append(journal, i + 1U, payloads[i]));
+        grown.push_back(std::filesystem::file_size(path) - before);
+    }
+    REQUIRE(grown[0] < payloads[0].size());
+    REQUIRE(grown[1] < 1000U);
+    REQUIRE(grown[2] < 1000U);
+    REQUIRE(grown[6] < payloads[6].size() * 3U / 2U);
+
+    carto::journal::Journal fresh(path);
+    const auto entries = fresh.read_all();
+    REQUIRE(entries && entries.value().size() == payloads.size());
+    for (std::size_t i = 0U; i < payloads.size(); ++i) {
+        REQUIRE(std::ranges::equal(entries.value()[i].payload, bytes_of(payloads[i])));
+    }
+    const auto end = fresh.read_end();
+    REQUIRE(end && end.value().entries == payloads.size() && end.value().last);
+    REQUIRE(end.value().last->entry_hash == entries.value().back().entry_hash);
+    REQUIRE(std::ranges::equal(end.value().last->payload, bytes_of(payloads.back())));
+
+    // Another writer's append is seen, although this journal remembers its end.
+    REQUIRE(append(fresh, payloads.size() + 1U, payloads[1]));
+    REQUIRE(!append(journal, payloads.size() + 1U, payloads[2]));
+    REQUIRE(append(journal, payloads.size() + 2U, payloads[2]));
+    REQUIRE(journal.read_end().value().entries == payloads.size() + 2U);
+
+    // A visitor's failure stops the read and is the error returned.
+    std::size_t visited = 0U;
+    const auto stopped = journal.for_each([&visited](const carto::journal::JournalEntry&) {
+        return ++visited < 2U ? carto::core::Result<void>::success()
+                              : carto::core::Result<void>::failure(carto::core::Diagnostic(
+                                    carto::core::ErrorCode::cycle_detected, "stop here"));
+    });
+    REQUIRE(!stopped && visited == 2U && stopped.error().code == carto::core::ErrorCode::cycle_detected);
+
+    // A record an older Cartographer wrote as hex, hashed over that hex, is
+    // still read, and later entries build on it.
+    std::ifstream input(path, std::ios::binary);
+    std::string stored((std::istreambuf_iterator<char>(input)), std::istreambuf_iterator<char>());
+    input.close();
+    const auto mark = stored.find("\t~");
+    REQUIRE(mark != std::string::npos);
+    const auto field_end = stored.find('\t', mark + 1U);
+    std::string hex;
+    for (const unsigned char c : payloads[0]) {
+        hex += "0123456789abcdef"[c >> 4U];
+        hex += "0123456789abcdef"[c & 15U];
+    }
+    const auto write = [&path](const std::string& all) {
+        std::ofstream output(path, std::ios::binary | std::ios::trunc);
+        output << all;
+    };
+    const auto start = stored.find('\n') + 1U;
+    const auto hash_at = stored.find('\n', start) - 64U;
+    const auto old_fields = stored.substr(start, mark + 1U - start) + hex +
+        stored.substr(field_end, hash_at - 1U - field_end);
+    write(stored.substr(0U, start) + old_fields + '\t' + carto::assets::sha256(bytes_of(old_fields)).hex() + '\n');
+    REQUIRE(journal.verify());
+    REQUIRE(append(journal, 2U, payloads[1]));
+    REQUIRE(std::filesystem::file_size(path) < start + old_fields.size() + 1500U);
+    const auto mixed = carto::journal::Journal(path).read_all();
+    REQUIRE(mixed && mixed.value().size() == 2U);
+    REQUIRE(std::ranges::equal(mixed.value()[0].payload, bytes_of(payloads[0])));
+    REQUIRE(std::ranges::equal(mixed.value()[1].payload, bytes_of(payloads[1])));
+
+    // Damage inside a packed payload is refused, by reads and by appends.
+    auto damaged = stored;
+    damaged[mark + 200U] = damaged[mark + 200U] == 'A' ? 'B' : 'A';
+    write(damaged);
+    REQUIRE(!journal.verify());
+    REQUIRE(!append(journal, payloads.size() + 3U, payloads[0]));
+    write(stored);
+    carto::journal::JournalLimits small;
+    small.max_payload_bytes = 10000U;
+    REQUIRE(!carto::journal::Journal(path, small).verify());
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -1206,6 +1324,7 @@ int main(int argc, char** argv) {
         project_recovery_replays_only_verified_snapshot_envelopes();
         project_recovery_can_materialize_latest_snapshot_without_checkpoint();
         journal_truncated_tail_stays_verified_through_prefix_and_rejects_torn_record();
+        journal_stores_what_changed_and_still_reads_hex();
     } catch (const std::exception& error) {
         std::cerr << "FAIL " << error.what() << '\n';
         return 1;

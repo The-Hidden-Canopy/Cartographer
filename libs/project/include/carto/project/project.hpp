@@ -95,6 +95,10 @@ struct AssetReference {
     [[nodiscard]] core::Result<void> validate() const;
 };
 
+// How a project file stores its text. Compressed files open everywhere this
+// build does; plain text is for readers that predate compression.
+enum class ProjectFileForm : std::uint8_t { compressed, text };
+
 struct SaveReceipt {
     std::filesystem::path path;
     std::uint64_t bytes_written = 0;
@@ -414,7 +418,13 @@ public:
         return kCompactSchemaVersion;
     }
 
-    [[nodiscard]] core::Result<SaveReceipt> save_atomic(const std::filesystem::path& path) const;
+    // Turns the bytes of a project file, compressed or not, into its text.
+    [[nodiscard]] static core::Result<std::string> read_file_text(std::string bytes);
+
+    // Small projects are always written as text.
+    [[nodiscard]] core::Result<SaveReceipt> save_atomic(
+        const std::filesystem::path& path,
+        ProjectFileForm form = ProjectFileForm::compressed) const;
     [[nodiscard]] std::string serialize() const;
     [[nodiscard]] core::Result<void> validate() const;
 
@@ -864,7 +874,8 @@ private:
 
     [[nodiscard]] core::Result<void> set_name(std::string name);
     [[nodiscard]] core::Result<SaveReceipt> save_atomic_unlocked(
-        const std::filesystem::path& path) const;
+        const std::filesystem::path& path,
+        ProjectFileForm form = ProjectFileForm::compressed) const;
     void bump_revision() noexcept { revision_ = revision_.next(); }
 
     [[nodiscard]] static core::Result<ProjectDocument> deserialize_current_model(std::string_view text);

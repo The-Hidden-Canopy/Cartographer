@@ -203,18 +203,18 @@ core::Result<RecoveryReceipt> recover_from_journal(
 
 core::Result<SnapshotRecoveryReceipt> recover_latest_snapshot(
     const journal::Journal& journal) {
-    const auto entries = journal.read_all();
-    if (!entries) {
-        return core::Result<SnapshotRecoveryReceipt>::failure(entries.error().with_context(
+    const auto end = journal.read_end();
+    if (!end) {
+        return core::Result<SnapshotRecoveryReceipt>::failure(end.error().with_context(
             "latest snapshot recovery journal verification"));
     }
-    if (entries.value().empty()) {
+    if (!end.value().last) {
         return core::Result<SnapshotRecoveryReceipt>::failure(core::Diagnostic(
             core::ErrorCode::not_found,
             "journal contains no snapshot-bearing recovery entry"));
     }
 
-    const journal::JournalEntry& entry = entries.value().back();
+    const journal::JournalEntry& entry = *end.value().last;
     const auto snapshot = snapshot_from_entry(entry);
     if (!snapshot) {
         return core::Result<SnapshotRecoveryReceipt>::failure(snapshot.error().with_context(
@@ -234,7 +234,7 @@ core::Result<SnapshotRecoveryReceipt> recover_latest_snapshot(
             "latest snapshot recovery validation"));
     }
     return core::Result<SnapshotRecoveryReceipt>::success(SnapshotRecoveryReceipt{
-        std::move(document.value()), entry.revision_after, entries.value().size()});
+        std::move(document.value()), entry.revision_after, end.value().entries});
 }
 
 } // namespace carto::project

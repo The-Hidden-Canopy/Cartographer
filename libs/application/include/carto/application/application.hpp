@@ -1185,6 +1185,9 @@ struct SaveProjectAction {
     // Import/create callers can refuse an existing project or journal under
     // the same writer lease used for save. Ordinary Save/Save As is unchanged.
     bool require_new_target = false;
+    // Writes an uncompressed copy to `path` for tools that predate compressed
+    // projects. The session keeps its own file, journal and unsaved state.
+    bool uncompressed_copy = false;
 };
 
 struct SetWorkspaceAction {

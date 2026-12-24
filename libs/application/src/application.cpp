@@ -2808,27 +2808,32 @@ core::Result<RecoveryInspection> inspect_recovery_unlocked(
     }
 
     journal::Journal journal(inspection.journal_path, application_journal_limits());
-    const auto entries = journal.read_all();
+    std::optional<core::Diagnostic> attribution_error;
+    std::vector<RecoveryJournalEntry> evidence_entries;
+    const auto entries = journal.for_each([&](const journal::JournalEntry& entry) {
+        auto evidence = journal_entry_evidence(entry);
+        if (!evidence) {
+            attribution_error = evidence.error().with_context("recovery journal attribution");
+            evidence_entries.push_back(RecoveryJournalEntry{
+                entry.revision_before, entry.revision_after, entry.event_type, {}, {}, {}});
+        } else {
+            evidence_entries.push_back(std::move(evidence.value()));
+        }
+        return core::Result<void>::success();
+    });
     if (!entries) {
         inspection.state = RecoveryInspectionState::blocked;
         inspection.diagnostic = entries.error().with_context(
             "recovery inspection journal verification");
     } else {
-        inspection.journal_entry_count = entries.value().size();
-        inspection.journal_entries.reserve(entries.value().size());
-        for (const auto& entry : entries.value()) {
-            auto evidence = journal_entry_evidence(entry);
-            if (!evidence) {
-                inspection.state = RecoveryInspectionState::blocked;
-                inspection.diagnostic = evidence.error().with_context("recovery journal attribution");
-                inspection.journal_entries.push_back(RecoveryJournalEntry{
-                    entry.revision_before, entry.revision_after, entry.event_type, {}, {}, {}});
-            } else {
-                inspection.journal_entries.push_back(std::move(evidence.value()));
-            }
+        inspection.journal_entry_count = evidence_entries.size();
+        inspection.journal_entries = std::move(evidence_entries);
+        if (attribution_error) {
+            inspection.state = RecoveryInspectionState::blocked;
+            inspection.diagnostic = std::move(attribution_error);
         }
-        if (!entries.value().empty()) {
-            inspection.durable_revision = entries.value().back().revision_after;
+        if (!inspection.journal_entries.empty()) {
+            inspection.durable_revision = inspection.journal_entries.back().revision_after;
         }
 
         if (inspection.state != RecoveryInspectionState::blocked) {
@@ -2837,7 +2842,7 @@ core::Result<RecoveryInspection> inspect_recovery_unlocked(
                 inspection.diagnostic = core::Diagnostic(
                     core::ErrorCode::not_found,
                     "durable journal exists but the project file is missing");
-            } else if (entries.value().empty()) {
+            } else if (inspection.journal_entries.empty()) {
                 if (inspection.project_revision.value_or(core::Revision{}) == core::Revision{}) {
                     inspection.state = RecoveryInspectionState::clean;
                 } else {
@@ -2858,8 +2863,9 @@ core::Result<RecoveryInspection> inspect_recovery_unlocked(
                     "saved project is ahead of its durable journal");
             } else {
                 const auto document = project::ProjectDocument::load(project_path);
-                if (!document || !journal_entry_matches_document(
-                        entries.value().back(), document.value().serialize())) {
+                const auto end = journal.read_end();
+                if (!document || !end || !end.value().last || !journal_entry_matches_document(
+                        *end.value().last, document.value().serialize())) {
                     inspection.state = RecoveryInspectionState::blocked;
                     inspection.diagnostic = core::Diagnostic(
                         core::ErrorCode::validation_failed,
@@ -2954,21 +2960,21 @@ core::Result<ApplicationSession::PreparedJournal> ApplicationSession::prepare_jo
     }
 
     journal::Journal candidate(path, application_journal_limits());
-    const auto entries = candidate.read_all();
-    if (!entries) {
-        return core::Result<PreparedJournal>::failure(entries.error().with_context(
+    const auto end = candidate.read_end();
+    if (!end) {
+        return core::Result<PreparedJournal>::failure(end.error().with_context(
             "project journal verification"));
     }
 
-    if (!entries.value().empty()) {
-        const core::Revision tail = entries.value().back().revision_after;
+    if (end.value().last) {
+        const core::Revision tail = end.value().last->revision_after;
         if (tail != document.revision()) {
             return core::Result<PreparedJournal>::failure(core::Diagnostic(
                 core::ErrorCode::stale_data,
                 "project revision does not match the durable journal; recovery is required"));
         }
         const std::string serialized = document.serialize();
-        if (!journal_entry_matches_document(entries.value().back(), serialized)) {
+        if (!journal_entry_matches_document(*end.value().last, serialized)) {
             return core::Result<PreparedJournal>::failure(core::Diagnostic(
                 core::ErrorCode::validation_failed,
                 "project contents do not match the latest durable journal snapshot"));
@@ -4063,19 +4069,19 @@ core::Result<assets::BlobOrphanReport> ApplicationSession::inspect_source_blob_s
         remaining.max_file_bytes -= scanned_history_bytes;
         remaining.max_entries -= scanned_history_entries;
         journal::Journal history(journal_path_for(path), remaining);
-        const auto entries = history.read_all();
-        if (!entries) return Result::failure(entries.error().with_context("source blob inventory journal history"));
+        const auto end = history.read_end();
+        if (!end) return Result::failure(end.error().with_context("source blob inventory journal history"));
         if (current) {
-            const bool tail_matches = entries.value().empty() ? document_.revision().value() == 0U :
-                entries.value().back().revision_after == expected_project_revision &&
-                journal_entry_matches_document(entries.value().back(), document_.serialize());
+            const bool tail_matches = !end.value().last ? document_.revision().value() == 0U :
+                end.value().last->revision_after == expected_project_revision &&
+                journal_entry_matches_document(*end.value().last, document_.serialize());
             if (!tail_matches) return Result::failure({core::ErrorCode::stale_data,
                 "source blob inventory journal tail does not match the project snapshot"});
         }
-        if (entries.value().size() > history_limits.max_entries - scanned_history_entries)
+        if (end.value().entries > history_limits.max_entries - scanned_history_entries)
             return Result::failure({core::ErrorCode::validation_failed, "source blob inventory exceeds its shared journal entry budget"});
-        scanned_history_entries += entries.value().size();
-        for (const auto& entry : entries.value()) {
+        scanned_history_entries += static_cast<std::size_t>(end.value().entries);
+        return history.for_each([&](const journal::JournalEntry& entry) -> Result {
             if (entry.payload.size() > kMaxSourceHistorySnapshotBytes - scanned_history_bytes)
                 return Result::failure({core::ErrorCode::validation_failed, "source blob inventory exceeds its shared journal byte budget"});
             scanned_history_bytes += entry.payload.size();
@@ -4088,8 +4094,8 @@ core::Result<assets::BlobOrphanReport> ApplicationSession::inspect_source_blob_s
                 return Result::failure({core::ErrorCode::validation_failed, "source blob inventory journal snapshot has inconsistent lineage"});
             if (!retain_document_digests(historical.value()))
                 return Result::failure({core::ErrorCode::validation_failed, "source blob inventory exceeds the bounded reachable-digest count"});
-        }
-        return Result::success();
+            return Result::success();
+        });
     };
 
     // All conventional projects under this directory use the same managed
@@ -5970,8 +5976,20 @@ core::Result<DispatchReceipt> ApplicationSession::save_project(const SaveProject
             }
         }
     }
+    if (action.uncompressed_copy) {
+        std::error_code error;
+        const auto journal = core::native_io_path(journal_path_for(*selected), error);
+        if (error || std::filesystem::exists(journal, error) || error)
+            return failure(invalid_state("choose a new file for the uncompressed copy; "
+                                         "the selected project has its own history"));
+    }
     if (auto copied = copy_managed_sources_for_save(*selected); !copied)
         return failure(copied.error().with_context("save project source assets"));
+    if (action.uncompressed_copy) {
+        const auto copy = document_.save_atomic_unlocked(*selected, project::ProjectFileForm::text);
+        if (!copy) return failure(copy.error().with_context("save uncompressed copy"));
+        return accepted("Save Uncompressed Copy", document_.revision());
+    }
     auto prepared_journal = prepare_journal(*selected, document_);
     if (!prepared_journal) {
         return failure(prepared_journal.error().with_context("save project journal"));

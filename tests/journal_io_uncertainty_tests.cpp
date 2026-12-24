@@ -4,6 +4,7 @@
 // No test hook or fault switch is added to the production library or ABI.
 #include <carto/journal/journal.hpp>
 #include <carto/core/filesystem.hpp>
+#include "payload_form.hpp"
 #include <algorithm>
 #include <charconv>
 #include <chrono>

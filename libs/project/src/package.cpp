@@ -412,6 +412,11 @@ core::Result<ProjectPackage> ProjectPackage::migrate_flat_project(
                 "unable to read the complete flat project migration source"));
         }
     }
+    // Identify the project by its text, however the file stores it.
+    auto text = ProjectDocument::read_file_text(std::move(serialized));
+    if (!text) return core::Result<ProjectPackage>::failure(
+        text.error().with_context("flat project migration source"));
+    serialized = std::move(text.value());
     const auto document = ProjectDocument::deserialize(serialized);
     if (!document) return core::Result<ProjectPackage>::failure(
         document.error().with_context("flat project migration source"));

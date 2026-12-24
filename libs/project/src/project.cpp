@@ -341,6 +341,9 @@ core::Result<MaterialCatalog> material_catalog_without_assignments(
 }
 
 std::mutex g_project_save_mutex;
+
+// Below this a compressed project saves nothing worth losing plain text for.
+constexpr std::size_t kSmallestCompressedProjectBytes = 64U * 1024U;
 std::atomic<std::uint64_t> g_project_temp_counter{0U};
 std::atomic<std::uint64_t> g_project_namespace_counter{0U};
 
@@ -10092,19 +10095,32 @@ core::Result<ProjectDocument> ProjectDocument::load(const std::filesystem::path&
         return core::Result<ProjectDocument>::failure(
             Diagnostic(ErrorCode::io_error, "failed while reading project file"));
     }
-    return deserialize(contents.str());
+    auto text = read_file_text(std::move(contents).str());
+    if (!text) return core::Result<ProjectDocument>::failure(text.error());
+    return deserialize(text.value());
 }
 
-core::Result<SaveReceipt> ProjectDocument::save_atomic(const std::filesystem::path& path) const {
+core::Result<std::string> ProjectDocument::read_file_text(std::string bytes) {
+    const std::span<const std::uint8_t> stored(
+        reinterpret_cast<const std::uint8_t*>(bytes.data()), bytes.size());
+    if (!core::compact::is_packed_document(stored)) return core::Result<std::string>::success(std::move(bytes));
+    const auto text = core::compact::unpack_document(stored, static_cast<std::size_t>(kMaxSerializedProjectBytes));
+    if (!text) return core::Result<std::string>::failure(parse_error(
+        "compressed project file is damaged or exceeds the configured Cartographer project size limit"));
+    return core::Result<std::string>::success(std::string(text->begin(), text->end()));
+}
+
+core::Result<SaveReceipt> ProjectDocument::save_atomic(
+    const std::filesystem::path& path, ProjectFileForm form) const {
     FileLock file_lock(path);
     if (auto result = file_lock.acquire(); !result) {
         return core::Result<SaveReceipt>::failure(result.error());
     }
-    return save_atomic_unlocked(path);
+    return save_atomic_unlocked(path, form);
 }
 
 core::Result<SaveReceipt> ProjectDocument::save_atomic_unlocked(
-    const std::filesystem::path& path) const {
+    const std::filesystem::path& path, ProjectFileForm form) const {
     std::lock_guard lock(g_project_save_mutex);
     if (path.empty() || path.filename().empty()) {
         return core::Result<SaveReceipt>::failure(invalid("project save path must name a file"));
@@ -10136,6 +10152,21 @@ core::Result<SaveReceipt> ProjectDocument::save_atomic_unlocked(
         return core::Result<SaveReceipt>::failure(
             result.error().with_context("serialized project failed pre-commit validation"));
     }
+    std::vector<std::uint8_t> packed;
+    if (form == ProjectFileForm::compressed && serialized.size() >= kSmallestCompressedProjectBytes) {
+        const std::span<const std::uint8_t> text(
+            reinterpret_cast<const std::uint8_t*>(serialized.data()), serialized.size());
+        packed = core::compact::pack_document(text);
+        if (packed.size() >= serialized.size()) {
+            packed.clear();
+        } else if (const auto check = core::compact::unpack_document(packed, serialized.size());
+                   !check || !std::equal(check->begin(), check->end(), text.begin(), text.end())) {
+            return core::Result<SaveReceipt>::failure(Diagnostic(
+                ErrorCode::validation_failed, "compressed project failed pre-commit validation"));
+        }
+    }
+    const std::string_view stored = packed.empty() ? std::string_view(serialized)
+        : std::string_view(reinterpret_cast<const char*>(packed.data()), packed.size());
 
     std::error_code path_error;
     const auto temporary = core::native_io_path(temporary_path(path), path_error);
@@ -10149,7 +10180,7 @@ core::Result<SaveReceipt> ProjectDocument::save_atomic_unlocked(
         return core::Result<SaveReceipt>::failure(
             Diagnostic(ErrorCode::io_error, "unable to open project temporary file"));
     }
-    output.write(serialized.data(), static_cast<std::streamsize>(serialized.size()));
+    output.write(stored.data(), static_cast<std::streamsize>(stored.size()));
     output.flush();
     if (!output) {
         output.close();
@@ -10173,7 +10204,7 @@ core::Result<SaveReceipt> ProjectDocument::save_atomic_unlocked(
         return core::Result<SaveReceipt>::failure(replacement.error());
     }
     return core::Result<SaveReceipt>::success(
-        SaveReceipt{path, static_cast<std::uint64_t>(serialized.size()), schema_version(), revision_});
+        SaveReceipt{path, static_cast<std::uint64_t>(stored.size()), schema_version(), revision_});
 }
 
 } // namespace carto::project

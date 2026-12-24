@@ -16,10 +16,12 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <future>
 #include <optional>
 #include <span>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <vector>
 
 namespace carto::core::compact {
@@ -615,6 +617,102 @@ inline std::optional<std::vector<std::uint8_t>> base64_decode(std::string_view t
         if (!pad3) out.push_back(static_cast<std::uint8_t>(v));
     }
     return out;
+}
+
+// Packed document: a whole project text stored compressed. The first line is
+//
+//   CARTOGRAPHER_PACKED 1 <raw bytes> <crc32 of the raw bytes> <blocks>\n
+//
+// followed by that many blocks, each a little-endian 32-bit stored size and
+// one raw DEFLATE stream. Every block expands to kPackedBlockBytes except the
+// last, so blocks are independent and are coded on several threads. The text
+// inside is the ordinary project text, byte for byte.
+inline constexpr std::string_view kPackedMagic = "CARTOGRAPHER_PACKED";
+inline constexpr std::size_t kPackedBlockBytes = std::size_t{1} << 20U;
+
+namespace detail {
+
+template <typename Work>
+void for_each_block(std::size_t count, const Work& work) {
+    const std::size_t workers = std::min<std::size_t>(count, std::clamp(std::thread::hardware_concurrency(), 1U, 8U));
+    if (workers <= 1U) {
+        for (std::size_t i = 0U; i < count; ++i) work(i);
+        return;
+    }
+    std::vector<std::future<void>> running;
+    running.reserve(workers);
+    for (std::size_t w = 0U; w < workers; ++w)
+        running.push_back(std::async(std::launch::async, [&work, w, workers, count] {
+            for (std::size_t i = w; i < count; i += workers) work(i);
+        }));
+    for (auto& one : running) one.get();
+}
+
+} // namespace detail
+
+[[nodiscard]] inline bool is_packed_document(std::span<const std::uint8_t> bytes) noexcept {
+    return bytes.size() > kPackedMagic.size() && bytes[kPackedMagic.size()] == ' ' &&
+           std::equal(kPackedMagic.begin(), kPackedMagic.end(), bytes.begin(),
+                      [](char a, std::uint8_t b) { return static_cast<std::uint8_t>(a) == b; });
+}
+
+[[nodiscard]] inline std::vector<std::uint8_t> pack_document(std::span<const std::uint8_t> raw) {
+    const std::size_t count = (raw.size() + kPackedBlockBytes - 1U) / kPackedBlockBytes;
+    std::vector<std::vector<std::uint8_t>> blocks(count);
+    detail::for_each_block(count, [&](std::size_t i) {
+        const std::size_t first = i * kPackedBlockBytes;
+        blocks[i] = deflate(raw.subspan(first, std::min(kPackedBlockBytes, raw.size() - first)));
+    });
+    const std::string head = std::string(kPackedMagic) + " 1 " + std::to_string(raw.size()) + ' ' +
+                             std::to_string(crc32(raw)) + ' ' + std::to_string(count) + '\n';
+    std::vector<std::uint8_t> out(head.begin(), head.end());
+    for (const auto& block : blocks) {
+        for (unsigned k = 0U; k < 4U; ++k) out.push_back(static_cast<std::uint8_t>(block.size() >> (8U * k)));
+        out.insert(out.end(), block.begin(), block.end());
+    }
+    return out;
+}
+
+// The raw text of a packed document, or nothing when its header, a block or
+// the checksum is wrong, or when it would expand past `max_raw`.
+[[nodiscard]] inline std::optional<std::vector<std::uint8_t>> unpack_document(std::span<const std::uint8_t> bytes,
+                                                                              std::size_t max_raw) {
+    if (!is_packed_document(bytes)) return std::nullopt;
+    std::size_t at = kPackedMagic.size();
+    std::array<std::uint64_t, 4> field{};
+    for (std::size_t f = 0U; f < field.size(); ++f) {
+        if (at >= bytes.size() || bytes[at] != ' ') return std::nullopt;
+        const std::size_t first = ++at;
+        while (at < bytes.size() && bytes[at] >= '0' && bytes[at] <= '9' && at - first < 18U)
+            field[f] = field[f] * 10U + (bytes[at++] - std::uint8_t{'0'});
+        if (at == first || (bytes[first] == '0' && at - first > 1U)) return std::nullopt;
+    }
+    if (at >= bytes.size() || bytes[at++] != '\n') return std::nullopt;
+    const auto [version, raw_size, crc, count] = field;
+    if (version != 1U || raw_size == 0U || raw_size > max_raw || crc > 0xffffffffULL ||
+        count != (raw_size + kPackedBlockBytes - 1U) / kPackedBlockBytes) return std::nullopt;
+    std::vector<std::span<const std::uint8_t>> stored;
+    stored.reserve(std::min<std::size_t>(static_cast<std::size_t>(count), bytes.size() / 4U));
+    for (std::uint64_t i = 0U; i < count; ++i) {
+        if (bytes.size() - at < 4U) return std::nullopt;
+        std::size_t size = 0U;
+        for (unsigned k = 0U; k < 4U; ++k) size |= std::size_t{bytes[at++]} << (8U * k);
+        if (size == 0U || size > bytes.size() - at) return std::nullopt;
+        stored.push_back(bytes.subspan(at, size));
+        at += size;
+    }
+    if (at != bytes.size()) return std::nullopt;
+    std::vector<std::uint8_t> raw(static_cast<std::size_t>(raw_size));
+    std::vector<std::uint8_t> ok(stored.size(), 0U);
+    detail::for_each_block(stored.size(), [&](std::size_t i) {
+        const std::size_t first = i * kPackedBlockBytes;
+        const auto block = inflate(stored[i], std::min(kPackedBlockBytes, raw.size() - first));
+        if (!block) return;
+        std::copy(block->begin(), block->end(), raw.begin() + static_cast<std::ptrdiff_t>(first));
+        ok[i] = 1U;
+    });
+    if (std::find(ok.begin(), ok.end(), std::uint8_t{0U}) != ok.end() || crc32(raw) != crc) return std::nullopt;
+    return raw;
 }
 
 } // namespace carto::core::compact
