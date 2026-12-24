@@ -1393,6 +1393,13 @@ core::Result<ImportedGltfScene> import_gltf_scene(std::span<const std::uint8_t> 
             throw std::runtime_error("source has no static mesh scene");
         if (options.import_skins) {
             const auto skin_sources = array(get(root, "skins", "[]"), 4096);
+            // A skin no node uses is not imported, but it still has to be one.
+            for (auto raw : skin_sources) {
+                const auto joints = array(get(object(raw), "joints"), project::ImportedSkin::kMaxJoints);
+                if (joints.empty()) throw std::runtime_error("skin has no joints");
+                for (auto joint : joints)
+                    if (integer(joint) >= nodes.size()) throw std::runtime_error("skin joint node is invalid or repeated");
+            }
             std::set<std::uint64_t> skinned_meshes;
             for (std::size_t node_index = 0; node_index < nodes.size(); ++node_index) {
                 if (!node_skins[node_index]) continue;
