@@ -9,6 +9,7 @@ add_library(carto_io STATIC
     src/gltf_material.cpp
     src/gltf_material_import.cpp
     src/gltf_dependency_reader.cpp
+    src/surface_library.cpp
 )
 
 target_include_directories(carto_io
@@ -18,6 +19,7 @@ target_include_directories(carto_io
 )
 
 target_link_libraries(carto_io PUBLIC carto_core carto_geometry carto_project carto_providers carto_render carto_production)
+target_link_libraries(carto_io PUBLIC carto_procedural)
 target_link_libraries(carto_io PRIVATE carto_assets)
 target_link_libraries(carto_io PUBLIC carto_pose)
 carto_target(carto_io)

@@ -1,3 +1,6 @@
+#include <carto/character/gait.hpp>
+#include <carto/io/surface_library.hpp>
+#include <carto/procedural/surface_asset.hpp>
 #include <carto/io/obj.hpp>
 #include <carto/io/builtin_provider.hpp>
 #include <carto/io/ply.hpp>
@@ -27,6 +30,9 @@
 #include <carto/procedural/recipe.hpp>
 #include <carto/project/project.hpp>
 #include <carto/project/condition_link_guard.hpp>
+#if defined(CARTO_HAS_SURFACE_PROVIDER)
+#include <carto/surface_provider_factory.hpp>
+#endif
 #if defined(CARTO_CLI_HAS_LINKED_SCENE_PROVIDER)
 #include <carto/linked_scene_provider_factory.hpp>
 #endif
@@ -1095,6 +1101,154 @@ int save_uncompressed(const std::filesystem::path& path, const std::filesystem::
 
 // Opens the project through the same human Open action the desktop uses, so
 // an older schema is upgraded with its original kept beside it.
+std::optional<carto::character::BodyPlan> parse_body_plan(std::string_view name) {
+    for (const auto kind : {carto::character::BodyKind::human, carto::character::BodyKind::animal})
+        for (const auto plan : carto::character::body_plans_of(kind))
+            if (carto::character::body_plan_name(plan) == name) return plan;
+    return std::nullopt;
+}
+
+int body_plans() {
+    for (const auto kind : {carto::character::BodyKind::human, carto::character::BodyKind::animal}) {
+        for (const auto plan : carto::character::body_plans_of(kind)) {
+            const auto& anatomy = carto::character::anatomy_template(plan);
+            std::cout << "plan=" << carto::character::body_plan_name(plan)
+                      << " kind=" << carto::character::body_kind_name(kind)
+                      << " reference_size_m=" << anatomy.reference_size_m
+                      << " roles=" << anatomy.roles.size() << " chains=" << anatomy.segment_chains.size()
+                      << " limbs=" << anatomy.limbs.size() << " locomotion=";
+            std::string moves;
+            for (const auto& gait : carto::character::builtin_gaits(plan)) moves += (moves.empty() ? "" : ",") + gait.name;
+            for (const auto& wave : carto::character::builtin_undulations(plan)) moves += (moves.empty() ? "" : ",") + wave.name;
+            std::cout << (moves.empty() ? "none" : moves) << '\n';
+        }
+    }
+    return EXIT_SUCCESS;
+}
+
+int inspect_body_plan(std::string_view name) {
+    const auto plan = parse_body_plan(name);
+    if (!plan) { std::cerr << "unknown body plan: " << name << " (see body-plans)\n"; return EXIT_FAILURE; }
+    const auto& anatomy = carto::character::anatomy_template(*plan);
+    std::cout << "plan=" << name << " kind=" << carto::character::body_kind_name(anatomy.kind())
+              << " reference_size_m=" << anatomy.reference_size_m << '\n';
+    for (const auto& chain : anatomy.segment_chains)
+        std::cout << "chain=" << chain.name << " parent=" << chain.parent << " default=" << chain.default_count
+                  << " min=" << chain.min_count << " max=" << chain.max_count
+                  << " region=" << carto::character::body_region_name(chain.region) << '\n';
+    for (const auto& role : anatomy.roles)
+        std::cout << "role=" << role.name << " parent=" << (role.parent.empty() ? "-" : role.parent)
+                  << " region=" << carto::character::body_region_name(role.region)
+                  << " required=" << (role.required ? 1 : 0) << '\n';
+    for (const auto& limb : anatomy.limbs) {
+        std::cout << "limb=" << limb.name << " contact=" << (limb.contact.empty() ? "-" : limb.contact) << " roles=";
+        for (std::size_t i = 0U; i < limb.roles.size(); ++i) std::cout << (i ? "," : "") << limb.roles[i];
+        std::cout << '\n';
+    }
+    for (const auto& gait : carto::character::builtin_gaits(*plan)) {
+        std::cout << "gait=" << gait.name << " duty=" << gait.duty_factor << " stride=" << gait.stride_length
+                  << " hz=" << gait.stride_frequency_hz << " phases=";
+        for (std::size_t i = 0U; i < gait.limbs.size(); ++i)
+            std::cout << (i ? "," : "") << gait.limbs[i].limb << ':' << gait.limbs[i].phase_offset;
+        std::cout << '\n';
+    }
+    for (const auto& wave : carto::character::builtin_undulations(*plan))
+        std::cout << "undulation=" << wave.name << " waves=" << wave.waves << " head_rad=" << wave.head_amplitude_rad
+                  << " tail_rad=" << wave.tail_amplitude_rad << " hz=" << wave.frequency_hz << '\n';
+    return EXIT_SUCCESS;
+}
+
+#if defined(CARTO_HAS_SURFACE_PROVIDER)
+int surface_generators() {
+    for (const auto& generator : carto::surface_provider::make_provider()->descriptors()) {
+        std::cout << "surface=" << generator.id << " version=" << generator.version << '\n';
+        for (const auto& parameter : generator.parameters) {
+            std::cout << "  " << parameter.name << '=';
+            if (parameter.kind == carto::procedural::ParameterKind::choice) {
+                std::cout << parameter.default_choice << " of";
+                for (const auto& option : parameter.choices) std::cout << ' ' << option;
+            } else {
+                std::cout << parameter.default_number << " from " << parameter.minimum << " to " << parameter.maximum;
+            }
+            std::cout << '\n';
+        }
+    }
+    return EXIT_SUCCESS;
+}
+
+// Settings are name=value pairs: any generator parameter, seed or repeats.
+int add_surface(const std::filesystem::path& path, std::string_view id, std::span<char* const> settings) {
+    namespace cp = carto::procedural;
+    const auto provider = carto::surface_provider::make_provider();
+    const auto generators = provider->descriptors();
+    const auto generator = std::ranges::find(generators, id, &cp::GeneratorDescriptor::id);
+    if (generator == generators.end()) { std::cerr << "unknown surface: " << id << " (see surfaces)\n"; return EXIT_FAILURE; }
+    cp::AssetRecipe recipe;
+    recipe.generator = generator->id;
+    recipe.version = generator->version;
+    double repeats = 1.0;
+    for (const std::string_view setting : settings) {
+        const auto equals = setting.find('=');
+        const std::string name(setting.substr(0U, equals));
+        const std::string value(equals == std::string_view::npos ? "" : setting.substr(equals + 1U));
+        const auto* parameter = generator->find(name);
+        if (parameter && parameter->kind == cp::ParameterKind::choice) { recipe.choices[name] = value; continue; }
+        char* end = nullptr;
+        const double number = std::strtod(value.c_str(), &end);
+        if (value.empty() || *end != '\0' || (!parameter && name != "seed" && name != "repeats") ||
+            (name == "seed" && !parameter && !(number >= 0.0 && number <= 4294967295.0))) {
+            std::cerr << "invalid surface setting: " << setting << '\n';
+            return EXIT_FAILURE;
+        }
+        if (parameter) recipe.numbers[name] = number;
+        else if (name == "seed") recipe.seed = static_cast<std::uint64_t>(number);
+        else repeats = number;
+    }
+    const auto made = cp::generate_surface(*provider, recipe);
+    if (!made) { print_error(made.error()); return EXIT_FAILURE; }
+    const auto name = cp::recipe_display_name(*generator, recipe);
+    auto library = carto::io::encode_surface_glb(made.value().maps, name, repeats);
+    if (!library) { print_error(library.error()); return EXIT_FAILURE; }
+    auto recipe_text = cp::canonical_recipe_text(*generator, recipe);
+    if (!recipe_text) { print_error(recipe_text.error()); return EXIT_FAILURE; }
+    carto::application::ApplicationSession session;
+    using Access = carto::application::HumanApplicationAccess;
+    const auto opened = Access::dispatch(session, carto::application::OpenProjectAction{path});
+    if (!opened) { print_error(opened.error()); return EXIT_FAILURE; }
+    const auto snapshot = session.snapshot();
+    const auto added = Access::dispatch(session, carto::application::ImportGltfMaterialLibraryAction{
+        snapshot.project_generation, snapshot.project_revision, std::move(library.value()), true,
+        std::move(recipe_text.value())});
+    if (!added) { print_error(added.error()); return EXIT_FAILURE; }
+    const auto saved = Access::dispatch(session, carto::application::SaveProjectAction{std::nullopt});
+    if (!saved) { print_error(saved.error()); return EXIT_FAILURE; }
+    std::cout << "added=\"" << name << "\" extent=" << made.value().maps.base_color.width
+              << " tile_m=" << made.value().maps.tile_length
+              << " revision=" << saved.value().revision_after.value() << '\n';
+    return EXIT_SUCCESS;
+}
+#endif
+
+int create_body(const std::filesystem::path& path, std::string_view name, std::optional<double> size_m) {
+    const auto plan = parse_body_plan(name);
+    if (!plan) { std::cerr << "unknown body plan: " << name << " (see body-plans)\n"; return EXIT_FAILURE; }
+    carto::application::ApplicationSession session;
+    using Access = carto::application::HumanApplicationAccess;
+    const auto opened = Access::dispatch(session, carto::application::OpenProjectAction{path});
+    if (!opened) { print_error(opened.error()); return EXIT_FAILURE; }
+    carto::character::BodyProportions proportions;
+    if (size_m) proportions.size_m = *size_m;
+    const auto snapshot = session.snapshot();
+    const auto created = Access::dispatch(session, carto::application::CreateBodySkeletonAction{
+        snapshot.project_generation, snapshot.project_revision, *plan, proportions, {}});
+    if (!created) { print_error(created.error()); return EXIT_FAILURE; }
+    const auto saved = Access::dispatch(session, carto::application::SaveProjectAction{std::nullopt});
+    if (!saved) { print_error(saved.error()); return EXIT_FAILURE; }
+    std::cout << "created=" << created.value().action << " joints=" << created.value().affected.objects.size()
+              << " revision=" << saved.value().revision_after.value() << '\n';
+    return EXIT_SUCCESS;
+}
+
 int upgrade_project(const std::filesystem::path& path) {
     carto::application::ApplicationSession session;
     const auto opened = carto::application::HumanApplicationAccess::dispatch(
@@ -9823,6 +9977,11 @@ void usage(std::ostream& output) {
            << "  cartographer_cli inspect-project-schema <project.carto>\n"
            << "  cartographer_cli upgrade-project <project.carto>\n"
            << "  cartographer_cli save-uncompressed <project.carto> <new.carto>\n"
+           << "  cartographer_cli surfaces\n"
+           << "  cartographer_cli add-surface <project.carto> <surface> [name=value...]\n"
+           << "  cartographer_cli body-plans\n"
+           << "  cartographer_cli inspect-body-plan <plan>\n"
+           << "  cartographer_cli create-body <project.carto> <plan> [size_m]\n"
            << "  cartographer_cli inspect-asset-recipe <recipe.txt>\n"
            << "  cartographer_cli inspect-recipe-journal <journal.txt>\n"
            << "  cartographer_cli inspect-inspection-requirements <requirements.txt>\n"
@@ -9967,6 +10126,27 @@ int main(int argc, char** argv) {
     }
     if (command == "inspect-project-schema" && argc == 3) {
         return inspect_project_schema(argv[2]);
+    }
+    if ((command == "surfaces" && argc == 2) || (command == "add-surface" && argc >= 4)) {
+#if defined(CARTO_HAS_SURFACE_PROVIDER)
+        return command == "surfaces" ? surface_generators()
+            : add_surface(argv[2], argv[3], std::span<char* const>(argv + 4, static_cast<std::size_t>(argc - 4)));
+#else
+        std::cerr << "this build has no surface generators (CARTO_SURFACE_PROVIDER_ROOT)\n";
+        return EXIT_FAILURE;
+#endif
+    }
+    if (command == "body-plans" && argc == 2) return body_plans();
+    if (command == "inspect-body-plan" && argc == 3) return inspect_body_plan(argv[2]);
+    if (command == "create-body" && (argc == 4 || argc == 5)) {
+        std::optional<double> size;
+        if (argc == 5) {
+            char* end = nullptr;
+            const double value = std::strtod(argv[4], &end);
+            if (end == argv[4] || *end != '\0') { std::cerr << "size_m must be a number\n"; return EXIT_FAILURE; }
+            size = value;
+        }
+        return create_body(argv[2], argv[3], size);
     }
     if (command == "save-uncompressed" && argc == 4) {
         return save_uncompressed(argv[2], argv[3]);

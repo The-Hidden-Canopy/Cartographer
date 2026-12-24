@@ -220,6 +220,20 @@ if(CARTO_LINKED_SCENE_PROVIDER_ROOT)
     endif()
 endif()
 
+# Explicit opt-in: surface generators come only from a directory the developer
+# supplies. Its provider.cmake must define carto_surface_provider, which
+# exposes <carto/surface_provider_factory.hpp>.
+set(CARTO_SURFACE_PROVIDER_ROOT "" CACHE PATH "Procedural surface provider directory")
+if(CARTO_SURFACE_PROVIDER_ROOT)
+    if(NOT EXISTS "${CARTO_SURFACE_PROVIDER_ROOT}/provider.cmake")
+        message(FATAL_ERROR "CARTO_SURFACE_PROVIDER_ROOT must contain provider.cmake")
+    endif()
+    include("${CARTO_SURFACE_PROVIDER_ROOT}/provider.cmake")
+    if(NOT TARGET carto_surface_provider)
+        message(FATAL_ERROR "provider.cmake must define the carto_surface_provider target")
+    endif()
+endif()
+
 if(CARTO_BUILD_DESKTOP)
     if(NOT WIN32)
         message(FATAL_ERROR "CARTO_BUILD_DESKTOP=ON requires the Windows platform")

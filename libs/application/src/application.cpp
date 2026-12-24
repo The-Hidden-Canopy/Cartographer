@@ -3392,6 +3392,8 @@ core::Result<DispatchReceipt> ApplicationSession::dispatch_action(
                 return detach_module(value);
             } else if constexpr (std::is_same_v<Action, RefreshChildModuleMatesAction>) {
                 return refresh_child_module_mates(value);
+            } else if constexpr (std::is_same_v<Action, CreateBodySkeletonAction>) {
+                return create_body_skeleton(value);
             } else if constexpr (std::is_same_v<Action, SetObjectTransformAction>) {
                 if (value.expected_project_revision.has_value() &&
                     *value.expected_project_revision != document_.revision()) {

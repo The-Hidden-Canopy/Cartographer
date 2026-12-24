@@ -1,7 +1,9 @@
 #include <algorithm>
 #include <carto/application/application.hpp>
 #include <carto/io/gltf_material_import.hpp>
+#include <carto/procedural/recipe.hpp>
 #include <limits>
+#include <span>
 #include <stdexcept>
 namespace carto::application {
 core::Result<DispatchReceipt>
@@ -16,6 +18,19 @@ ApplicationSession::import_gltf_material_library(const ImportGltfMaterialLibrary
     if (!project_path_)
         return failure({core::ErrorCode::invalid_state,
                         "save the project before importing a managed material library"});
+    const bool generated = !action.generator_recipe.empty();
+    if (generated) {
+        const auto recipe = procedural::AssetRecipe::deserialize(action.generator_recipe);
+        if (!recipe) return failure(recipe.error().with_context("generated material recipe"));
+        const auto canonical = recipe.value().serialize();
+        if (!canonical || canonical.value() != action.generator_recipe)
+            return failure({core::ErrorCode::validation_failed, "generated material recipe is not canonical"});
+    }
+    const std::span<const std::uint8_t> kept_source = generated
+        ? std::span<const std::uint8_t>(reinterpret_cast<const std::uint8_t*>(action.generator_recipe.data()),
+                                        action.generator_recipe.size())
+        : std::span<const std::uint8_t>(action.source_bytes);
+    const auto kept_digest = assets::sha256(kept_source);
     auto imported = io::import_gltf_materials(action.source_bytes);
     if (!imported)
         return failure(imported.error());
@@ -94,13 +109,14 @@ ApplicationSession::import_gltf_material_library(const ImportGltfMaterialLibrary
             return failure(changed.error());
         assets::SourceImportRecord provenance;
         provenance.identity = identity;
-        provenance.relative_source_path = store.path_for(imported.value().artifact_digest)
+        provenance.relative_source_path = store.path_for(kept_digest)
                                               .lexically_relative(project_root)
                                               .generic_string();
         provenance.source_generation = core::Revision{1};
         provenance.kind = assets::SourceAssetKind::material;
-        provenance.source_digest = imported.value().artifact_digest;
-        provenance.importer_identity = "cartographer.gltf-material-library.v1";
+        provenance.source_digest = kept_digest;
+        provenance.importer_identity = generated ? "cartographer.generated-material.v1"
+                                                 : "cartographer.gltf-material-library.v1";
         provenance.artifact_identity = identity;
         provenance.artifact_digest = imported.value().catalog.canonical_digest().value();
         provenance.domain_digests = {
@@ -120,7 +136,8 @@ ApplicationSession::import_gltf_material_library(const ImportGltfMaterialLibrary
             if (!saved)
                 return failure(saved.error());
         }
-        if (auto saved = store.put(action.source_bytes, "application/octet-stream"); !saved)
+        if (auto saved = store.put(kept_source, generated ? std::string(procedural::kAssetRecipeMediaType)
+                                                             : "application/octet-stream"); !saved)
             return failure(saved.error());
         editor::ProjectCommandAdmission admission;
         const std::string label = "Import GLTF Material Library";

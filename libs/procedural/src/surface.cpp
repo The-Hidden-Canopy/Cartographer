@@ -64,6 +64,7 @@ core::Result<SurfaceMapMeasurement> measure_surface_maps(
     }
     if (!in_range(maps.roughness, 0.0, 1.0) || !in_range(maps.metallic, 0.0, 1.0) ||
         !in_range(maps.transmission, 0.0, 1.0) || !in_range(maps.clearcoat, 0.0, 1.0) ||
+        !in_range(maps.anisotropy, 0.0, 1.0) || !in_range(maps.anisotropy_rotation, -7.0, 7.0) ||
         !in_range(maps.ior, 1.0, 3.0) || !(std::isfinite(maps.tile_length) && maps.tile_length > 0.0 && maps.tile_length <= 1.0e5)) {
         return failed("surface material factor is outside its physical range");
     }
@@ -82,6 +83,7 @@ core::Result<SurfaceMapMeasurement> measure_surface_maps(
         if (image.rgba.size() != static_cast<std::size_t>(w) * h * 4U) {
             return failed(std::string(names[m]) + " map pixel count does not match its extent");
         }
+        if (m == 0 && maps.coverage != SurfaceCoverage::opaque) continue;
         for (std::size_t i = 3; i < image.rgba.size(); i += 4U) {
             if (image.rgba[i] != 255U) return failed(std::string(names[m]) + " map is not opaque");
         }
@@ -113,6 +115,7 @@ core::Result<SurfaceMapMeasurement> measure_surface_maps(
     double worst_excess = -1.0e300;
     for (int m = 0; m < 3; ++m) {
         for (const bool horizontal : {true, false}) {
+            if (!(horizontal ? maps.wraps_u : maps.wraps_v)) continue;
             const auto s = steps(*images[m], horizontal);
             const double excess = s.seam - (limits.max_seam_ratio * s.interior + limits.seam_slack);
             if (excess > worst_excess) {

@@ -15,6 +15,8 @@
 #include <carto/application/application.hpp>
 #include <carto/assets/blob_store.hpp>
 #include <carto/biological/fur_coat_texture.hpp>
+#include <carto/io/surface_library.hpp>
+#include <carto/procedural/surface_asset.hpp>
 #include <carto/project/project.hpp>
 #include <carto/render/material.hpp>
 #include <carto/ui/ui.hpp>
@@ -22,6 +24,7 @@
 #include <array>
 #include <cstdint>
 #include <filesystem>
+#include <future>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -96,7 +99,22 @@ private:
 
     MaterialStudioHost& host_;
 
-    bool material_library_rights_confirmed = false;
+    bool material_library_rights_confirmed = false;
+    // Generated surfaces: the edited recipe, a small lit swatch of it, and the
+    // background job that generates the full-size maps.
+    struct SurfaceSwatch { std::string key; std::vector<std::uint32_t> pixels; std::string error; };
+    struct SurfaceJob {
+        std::uint64_t project_generation = 0U;
+        std::string recipe;
+        carto::core::Result<std::vector<std::uint8_t>> library;
+    };
+    std::vector<carto::procedural::GeneratorDescriptor> surface_generators;
+    carto::procedural::AssetRecipe surface_recipe;
+    double surface_repeats = 1.0;
+    SurfaceSwatch surface_swatch;
+    std::future<SurfaceSwatch> surface_swatch_task;
+    std::future<SurfaceJob> surface_task;
+    void draw_generated_surfaces(const UiSnapshot& snapshot);
     std::uint32_t lightmap_uv_output = 2;
     std::uint32_t lightmap_uv_resolution = 1024;
     std::uint32_t material_region_id = 1U;

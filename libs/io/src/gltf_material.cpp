@@ -1122,4 +1122,24 @@ core::Result<std::vector<std::uint8_t>> encode_rgba16_png(
     }
 }
 
+core::Result<std::vector<std::uint8_t>> encode_rgba8_png(
+    std::uint32_t width, std::uint32_t height, std::span<const std::uint8_t> pixels) {
+    using Output = core::Result<std::vector<std::uint8_t>>;
+    const assets::TextureSourceLimits limits;
+    constexpr std::uint64_t max_decoded_bytes = 128ULL * 1024U * 1024U;
+    const auto texels = static_cast<std::uint64_t>(width) * height;
+    if (width == 0U || height == 0U || width > limits.max_dimension || height > limits.max_dimension ||
+        texels > max_decoded_bytes / 4U || pixels.size() != texels * 4U)
+        return Output::failure({core::ErrorCode::invalid_argument, "RGBA8 PNG extent or sample count is invalid"});
+    try {
+        assets::Rgba8MipLevel level;
+        level.width = width;
+        level.height = height;
+        level.pixels.assign(pixels.begin(), pixels.end());
+        return Output::success(detail::png(level));
+    } catch (const std::bad_alloc&) {
+        return Output::failure({core::ErrorCode::invalid_state, "RGBA8 PNG could not allocate its bounded buffer"});
+    }
+}
+
 } // namespace carto::io

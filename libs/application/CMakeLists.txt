@@ -4,6 +4,7 @@ add_library(carto_application STATIC
     src/sculpt_export.cpp
     src/ik_fk_key_admission.cpp
     src/gltf_scene_import.cpp
+    src/body_skeleton.cpp
     src/shared_rig.cpp
     src/material_library.cpp
     src/material_texturing.cpp

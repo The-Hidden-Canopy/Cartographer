@@ -24,6 +24,9 @@
 #ifdef CARTO_HAS_SCULPT_PREVIEW_PROVIDER
 #include <carto/sculpt_preview_provider_factory.hpp>
 #endif
+#ifdef CARTO_HAS_SURFACE_PROVIDER
+#include <carto/surface_provider_factory.hpp>
+#endif
 #ifdef CARTO_HAS_LINKED_SCENE_PROVIDER
 #include <carto/linked_scene_provider_factory.hpp>
 #endif
@@ -1716,6 +1719,153 @@ void MaterialStudio::draw_fur_coat_material(const UiSnapshot& snapshot,
     ImGui::EndDisabled();
 }
 
+void MaterialStudio::draw_generated_surfaces(const UiSnapshot& snapshot) {
+    ImGui::SeparatorText("Generated surfaces");
+#ifndef CARTO_HAS_SURFACE_PROVIDER
+    (void)snapshot;
+    ImGui::TextDisabled("This build has no surface generators. Import a material library instead.");
+#else
+    using namespace std::chrono_literals;
+    namespace cp = carto::procedural;
+    if (surface_generators.empty()) surface_generators = carto::surface_provider::make_provider()->descriptors();
+    if (surface_generators.empty()) return;
+    const auto title = [](std::string text) { // "looks.stone" reads as "Stone"
+        if (const auto dot = text.rfind('.'); dot != std::string::npos) text.erase(0U, dot + 1U);
+        std::ranges::replace(text, '_', ' ');
+        if (!text.empty() && text.front() >= 'a' && text.front() <= 'z') text.front() = static_cast<char>(text.front() - 'a' + 'A');
+        return text;
+    };
+    const auto select = [&](const cp::GeneratorDescriptor& generator) {
+        surface_recipe.generator = generator.id;
+        surface_recipe.version = generator.version;
+        surface_recipe.numbers.clear();
+        surface_recipe.choices.clear();
+        for (const auto& parameter : generator.parameters) {
+            if (parameter.kind == cp::ParameterKind::choice) surface_recipe.choices[parameter.name] = parameter.default_choice;
+            else surface_recipe.numbers[parameter.name] = parameter.default_number;
+        }
+    };
+    const cp::GeneratorDescriptor* active = nullptr;
+    for (const auto& generator : surface_generators) if (generator.id == surface_recipe.generator) active = &generator;
+    if (!active) { active = &surface_generators.front(); select(*active); }
+    if (ImGui::BeginCombo("Kind", title(active->id).c_str())) {
+        for (const auto& generator : surface_generators) {
+            ImGui::PushID(generator.id.c_str());
+            if (ImGui::Selectable(title(generator.id).c_str(), &generator == active)) { active = &generator; select(generator); }
+            ImGui::PopID();
+        }
+        ImGui::EndCombo();
+    }
+
+    // The swatch is a lit patch of the real maps, generated off the UI thread.
+    constexpr std::uint32_t side = 64U;
+    auto preview = surface_recipe;
+    if (const auto* size = active->find("size"); size && std::ranges::count(size->choices, std::string("512"))) preview.choices["size"] = "512";
+    const auto serialized = preview.serialize();
+    const std::string key = serialized ? serialized.value() : std::string{};
+    if (surface_swatch_task.valid() && surface_swatch_task.wait_for(0ms) == std::future_status::ready) surface_swatch = surface_swatch_task.get();
+    if (surface_swatch.key != key && !surface_swatch_task.valid()) {
+        surface_swatch_task = std::async(std::launch::async, [key, preview] {
+            SurfaceSwatch out{key, {}, {}};
+            const auto made = cp::generate_surface(*carto::surface_provider::make_provider(), preview);
+            if (!made) { out.error = made.error().message; return out; }
+            const auto& m = made.value().maps;
+            const auto linear = [](int v) { const double c = v / 255.0; return c <= 0.04045 ? c / 12.92 : std::pow((c + 0.055) / 1.055, 2.4); };
+            const double up = m.normal_convention == cp::NormalConvention::opengl ? 1.0 : -1.0;
+            const std::uint32_t width = m.base_color.width, height = m.base_color.height;
+            // Cards show whole; tiles show a quarter at a readable scale.
+            const std::uint32_t crop = m.wraps_u && m.wraps_v ? 2U : 1U;
+            const std::uint32_t step = std::max(1U, std::min(width, height) / (side * crop));
+            for (std::uint32_t y = 0U; y < side; ++y) for (std::uint32_t x = 0U; x < side; ++x) {
+                std::array<double, 3U> sum{};
+                for (std::uint32_t j = 0U; j < step; ++j) for (std::uint32_t i = 0U; i < step; ++i) {
+                    const std::size_t at = (std::size_t{(y * step + j) % height} * width + (x * step + i) % width) * 4U;
+                    const auto& n = m.normal.rgba;
+                    const double nx = n[at] / 127.5 - 1.0, ny = up * (n[at + 1U] / 127.5 - 1.0), nz = n[at + 2U] / 127.5 - 1.0;
+                    const double light = (0.30 + 0.95 * std::max(0.0, -0.50 * nx + 0.55 * ny + 0.67 * nz)) *
+                        (0.4 + 0.6 * m.occlusion_roughness_metallic.rgba[at] / 255.0);
+                    const double alpha = m.base_color.rgba[at + 3U] / 255.0;
+                    for (std::size_t c = 0U; c < 3U; ++c)
+                        sum[c] += alpha * light * linear(m.base_color.rgba[at + c]) + (1.0 - alpha) * 0.03;
+                }
+                const auto channel = [&](std::size_t c) {
+                    const double v = std::clamp(sum[c] / (step * step), 0.0, 1.0);
+                    return static_cast<int>(255.0 * (v <= 0.0031308 ? v * 12.92 : 1.055 * std::pow(v, 1.0 / 2.4) - 0.055) + 0.5);
+                };
+                out.pixels.push_back(IM_COL32(channel(0U), channel(1U), channel(2U), 255));
+            }
+            return out;
+        });
+    }
+    const float extent = std::min(ImGui::GetContentRegionAvail().x, 12.0F * ImGui::GetFontSize());
+    const ImVec2 origin = ImGui::GetCursorScreenPos();
+    ImGui::Dummy({extent, extent});
+    auto* draw = ImGui::GetWindowDrawList();
+    if (surface_swatch.pixels.size() == side * side) {
+        const float cell = extent / side;
+        for (std::uint32_t y = 0U; y < side; ++y) for (std::uint32_t x = 0U; x < side; ++x) {
+            const ImVec2 corner{origin.x + static_cast<float>(x) * cell, origin.y + static_cast<float>(y) * cell};
+            draw->AddRectFilled(corner, {corner.x + cell, corner.y + cell}, surface_swatch.pixels[y * side + x]);
+        }
+    }
+    draw->AddRect(origin, {origin.x + extent, origin.y + extent}, ImGui::GetColorU32(ImGuiCol_Border));
+    if (surface_swatch.key != key)
+        draw->AddText({origin.x + 8.0F, origin.y + 8.0F}, ImGui::GetColorU32(ImGuiCol_Text), "Updating...");
+    else if (!surface_swatch.error.empty()) ImGui::TextWrapped("%s", surface_swatch.error.c_str());
+
+    for (const auto& parameter : active->parameters) {
+        ImGui::PushID(parameter.name.c_str());
+        const std::string label = title(parameter.name);
+        if (parameter.kind == cp::ParameterKind::choice) {
+            auto& value = surface_recipe.choices[parameter.name];
+            if (ImGui::BeginCombo(label.c_str(), title(value).c_str())) {
+                for (const auto& option : parameter.choices)
+                    if (ImGui::Selectable(title(option).c_str(), option == value)) value = option;
+                ImGui::EndCombo();
+            }
+        } else {
+            auto& value = surface_recipe.numbers[parameter.name];
+            ImGui::SliderScalar(label.c_str(), ImGuiDataType_Double, &value, &parameter.minimum, &parameter.maximum,
+                                parameter.kind == cp::ParameterKind::integer ? "%.0f" : "%.3f", ImGuiSliderFlags_AlwaysClamp);
+            if (parameter.kind == cp::ParameterKind::integer) value = std::round(value);
+        }
+        ImGui::PopID();
+    }
+    const std::uint64_t one = 1U;
+    ImGui::InputScalar("Pattern seed", ImGuiDataType_U64, &surface_recipe.seed, &one);
+    if (ImGui::InputDouble("Repeats across UV", &surface_repeats, 1.0, 4.0, "%.2f"))
+        surface_repeats = std::isfinite(surface_repeats) ? std::clamp(surface_repeats, 0.01, 1000.0) : 1.0;
+
+    if (surface_task.valid() && surface_task.wait_for(0ms) == std::future_status::ready) {
+        auto job = surface_task.get();
+        if (!job.library) {
+            host_.studio_feedback_message() = job.library.error().message;
+            host_.studio_feedback_error() = true;
+        } else if (job.project_generation == snapshot.project_generation) { // never add to a project opened since
+            host_.studio_dispatch(carto::application::ImportGltfMaterialLibraryAction{
+                snapshot.project_generation, snapshot.project_revision, std::move(job.library.value()), true,
+                std::move(job.recipe)});
+        }
+    }
+    const bool busy = surface_task.valid();
+    ImGui::BeginDisabled(!snapshot.project_path || busy);
+    if (ImGui::Button(busy ? "Generating..." : "Add surface to project", ImVec2(-1, 28))) {
+        // An invalid recipe gives no text here and its error from the job.
+        const auto text = cp::canonical_recipe_text(*active, surface_recipe);
+        surface_task = std::async(std::launch::async,
+            [generation = snapshot.project_generation, recipe = surface_recipe, repeats = surface_repeats,
+             name = cp::recipe_display_name(*active, surface_recipe),
+             recipe_text = text ? text.value() : std::string{}] {
+                const auto made = cp::generate_surface(*carto::surface_provider::make_provider(), recipe);
+                if (!made) return SurfaceJob{generation, {}, carto::core::Result<std::vector<std::uint8_t>>::failure(made.error())};
+                return SurfaceJob{generation, recipe_text, carto::io::encode_surface_glb(made.value().maps, name, repeats)};
+            });
+    }
+    ImGui::EndDisabled();
+    if (!snapshot.project_path) ImGui::TextDisabled("Save the project to add surfaces.");
+#endif
+}
+
 void MaterialStudio::draw_instrument(const UiSnapshot& snapshot, bool& open) {
     if (!host_.studio_begin_instrument(snapshot, carto::ui::WorkbenchInstrument::material,
                           "Material", open, ImVec2(-8, 390),
@@ -1800,16 +1950,18 @@ void MaterialStudio::draw_instrument(const UiSnapshot& snapshot, bool& open) {
         "Surface-input nodes and unsupported outputs fail visibly.");
     ImGui::Separator();
 
+    draw_generated_surfaces(snapshot);
+    ImGui::Separator();
     ImGui::TextDisabled("Texture source records");
     ImGui::BeginDisabled(!snapshot.project_path);
-    if (ImGui::Button("Add 24 starter surface presets", ImVec2(-1, 28))) {
+    if (ImGui::Button("Add 24 plain color presets", ImVec2(-1, 28))) {
         const auto library = ::studio::kStarterMaterialLibrary;
         std::vector<std::uint8_t> bytes(library.begin(), library.end());
         host_.studio_dispatch(carto::application::ImportGltfMaterialLibraryAction{
             snapshot.project_generation, snapshot.project_revision, std::move(bytes), true});
     }
     ImGui::EndDisabled();
-    ImGui::TextWrapped("Starter presets are uniform colors and PBR factors, without textures or surface detail. Save the project before adding them.");
+    ImGui::TextWrapped("Plain presets are uniform colors without texture. Generated surfaces above carry textures.");
     ImGui::Checkbox("I own or may reuse the imported material library",&material_library_rights_confirmed);
     ImGui::BeginDisabled(!snapshot.project_path||!material_library_rights_confirmed);
     if(ImGui::Button("Import GLTF/GLB material library...",ImVec2(-1,28))) {

@@ -146,6 +146,12 @@ if(TARGET carto_linked_scene_provider)
     target_link_libraries(cartographer_desktop PRIVATE carto_linked_scene_provider)
 endif()
 
+# Explicit opt-in surface generators (CARTO_SURFACE_PROVIDER_ROOT).
+if(TARGET carto_surface_provider)
+    target_compile_definitions(cartographer_desktop PRIVATE CARTO_HAS_SURFACE_PROVIDER=1)
+    target_link_libraries(cartographer_desktop PRIVATE carto_surface_provider)
+endif()
+
 carto_target(cartographer_desktop)
 
 if(NOT CARTO_DESKTOP_D3D12_COMPILE_CHECK)

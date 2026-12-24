@@ -31,6 +31,20 @@ loading. Hosted providers and moat runtime adapters remain outside the public
 target graph. Other external providers and adapters require provenance,
 licensing, and release evidence before they move into the public graph.
 
+## Generated surface contract
+
+`CARTO_SURFACE_PROVIDER_ROOT` opts a build into procedural surface generators.
+The directory's `provider.cmake` defines `carto_surface_provider`, which
+exposes `<carto/surface_provider_factory.hpp>` with
+`carto::surface_provider::make_provider()` returning a
+`procedural::ProceduralSurfaceProvider`. The default public build has none.
+Material studio lists whatever the provider declares, draws a lit swatch and
+adds the result to the project; the CLI offers the same through `surfaces` and
+`add-surface`. Every set of maps passes `generate_surface` first, then enters
+the project through the ordinary glTF material import. Maps are opaque and
+tile on both axes unless the provider declares cut-out or blended coverage, or
+an edge that does not wrap, as for a leaf or a strip of hair.
+
 ## Sculpt preview contract
 
 The desktop can opt into a host-supplied `SculptPreviewProvider` through

@@ -240,4 +240,28 @@ core::Result<AssetRecipe> canonical_recipe(
     return core::Result<AssetRecipe>::success(std::move(canonical));
 }
 
+core::Result<std::string> canonical_recipe_text(
+    const GeneratorDescriptor& descriptor, const AssetRecipe& recipe) {
+    const auto canonical = canonical_recipe(descriptor, recipe);
+    if (!canonical) return core::Result<std::string>::failure(canonical.error());
+    return canonical.value().serialize();
+}
+
+std::string recipe_display_name(const GeneratorDescriptor& descriptor, const AssetRecipe& recipe) {
+    std::string name = descriptor.id;
+    for (const auto& parameter : descriptor.parameters) {
+        if (parameter.kind != ParameterKind::choice || parameter.name == "size") continue;
+        const auto found = recipe.choices.find(parameter.name);
+        name = found == recipe.choices.end() ? parameter.default_choice : found->second;
+        break;
+    }
+    bool start = true;
+    for (char& c : name) {
+        if (c == '_') c = ' ';
+        if (start && c >= 'a' && c <= 'z') c = static_cast<char>(c - 'a' + 'A');
+        start = c == ' ';
+    }
+    return name;
+}
+
 } // namespace carto::procedural

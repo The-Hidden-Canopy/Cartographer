@@ -29,10 +29,19 @@ struct SurfaceMapImage {
     std::vector<std::uint8_t> rgba;
 };
 
+// What the base colour's alpha channel means. Opaque maps must be fully opaque.
+enum class SurfaceCoverage : std::uint8_t {
+    opaque,
+    cutout,   // a hard edge at one half, such as a leaf card
+    blended,  // fractional coverage, such as a strip of hair
+};
+
 // One tileable material: an sRGB base colour, a tangent-space normal map and
 // a glTF-style occlusion/roughness/metallic map (R occlusion, G roughness,
 // B metallic, each multiplying its factor). All three share one extent,
-// repeat every `tile_length` scene units, and are opaque.
+// repeat every `tile_length` scene units, and are opaque unless `coverage`
+// says otherwise. A card (a leaf, a strip of hair) clears wraps_u or wraps_v
+// for the edges that do not repeat.
 struct GeneratedSurfaceMaps {
     SurfaceMapImage base_color;
     SurfaceMapImage normal;
@@ -44,6 +53,12 @@ struct GeneratedSurfaceMaps {
     double transmission = 0.0;
     double ior = 1.5;
     double clearcoat = 0.0;
+    // Highlight stretch, and its direction in radians from the +U tangent.
+    double anisotropy = 0.0;
+    double anisotropy_rotation = 0.0;
+    SurfaceCoverage coverage = SurfaceCoverage::opaque;
+    bool wraps_u = true;
+    bool wraps_v = true;
 };
 
 class ProceduralSurfaceProvider {
@@ -84,7 +99,7 @@ struct SurfaceMapMeasurement {
 };
 
 // Checks and measures surface maps. Refuses mismatched or non-power-of-two
-// extents, short pixel arrays, transparent pixels, normals that are not unit
+// extents, short pixel arrays, undeclared transparency, normals that are not unit
 // length or that face into the surface, maps whose wrap seams step more
 // than their interior (they would not tile), and material factors outside
 // their physical ranges.

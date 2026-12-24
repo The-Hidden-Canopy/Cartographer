@@ -205,6 +205,34 @@ void test_measure() {
                  "invalid limits are refused");
 }
 
+void test_cards() {
+    auto card = ripple(32U, 1.0, 3.0, Fault::seam);
+    card.wraps_u = false;
+    require(measure_surface_maps(card), "a card may step at an edge it does not wrap");
+    card.wraps_u = true;
+    card.wraps_v = false;
+    require_code(measure_surface_maps(card), ErrorCode::validation_failed, "the other edge is still checked");
+
+    auto cutout = ripple(32U, 1.0, 3.0, Fault::transparent);
+    cutout.coverage = SurfaceCoverage::cutout;
+    require(measure_surface_maps(cutout), "declared coverage admits transparent base colour");
+    cutout.normal.rgba[3] = 0U;
+    require_code(measure_surface_maps(cutout), ErrorCode::validation_failed, "only base colour carries coverage");
+
+    const auto plain = ripple(32U, 1.0, 3.0, Fault::none);
+    const assets::Sha256Digest recipe_digest{};
+    const auto digest = generated_surface_digest(recipe_digest, plain);
+    auto changed = plain;
+    changed.anisotropy = 0.5;
+    require(measure_surface_maps(changed), "a stretched highlight is admitted");
+    require(generated_surface_digest(recipe_digest, changed) != digest, "anisotropy is part of the digest");
+    changed.anisotropy = 1.5;
+    require_code(measure_surface_maps(changed), ErrorCode::validation_failed, "anisotropy above one is refused");
+    changed = plain;
+    changed.wraps_v = false;
+    require(generated_surface_digest(recipe_digest, changed) != digest, "wrapping is part of the digest");
+}
+
 void test_generate() {
     RippleProvider provider;
     auto surface = generate_surface(provider, recipe());
@@ -299,6 +327,7 @@ void test_texture_bridge() {
 
 int main() {
     test_measure();
+    test_cards();
     test_generate();
     test_texture_bridge();
     std::cout << "procedural surface tests passed\n";

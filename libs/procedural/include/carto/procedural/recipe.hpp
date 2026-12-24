@@ -47,4 +47,16 @@ struct AssetRecipe {
     const GeneratorDescriptor& descriptor,
     const AssetRecipe& recipe);
 
+// The canonical recipe as text, which a project keeps as the source of what
+// the recipe made.
+[[nodiscard]] core::Result<std::string> canonical_recipe_text(
+    const GeneratorDescriptor& descriptor,
+    const AssetRecipe& recipe);
+
+// A readable name for what a recipe makes: its first choice that is not the
+// map size ("mossy_cobbles" gives "Mossy Cobbles"), else the generator id.
+[[nodiscard]] std::string recipe_display_name(
+    const GeneratorDescriptor& descriptor,
+    const AssetRecipe& recipe);
+
 } // namespace carto::procedural

@@ -55,6 +55,15 @@ assets::Sha256Digest generated_surface_digest(
     put_double(bytes, maps.transmission);
     put_double(bytes, maps.ior);
     put_double(bytes, maps.clearcoat);
+    // Appended only when used, so digests of plain tiling maps never change.
+    if (maps.anisotropy != 0.0 || maps.anisotropy_rotation != 0.0 ||
+        maps.coverage != SurfaceCoverage::opaque || !maps.wraps_u || !maps.wraps_v) {
+        put_double(bytes, maps.anisotropy);
+        put_double(bytes, maps.anisotropy_rotation);
+        bytes.push_back(static_cast<std::uint8_t>(maps.coverage));
+        bytes.push_back(maps.wraps_u ? 1U : 0U);
+        bytes.push_back(maps.wraps_v ? 1U : 0U);
+    }
     return assets::sha256(bytes);
 }
 

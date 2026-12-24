@@ -113,6 +113,7 @@ extern IMGUI_IMPL_API LRESULT ImGui_ImplWin32_WndProcHandler(
 #include <carto/assets/blob_store.hpp>
 #include <carto/assets/texture_source.hpp>
 #include <carto/assets/hdr_environment.hpp>
+#include <carto/character/gait.hpp>
 #include <carto/character/rig_module.hpp>
 #include <carto/weights/paint.hpp>
 #include <carto/weights/paint_record.hpp>
@@ -154,6 +155,7 @@ extern IMGUI_IMPL_API LRESULT ImGui_ImplWin32_WndProcHandler(
 #include <cctype>
 #include <chrono>
 #include <cmath>
+#include <cwctype>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
@@ -3952,6 +3954,12 @@ struct DesktopState final : carto::studio::MaterialStudioHost {
     bool viewport_controls_open = false;
     bool shared_rigs_open = false;
     bool shared_rig_rights_confirmed = false;
+    // New human or animal body: the plan, its proportions and a preview of
+    // the skeleton those choices produce, regenerated only when they change.
+    bool new_body_open = false;
+    carto::character::BodyPlan new_body_plan = carto::character::BodyPlan::biped_human;
+    carto::character::BodyProportions new_body_proportions{};
+    std::optional<carto::core::Result<carto::character::BodyRig>> new_body_preview;
     carto::project::ObjectAgingLayer aging_draft;
     std::string aging_draft_key;
     std::string aging_validation_key;
@@ -16327,7 +16335,6 @@ struct DesktopState final : carto::studio::MaterialStudioHost {
             if (ImGui::MenuItem("Import Mesh...", "Ctrl+I")) {
                 import_mesh();
             }
-            if (ImGui::MenuItem("Shared structures and rigs...")) shared_rigs_open = true;
             ImGui::Separator();
             if (ImGui::MenuItem("Save", "Ctrl+S")) {
                 static_cast<void>(save_project(snapshot));
@@ -16443,6 +16450,17 @@ struct DesktopState final : carto::studio::MaterialStudioHost {
             if (ImGui::MenuItem("Duplicate Selected", "Ctrl+D", false, can_duplicate)) {
                 duplicate_selected_object(snapshot);
             }
+            ImGui::EndMenu();
+        }
+        if (ImGui::BeginMenu("Character")) {
+            if (ImGui::MenuItem("New Human...")) open_new_body(carto::character::BodyPlan::biped_human);
+            if (ImGui::BeginMenu("New Animal")) {
+                for (const auto plan : carto::character::body_plans_of(carto::character::BodyKind::animal))
+                    if (ImGui::MenuItem(body_plan_label(plan))) open_new_body(plan);
+                ImGui::EndMenu();
+            }
+            ImGui::Separator();
+            if (ImGui::MenuItem("Shared structures and rigs...")) shared_rigs_open = true;
             ImGui::EndMenu();
         }
         if (ImGui::BeginMenu("View")) {
@@ -16697,6 +16715,100 @@ struct DesktopState final : carto::studio::MaterialStudioHost {
         if(ImGui::Button(exists?"Re-bake editable aging":"Bake per-object aging",ImVec2(-1,26))){aging_draft.operation_identity=aging_operation_name.data();if(dispatch(carto::application::ApplyObjectAgingAction{snapshot.project_generation,snapshot.project_revision,aging_draft}))aging_draft_key.clear();}
         ImGui::EndDisabled();
         if(exists&&ImGui::Button("Unlink aging (restore source appearance)",ImVec2(-1,26)))if(dispatch(carto::application::RemoveObjectAgingAction{snapshot.project_generation,snapshot.project_revision,object}))aging_draft_key.clear();
+    }
+
+    static const char* body_plan_label(carto::character::BodyPlan plan) {
+        using carto::character::BodyPlan;
+        switch (plan) {
+        case BodyPlan::biped_human: return "Human";
+        case BodyPlan::quadruped: return "Four-legged (horse, dog, cat, lizard)";
+        case BodyPlan::avian: return "Bird";
+        case BodyPlan::serpentine: return "Snake or eel";
+        case BodyPlan::piscine: return "Fish";
+        }
+        return "Body";
+    }
+
+    void open_new_body(carto::character::BodyPlan plan) {
+        new_body_plan = plan;
+        new_body_proportions = {};
+        new_body_preview.reset();
+        new_body_open = true;
+    }
+
+    void draw_new_body(const UiSnapshot& snapshot) {
+        using namespace carto::character;
+        if (!new_body_open) return;
+        const bool human = body_plan_kind(new_body_plan) == BodyKind::human;
+        if (!ImGui::Begin(human ? "New human" : "New animal", &new_body_open)) { ImGui::End(); return; }
+        const auto& anatomy = anatomy_template(new_body_plan);
+        bool changed = !new_body_preview.has_value();
+        if (!human && ImGui::BeginCombo("Body plan", body_plan_label(new_body_plan))) {
+            for (const auto plan : body_plans_of(BodyKind::animal)) {
+                if (ImGui::Selectable(body_plan_label(plan), plan == new_body_plan)) {
+                    new_body_plan = plan;
+                    new_body_proportions = {};
+                    changed = true;
+                }
+            }
+            ImGui::EndCombo();
+        }
+        auto& p = new_body_proportions;
+        double size = p.size_m == 0.0 ? anatomy.reference_size_m : p.size_m;
+        const char* size_label = new_body_plan == BodyPlan::quadruped ? "Shoulder height (m)"
+            : new_body_plan == BodyPlan::serpentine || new_body_plan == BodyPlan::piscine ? "Body length (m)"
+            : "Standing height (m)";
+        if (ImGui::InputDouble(size_label, &size, 0.05, 0.25, "%.2f")) { p.size_m = size; changed = true; }
+        const double low = 0.25, high = 3.0;
+        const auto scale = [&](const char* label, double& value) {
+            if (ImGui::SliderScalar(label, ImGuiDataType_Double, &value, &low, &high, "%.2f")) changed = true;
+        };
+        const auto has_region = [&](BodyRegion region) {
+            return std::any_of(anatomy.roles.begin(), anatomy.roles.end(), [&](const AnatomyRole& r) { return r.region == region; }) ||
+                std::any_of(anatomy.segment_chains.begin(), anatomy.segment_chains.end(),
+                            [&](const AnatomySegmentChain& c) { return c.region == region; });
+        };
+        scale("Torso", p.torso);
+        if (has_region(BodyRegion::neck)) scale("Neck", p.neck);
+        scale("Head", p.head);
+        if (has_region(BodyRegion::forelimb)) scale(human ? "Arms" : "Front legs", p.forelimb);
+        if (has_region(BodyRegion::hindlimb)) scale(human || new_body_plan == BodyPlan::avian ? "Legs" : "Hind legs", p.hindlimb);
+        if (has_region(BodyRegion::wing)) scale("Wings", p.wing);
+        if (has_region(BodyRegion::tail)) scale("Tail", p.tail);
+        if (has_region(BodyRegion::digit)) scale(human ? "Fingers and toes" : "Toes", p.digit);
+        if (has_region(BodyRegion::fin)) scale("Fins", p.fin);
+        for (const auto& chain : anatomy.segment_chains) {
+            auto& slot = chain.name == "spine" ? p.spine_segments : chain.name == "neck" ? p.neck_segments : p.tail_segments;
+            int count = static_cast<int>(slot.value_or(chain.default_count));
+            const std::string label = chain.name + " segments";
+            if (ImGui::SliderInt(label.c_str(), &count, static_cast<int>(chain.min_count), static_cast<int>(chain.max_count))) {
+                slot = static_cast<std::uint32_t>(count);
+                changed = true;
+            }
+        }
+        if (ImGui::Checkbox(human ? "Fingers, toes, eyes and jaw" : "Toes, ears, eyes and jaw", &p.optional_roles)) changed = true;
+        if (changed) new_body_preview.emplace(generate_body_rig(anatomy, p));
+        ImGui::Separator();
+        const auto& preview = *new_body_preview;
+        if (!preview) {
+            ImGui::TextColored(ImVec4(1.0f, 0.45f, 0.35f, 1.0f), "%s", preview.error().message.c_str());
+        } else {
+            const auto& rig = preview.value();
+            ImGui::Text("%zu joints, %zu mirrored pairs, %zu limbs", rig.receipt.joint_count,
+                        rig.receipt.symmetry_pair_count, rig.limbs.size());
+            std::string moves;
+            for (const auto& gait : builtin_gaits(new_body_plan)) moves += (moves.empty() ? "" : ", ") + gait.name;
+            for (const auto& wave : builtin_undulations(new_body_plan)) moves += (moves.empty() ? "" : ", ") + wave.name;
+            ImGui::TextWrapped("Locomotion: %s", moves.empty() ? "none" : moves.c_str());
+        }
+        ImGui::BeginDisabled(!preview);
+        if (ImGui::Button(human ? "Create human" : "Create animal", ImVec2(-1, 26))) {
+            if (dispatch(carto::application::CreateBodySkeletonAction{
+                    snapshot.project_generation, snapshot.project_revision, new_body_plan, p, {}}))
+                new_body_open = false;
+        }
+        ImGui::EndDisabled();
+        ImGui::End();
     }
 
     void draw_shared_rigs(const UiSnapshot& snapshot) {
@@ -39495,7 +39607,15 @@ struct DesktopState final : carto::studio::MaterialStudioHost {
     void draw_dock_pane(carto::ui::WorkbenchPane pane, const char* title, Body&& body) {
         auto& layout = workbench.persisted.panes.at(static_cast<std::size_t>(pane));
         if (!layout.visible) return;
-        if (ImGui::Begin(title, &layout.visible)) body();
+        // A pane the layout has no place for joins the Scene tabs instead of
+        // floating over them. Older layouts may have saved it as a sliver.
+        const ImGuiWindow* existing = ImGui::FindWindowByName(title);
+        const bool sliver = existing != nullptr && existing->DockId == 0U && !existing->Collapsed &&
+            (existing->SizeFull.x < 120.0F || existing->SizeFull.y < 120.0F) && !ImGui::IsMouseDown(ImGuiMouseButton_Left);
+        if (const ImGuiWindow* scene = ImGui::FindWindowByName("Scene"); scene != nullptr && scene->DockId != 0U)
+            ImGui::SetNextWindowDockID(scene->DockId, sliver ? ImGuiCond_Always : ImGuiCond_FirstUseEver);
+        ImGui::SetNextWindowSize(ImVec2(320.0F, 420.0F), sliver ? ImGuiCond_Always : ImGuiCond_FirstUseEver);
+        if (ImGui::Begin(title, &layout.visible, ImGuiWindowFlags_NoFocusOnAppearing)) body();
         ImGui::End();
     }
 
@@ -40374,6 +40494,7 @@ struct DesktopState final : carto::studio::MaterialStudioHost {
             if (!dock_workspace.focus_mode()) draw_workbench_instruments(snapshot);
         }
         draw_shared_rigs(snapshot);
+        draw_new_body(snapshot);
         draw_command_palette(snapshot);
     }
 };
@@ -40580,6 +40701,8 @@ int run(HINSTANCE instance, int show_command) {
 
     // `--open <project>` opens a project at launch through the same human
     // Open action the File menu dispatches (failures show in the status bar).
+    // `--workspace <name>` starts in that workspace, and `--rendered` starts
+    // with the rendered viewport where the build has one.
     {
         int argument_count = 0;
         LPWSTR* arguments = CommandLineToArgvW(GetCommandLineW(), &argument_count);
@@ -40589,6 +40712,28 @@ int run(HINSTANCE instance, int show_command) {
                     static_cast<void>(state.dispatch(carto::application::OpenProjectAction{
                         std::filesystem::path(arguments[index + 1])}));
                     break;
+                }
+            }
+            for (int index = 1; index < argument_count; ++index) {
+                const std::wstring_view argument(arguments[index]);
+#if defined(CARTO_DESKTOP_ASYNC_READBACK) || defined(CARTO_DESKTOP_RESIDENT_WORKER)
+                if (argument == L"--rendered") {
+                    state.material_viewport_enabled = true;
+                    state.viewport_edit_paused = true;
+                }
+#endif
+                if (argument != L"--workspace" || index + 1 >= argument_count) continue;
+                const std::wstring_view wanted(arguments[++index]);
+                for (const auto workspace : {carto::ui::Workspace::model, carto::ui::Workspace::sculpt,
+                         carto::ui::Workspace::uv, carto::ui::Workspace::engineering,
+                         carto::ui::Workspace::condition, carto::ui::Workspace::material}) {
+                    const std::string_view name = carto::ui::workspace_name(workspace);
+                    if (!std::ranges::equal(name, wanted, [](char a, wchar_t b) {
+                            return std::towlower(static_cast<wint_t>(static_cast<unsigned char>(a))) ==
+                                std::towlower(static_cast<wint_t>(b));
+                        })) continue;
+                    static_cast<void>(state.ui.set_workspace(workspace));
+                    if (workspace == carto::ui::Workspace::material) state.workbench.material = true;
                 }
             }
             LocalFree(arguments);

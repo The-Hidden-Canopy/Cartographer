@@ -13,6 +13,7 @@
 #include <carto/core/result.hpp>
 #include <carto/assets/texture_source.hpp>
 #include <carto/biological/proxy_mesh.hpp>
+#include <carto/character/anatomy.hpp>
 #include <carto/biological/fur_coat_texture.hpp>
 #include <carto/condition/authoring.hpp>
 #include <carto/condition/sweep_endpoint.hpp>
@@ -2436,6 +2437,20 @@ struct AssignMaterialToMeshAction {
     std::optional<project::MaterialVariantId> variant;
 };
 
+// Creates a human or animal body skeleton from a built-in body plan: one
+// scene object per anatomical role, parented as the plan says and named by
+// role, plus the matching kinematic graph under "body.<plan>.<n>" whose
+// joint ids are the joint objects' ids. Built-in plans carry no third-party
+// rights, so agents and people may both create bodies.
+struct CreateBodySkeletonAction {
+    std::uint64_t expected_project_generation = 0;
+    core::Revision expected_project_revision;
+    character::BodyPlan plan = character::BodyPlan::biped_human;
+    character::BodyProportions proportions{};
+    // World placement of the body's root joint.
+    core::Transform placement = core::Transform::identity();
+};
+
 struct ImportRigModuleAction {
     std::uint64_t expected_project_generation = 0;
     core::Revision expected_project_revision;
@@ -2447,6 +2462,10 @@ struct ImportGltfMaterialLibraryAction {
     core::Revision expected_project_revision;
     std::vector<std::uint8_t> source_bytes;
     bool ownership_or_license_confirmed = false;
+    // The canonical recipe text of a generated library. The project then keeps
+    // the recipe as the source instead of the library file, whose images it
+    // already stores as textures.
+    std::string generator_recipe{};
 };
 struct ApplyObjectAgingAction {
     std::uint64_t expected_project_generation = 0;
@@ -3102,7 +3121,8 @@ using ApplicationAction = std::variant<
     SelectGarmentPatternVertexAction,
     ApplySkinWeightPaintAction,
     ApplySkinWeightStrokeAction,
-    RefreshChildModuleMatesAction>;
+    RefreshChildModuleMatesAction,
+    CreateBodySkeletonAction>;
 
 using TexturingCommand = std::variant<CreateMaterialAction, UpdateMaterialAction,
     AssignMaterialToMeshAction>;
@@ -4235,6 +4255,7 @@ private:
     [[nodiscard]] core::Result<DispatchReceipt> assign_material_to_mesh(
         const AssignMaterialToMeshAction& action);
     [[nodiscard]] core::Result<DispatchReceipt> import_rig_module(const ImportRigModuleAction& action);
+    [[nodiscard]] core::Result<DispatchReceipt> create_body_skeleton(const CreateBodySkeletonAction& action);
     [[nodiscard]] core::Result<DispatchReceipt> import_gltf_material_library(const ImportGltfMaterialLibraryAction& action);
     [[nodiscard]] core::Result<DispatchReceipt> apply_object_aging(const ApplyObjectAgingAction&);
     [[nodiscard]] core::Result<DispatchReceipt> remove_object_aging(const RemoveObjectAgingAction&);

@@ -13,4 +13,8 @@ namespace carto::io {
 [[nodiscard]] core::Result<std::vector<std::uint8_t>> encode_rgba16_png(
     std::uint32_t width, std::uint32_t height, std::span<const std::uint16_t> pixels);
 
+// The same contract for straight RGBA8 samples.
+[[nodiscard]] core::Result<std::vector<std::uint8_t>> encode_rgba8_png(
+    std::uint32_t width, std::uint32_t height, std::span<const std::uint8_t> pixels);
+
 } // namespace carto::io
