@@ -1,5 +1,7 @@
 #include <carto/production/handoff.hpp>
 
+#include "prepared_limits.hpp"
+
 #include <carto/core/filesystem.hpp>
 
 #include <algorithm>
@@ -246,7 +248,7 @@ core::Result<assets::Sha256Digest> parse_digest_token(
 }
 
 core::Result<ParsedManifest> parse_manifest(std::string_view text) {
-    std::istringstream input(std::string(text));
+    std::istringstream input{std::string(text)};
     std::string magic;
     std::uint32_t version = 0U;
     if (!(input >> magic >> version) || magic != kManifestMagic ||

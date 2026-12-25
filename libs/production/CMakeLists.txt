@@ -19,6 +19,7 @@ add_library(carto_production STATIC
     src/decal.cpp
     src/garment_asset.cpp
     src/garment_seam_selection.cpp
+    src/handoff.cpp
     src/lookdev_draw_package.cpp
     src/lightmap_uv.cpp
     src/material_artifact.cpp

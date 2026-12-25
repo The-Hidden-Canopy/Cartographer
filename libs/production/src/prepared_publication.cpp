@@ -1,5 +1,7 @@
 #include <carto/production/prepared_publication.hpp>
 
+#include "prepared_limits.hpp"
+
 #include <carto/core/filesystem.hpp>
 #include <carto/project/file_lock.hpp>
 
@@ -35,8 +37,6 @@ std::filesystem::path io_path(const std::filesystem::path& path) {
 constexpr std::string_view kSelectorMagic = "CARTOGRAPHER_PREPARED_SELECTION";
 constexpr std::uint32_t kSelectorVersion = 1U;
 constexpr std::uintmax_t kMaxSelectorBytes = 4U * 1024U;
-constexpr std::uintmax_t kMaxPreparedProductBytes = 512U * 1024U * 1024U;
-constexpr std::uintmax_t kMaxPreparedRevisionBytes = 1024U * 1024U * 1024U;
 std::atomic<std::uint64_t> g_publication_counter{0U};
 
 core::Diagnostic invalid(std::string message) {
